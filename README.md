@@ -6,6 +6,9 @@ tasks, and up to 10 agents work on them in parallel through your local **Claude 
 reassigns failures, and a reviewer merges the results. Every agent call is recorded in
 SQLite with tokens, cost, wall time and status.
 
+Project website: [docs/index.html](docs/index.html). It can be served with GitHub Pages
+by publishing the `/docs` folder of the `main` branch.
+
 ```
 ┌ Run #4 · running · 1:12 · tasks 3/7 done · 412,331 tokens · $0.31 ───────────────┐
 │ Agents                                  │ Tasks                                   │

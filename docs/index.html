@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>orch: a terminal orchestrator for parallel Claude Code and Codex agents</title>
+  <meta name="description" content="orch splits a prompt into tasks, runs up to 10 Claude Code or Codex CLI agents in parallel, retries and reassigns failures, merges the results with a reviewer, and records every agent call in SQLite.">
+  <link rel="stylesheet" href="style.css">
+  <script src="script.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="#overview">orch</a>
+    <nav class="site-nav" aria-label="Sections">
+      <a href="#overview">Overview</a>
+      <a href="#features">Features</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#install">Install</a>
+      <a href="#usage">Usage</a>
+      <a href="#dashboard">Dashboard</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#data">Data</a>
+      <a href="#testing">Testing</a>
+      <a href="#limitations">Limitations</a>
+      <a href="#future-work">Future work</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <button class="theme-toggle" type="button" aria-label="Toggle theme">◐</button>
+  </header>
+
+  <main>
+    <section id="overview" class="section">
+      <div class="hero">
+        <h1>orch</h1>
+        <p class="tagline">Give it one prompt. A planner splits it into tasks, up to 10 coding agents work on them in parallel through your local Claude Code or Codex CLI, and a reviewer merges the results.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">Install</a>
+          <a class="btn" href="https://github.com/Cri71/agents-orchestrator">Source on GitHub</a>
+        </div>
+      </div>
+
+      <h2>Overview</h2>
+      <p><code>orch</code> is a Python command line tool that coordinates several coding agents on one goal. It does not call a model API itself. Every agent is a subprocess of a CLI you already have installed and signed in to: <code>claude -p</code> (Claude Code) or <code>codex exec</code> (Codex).</p>
+      <p>A single agent session works through a large request one step at a time. When the request splits into independent pieces, such as an API route, its tests and its docs, those pieces can run at the same time. <code>orch</code> handles the plumbing around that: it asks a planner for a task list with dependencies, runs ready tasks on free agent slots, retries failures on a different slot, and asks a reviewer to write one final answer.</p>
+      <p>Every CLI call (planner, worker or reviewer) is stored in a local SQLite database with its status, wall time, token counts and, for Claude, cost. You can compare backends and agents after the fact with <code>orch runs</code>, <code>orch show</code> and <code>orch stats</code>.</p>
+    </section>
+
+    <section id="features" class="section">
+      <h2>Features</h2>
+      <div class="card-grid">
+        <article class="card">
+          <h3>Automatic planning</h3>
+          <p>One planner call turns your prompt into 1 to <code>--max-tasks</code> tasks, each with its own prompt, optional <code>depends_on</code> list and optional preferred backend.</p>
+        </article>
+        <article class="card">
+          <h3>Up to 10 parallel agents</h3>
+          <p>Tasks whose dependencies are done are dispatched to idle agent slots, at most <code>-n</code> at a time (1 to 10, default 10).</p>
+        </article>
+        <article class="card">
+          <h3>Two backends</h3>
+          <p>Workers run on <code>claude</code>, <code>codex</code>, or <code>mixed</code>, which alternates between the two on retries. The planner and reviewer use the CLI set by <code>--planner</code>.</p>
+        </article>
+        <article class="card">
+          <h3>Retries and reassignment</h3>
+          <p>A failed, timed-out or stalled attempt is retried on a different agent slot, with the previous error added to the prompt, up to <code>--max-attempts</code> tries.</p>
+        </article>
+        <article class="card">
+          <h3>Timeout and stall detection</h3>
+          <p>Each attempt has a total time limit (<code>--timeout</code>, 900&nbsp;s) and a limit on silence between output lines (<code>--stall-timeout</code>, 300&nbsp;s). Over either limit, the CLI's process group is terminated.</p>
+        </article>
+        <article class="card">
+          <h3>Review pass</h3>
+          <p>A reviewer call checks the task results for consistency and writes the final answer: what was done, what failed or is missing, and next steps.</p>
+        </article>
+        <article class="card">
+          <h3>Live terminal dashboard</h3>
+          <p>A Textual UI shows a prompt box, an agents table, a tasks table, run totals and a log. Use <code>--no-tui</code> for plain log lines.</p>
+        </article>
+        <article class="card">
+          <h3>Metrics in SQLite</h3>
+          <p>Runs, tasks and every agent attempt are stored in <code>~/.orch/orch.db</code>, with tokens (including cache reads and writes), wall time, exit code, session id and error.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="how-it-works" class="section">
+      <h2>How it works</h2>
+      <p>A run moves through the phases <code>planning</code>, <code>running</code> and <code>reviewing</code>, then ends as <code>done</code>, <code>partial</code>, <code>failed</code> or <code>cancelled</code>.</p>
+
+      <div class="pipeline" role="img" aria-label="Pipeline: prompt, planner, supervisor, agent slots, reviewer, final answer. Every call is recorded in SQLite.">
+        <div class="pipeline-step">
+          <strong>Prompt</strong>
+          <span>your goal</span>
+        </div>
+        <span class="pipeline-arrow" aria-hidden="true">→</span>
+        <div class="pipeline-step">
+          <strong>Planner</strong>
+          <span>JSON task list</span>
+        </div>
+        <span class="pipeline-arrow" aria-hidden="true">→</span>
+        <div class="pipeline-step">
+          <strong>Supervisor</strong>
+          <span>schedule, retry, reassign</span>
+        </div>
+        <span class="pipeline-arrow" aria-hidden="true">→</span>
+        <div class="pipeline-step">
+          <strong>Agent slots</strong>
+          <span>agent-1 … agent-10</span>
+        </div>
+        <span class="pipeline-arrow" aria-hidden="true">→</span>
+        <div class="pipeline-step">
+          <strong>Reviewer</strong>
+          <span>merged answer</span>
+        </div>
+        <span class="pipeline-arrow" aria-hidden="true">→</span>
+        <div class="pipeline-step">
+          <strong>Store</strong>
+          <span>SQLite: runs, tasks, attempts</span>
+        </div>
+      </div>
+
+      <h3>1. Planner</h3>
+      <p>The planner CLI receives your goal plus rules: keep tasks independent, use <code>depends_on</code> only when a task needs another task's result, give tasks that run at the same time different files, and make every task prompt self-contained. It must reply with JSON only:</p>
+      <div class="code-block"><pre><code>{"tasks": [{"id": "t1", "title": "short title", "prompt": "full instructions",
+  "depends_on": [], "agent": "claude"}]}</code></pre></div>
+      <p>The parser accepts JSON inside a code fence or surrounded by prose. It keeps at most <code>--max-tasks</code> tasks, renames duplicate ids, drops dependencies on unknown or self ids, and rejects dependency cycles. If the reply is unusable, the planner is asked once more with the error. If that also fails, the whole goal runs as a single task.</p>
+
+      <h3>2. Supervisor and agent slots</h3>
+      <p>The supervisor owns <code>-n</code> named slots, <code>agent-1</code> to <code>agent-N</code>. In a loop it skips tasks whose dependencies failed, starts every ready task on a free slot, and waits for the first attempt to finish. A dependent task's prompt includes the output of each task it depends on (up to 4,000 characters each).</p>
+
+      <h3>3. Retries and reassignment</h3>
+      <p>An attempt ends as <code>ok</code>, <code>failed</code> (non-zero exit or an error event from the CLI), <code>timeout</code>, <code>stalled</code> or <code>cancelled</code>. On anything but <code>ok</code>:</p>
+      <ul>
+        <li>If the task has attempts left, it goes back to <code>pending</code> with the error saved. The next prompt includes that error (up to 2,000 characters) and asks the agent not to repeat it.</li>
+        <li>The retry goes to an idle slot the task has not tried yet. If an untried slot exists but is busy, the task waits for it. A slot that already failed the task is reused only once every slot has been tried.</li>
+        <li>The backend is picked by attempt number: the task's preferred backend first, then the others in rotation. In <code>mixed</code> mode a task that failed on <code>claude</code> is retried on <code>codex</code>, and the other way round.</li>
+        <li>After <code>--max-attempts</code> tries the task is marked <code>failed</code>, and every task that depends on it, directly or indirectly, is marked <code>skipped</code>.</li>
+      </ul>
+
+      <h3>4. Timeouts and stalls</h3>
+      <p>Each CLI runs in its own process session with its JSONL output read line by line. If no line arrives within <code>--stall-timeout</code> seconds, the attempt is <code>stalled</code>. If the total time passes <code>--timeout</code>, it is <code>timeout</code>. In both cases the process group gets <code>SIGTERM</code>, and a process still alive 10 seconds later is killed.</p>
+
+      <h3>5. Reviewer</h3>
+      <p>If review is on and at least one task finished, the reviewer receives the goal and every task's status and output (up to 6,000 characters each) and writes the final answer. If review is off, no task succeeded, or the reviewer call fails, the final output is the task outputs joined under headings.</p>
+
+      <h3>6. Store</h3>
+      <p>The run, each planned task and each CLI call are written to SQLite as they happen. A run with every task done is <code>done</code>; with every task failed or skipped it is <code>failed</code>; anything in between is <code>partial</code>.</p>
+    </section>
+
+    <section id="install" class="section">
+      <h2>Install</h2>
+      <p>You need Python 3.10 or newer and at least one of the <code>claude</code> or <code>codex</code> CLIs on your <code>PATH</code>, already signed in. The runtime dependencies are <code>textual</code> and <code>rich</code>.</p>
+      <div class="code-block"><pre><code>git clone https://github.com/Cri71/agents-orchestrator.git
+cd agents-orchestrator
+pipx install .
+# or: python -m venv .venv &amp;&amp; .venv/bin/pip install .</code></pre></div>
+      <p>Before a run starts, <code>orch</code> checks that every CLI it will use (workers and planner) is on the <code>PATH</code> and exits with code 2 if one is missing.</p>
+    </section>
+
+    <section id="usage" class="section">
+      <h2>Usage</h2>
+      <div class="code-block"><pre><code>orch                                   # open the dashboard and type a prompt
+orch "Add a /health endpoint with tests" -n 5
+orch run "..." --backend mixed         # alternate claude and codex across retries
+orch run - --no-tui &lt; goal.txt         # plain log output, prompt from stdin
+orch runs                              # recent runs with tokens and cost
+orch show 4                            # tasks, every agent attempt, final output
+orch stats --run 4                     # per backend/role and per agent metrics</code></pre></div>
+
+      <h3>Commands</h3>
+      <dl>
+        <dt><code>orch run [PROMPT]</code></dt>
+        <dd>Plan and run a prompt. <code>orch</code> on its own and <code>orch "prompt"</code> are shortcuts for <code>orch run</code>. Without a prompt the dashboard opens and waits for you to type one. A prompt of <code>-</code> is read from stdin.</dd>
+        <dt><code>orch runs [--limit N]</code></dt>
+        <dd>List recent runs (20 by default) with start time, status, wall time, number of attempts, input and output tokens, cost and the start of the prompt.</dd>
+        <dt><code>orch show RUN_ID</code></dt>
+        <dd>Print the prompt, a table of tasks, a table of every agent attempt with tokens, cost and error, and the final output rendered as Markdown.</dd>
+        <dt><code>orch stats [--run RUN_ID]</code></dt>
+        <dd>Attempts, success rate, average wall time, tokens and cost grouped by backend and role. With <code>--run</code>, it is limited to that run and adds a per-agent table with busy time.</dd>
+      </dl>
+
+      <h3>Run options</h3>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">Option</th><th scope="col">Default</th><th scope="col">Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>-n, --agents</code></td><td>10</td><td>Parallel agents, 1 to 10.</td></tr>
+            <tr><td><code>-b, --backend</code></td><td><code>claude</code></td><td><code>claude</code>, <code>codex</code> or <code>mixed</code> for workers.</td></tr>
+            <tr><td><code>--planner</code></td><td><code>claude</code></td><td>CLI used for planning and review (<code>claude</code> or <code>codex</code>).</td></tr>
+            <tr><td><code>-C, --cwd</code></td><td>current directory</td><td>Working directory for the agents.</td></tr>
+            <tr><td><code>--max-tasks</code></td><td>20</td><td>Upper bound on planned tasks.</td></tr>
+            <tr><td><code>--max-attempts</code></td><td>3</td><td>Tries per task before it is marked failed.</td></tr>
+            <tr><td><code>--timeout</code></td><td>900</td><td>Seconds per attempt.</td></tr>
+            <tr><td><code>--stall-timeout</code></td><td>300</td><td>Seconds without output before an agent is treated as stalled.</td></tr>
+            <tr><td><code>--model</code></td><td>none</td><td>Model name passed to the CLI with <code>--model</code>.</td></tr>
+            <tr><td><code>--no-review</code></td><td>off</td><td>Skip the final review pass.</td></tr>
+            <tr><td><code>--no-tui</code></td><td>off</td><td>Print plain log lines instead of the dashboard. Needs a prompt.</td></tr>
+            <tr><td><code>--db</code></td><td><code>~/.orch/orch.db</code></td><td>SQLite file. Goes before the subcommand, e.g. <code>orch --db runs.db run "..."</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Zero or negative limits are rejected with exit code 2. With <code>--no-tui</code>, the exit code is 0 when the run ends <code>done</code>, 1 otherwise, and 130 if you press Ctrl+C.</p>
+
+      <h3>Environment variables</h3>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">Variable</th><th scope="col">Default</th><th scope="col">Effect</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>ORCH_DB</code></td><td><code>~/.orch/orch.db</code></td><td>Database path when <code>--db</code> is not given.</td></tr>
+            <tr><td><code>ORCH_CLAUDE_BIN</code></td><td><code>claude</code></td><td>Claude Code executable.</td></tr>
+            <tr><td><code>ORCH_CODEX_BIN</code></td><td><code>codex</code></td><td>Codex executable.</td></tr>
+            <tr><td><code>ORCH_CLAUDE_ARGS</code></td><td><code>--permission-mode acceptEdits</code></td><td>Extra flags appended to every <code>claude</code> call.</td></tr>
+            <tr><td><code>ORCH_CODEX_ARGS</code></td><td><code>--full-auto --skip-git-repo-check</code></td><td>Extra flags appended to every <code>codex</code> call.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout callout-info">
+        <p>Agents can only do what those permission flags allow. With the default Claude flags they can edit files, but shell commands need approval, and in <code>-p</code> mode nobody is there to approve them, so they are refused.</p>
+      </div>
+      <p>The full command lines are:</p>
+      <div class="code-block"><pre><code>claude -p "&lt;prompt&gt;" --output-format stream-json --verbose [--model M] $ORCH_CLAUDE_ARGS
+codex exec --json [--model M] $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></div>
+    </section>
+
+    <section id="dashboard" class="section">
+      <h2>Dashboard</h2>
+      <p>By default <code>orch run</code> opens a Textual dashboard. From top to bottom it has a prompt box, a one-line summary (run number, phase, elapsed time, tasks done and failed, total tokens and cost), an Agents table next to a Tasks table, and a scrolling log. The tables refresh every half second.</p>
+      <div class="code-block"><pre><code>┌ Run #4 · running · 1:12 · tasks 3/7 done · 412,331 tokens · $0.31 ───────────────┐
+│ Agents                                  │ Tasks                                   │
+│ agent-1  busy  claude  t4  0:21  18,220 │ t1  Scaffold API   done     agent-1  1  │
+│ agent-2  busy  codex   t5  0:09   6,104 │ t4  Auth routes    running  agent-1  1  │
+│ agent-3  idle                           │ t6  Tests          pending              │
+│ ...                                     │ ...                                     │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ 08:40:25 t2 reassigned (attempt 2) to agent-3 [codex]: Create primes.py           │
+└──────────────────────────────────────────────────────────────────────────────────┘</code></pre></div>
+      <ul>
+        <li><strong>Agents</strong>: slot, status (idle or busy), backend, current task, time on it, live tokens of the running call, total tokens, tasks completed and attempts failed. While the planner or reviewer is working, it appears as an extra row at the top.</li>
+        <li><strong>Tasks</strong>: key, title, status (pending, running, done, failed or skipped), last agent, attempt number, time and tokens.</li>
+        <li><strong>Log</strong>: assignments, reassignments, failures and phase changes. When the run ends, the final output is rendered here as Markdown.</li>
+      </ul>
+      <p>Keys: <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> quits, <kbd>l</kbd> focuses the log. After you quit, <code>orch</code> prints a one-line summary pointing to <code>orch show</code> and <code>orch stats</code>.</p>
+    </section>
+
+    <section id="architecture" class="section">
+      <h2>Architecture</h2>
+      <p>The package lives in <code>src/orch</code> and is about 1,300 lines of Python. Each module has one job.</p>
+      <div class="card-grid">
+        <article class="card">
+          <h3><code>cli.py</code></h3>
+          <p>Command line entry point (<code>orch = orch.cli:main</code>). Parses arguments, rewrites bare <code>orch</code> and <code>orch "prompt"</code> into <code>orch run</code>, checks the CLIs are on <code>PATH</code>, and prints the <code>runs</code>, <code>show</code> and <code>stats</code> tables with Rich.</p>
+          <p>Key functions: <code>main</code>, <code>build_parser</code>, <code>cmd_run</code>, <code>cmd_runs</code>, <code>cmd_show</code>, <code>cmd_stats</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>config.py</code></h3>
+          <p>The <code>Config</code> dataclass with every run setting and its default, reading the <code>ORCH_*</code> environment variables. Validates limits and backend names in <code>__post_init__</code>.</p>
+          <p>Key names: <code>Config</code>, <code>BACKENDS</code>, <code>default_db_path</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>planner.py</code></h3>
+          <p>Builds the planner, worker and reviewer prompts and turns the planner's reply into a validated task list: JSON extraction, deduplicated ids, cleaned dependencies, cycle check.</p>
+          <p>Key names: <code>PlannedTask</code>, <code>planner_prompt</code>, <code>worker_prompt</code>, <code>reviewer_prompt</code>, <code>parse_plan</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>supervisor.py</code></h3>
+          <p>Runs the whole lifecycle with asyncio: plan, schedule ready tasks onto slots, settle results, retry and reassign, skip blocked dependents, review, and record each attempt.</p>
+          <p>Key names: <code>Supervisor</code> (<code>run</code>, <code>_execute</code>, <code>_free_slot</code>, <code>_backend_for</code>, <code>_settle</code>), <code>SlotState</code>, <code>TaskState</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>agents.py</code></h3>
+          <p>Adapters for the two CLIs. Each builds a command line and parses that CLI's JSONL events into text, tokens, cost and session id. Also starts the subprocess and enforces the total and stall timeouts. Codex's current <code>item.*</code>/<code>turn.*</code> events and its older <code>msg</code> format are both handled.</p>
+          <p>Key names: <code>run_agent</code>, <code>AgentResult</code>, <code>ClaudeBackend</code>, <code>CodexBackend</code>, <code>make_backend</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>store.py</code></h3>
+          <p>SQLite persistence in WAL mode: the schema for <code>runs</code>, <code>tasks</code> and <code>attempts</code>, inserts and updates, and the aggregate queries behind the reporting commands.</p>
+          <p>Key names: <code>Store</code> (<code>create_run</code>, <code>start_attempt</code>, <code>finish_attempt</code>, <code>runs</code>, <code>attempts</code>, <code>backend_stats</code>, <code>agent_stats</code>).</p>
+        </article>
+        <article class="card">
+          <h3><code>tui.py</code></h3>
+          <p>The Textual dashboard. Starts the supervisor as a worker when a prompt is submitted and redraws the agents and tasks tables from its in-memory state twice a second.</p>
+          <p>Key names: <code>OrchApp</code>, <code>run_tui</code>.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="data" class="section">
+      <h2>Data and metrics</h2>
+      <p>Everything goes to one SQLite file, <code>~/.orch/orch.db</code> by default. Three tables:</p>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">Table</th><th scope="col">One row per</th><th scope="col">Main columns</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>runs</code></td><td>run</td><td><code>prompt</code>, <code>status</code> (<code>done</code>, <code>partial</code>, <code>failed</code>, <code>cancelled</code>, or the current phase while running), <code>workdir</code>, <code>config_json</code>, <code>final_output</code>, <code>created_at</code>, <code>finished_at</code></td></tr>
+            <tr><td><code>tasks</code></td><td>planned task</td><td><code>run_id</code>, <code>key</code>, <code>title</code>, <code>prompt</code>, <code>depends_on</code> (JSON), <code>preferred</code> backend, <code>status</code>, <code>attempts</code>, <code>output</code>, <code>started_at</code>, <code>finished_at</code></td></tr>
+            <tr><td><code>attempts</code></td><td>CLI call</td><td><code>run_id</code>, <code>task_id</code>, <code>role</code> (planner, worker, reviewer), <code>agent</code>, <code>backend</code>, <code>status</code>, <code>wall_ms</code>, <code>input_tokens</code>, <code>output_tokens</code>, <code>cache_read_tokens</code>, <code>cache_write_tokens</code>, <code>cost_usd</code>, <code>exit_code</code>, <code>session_id</code>, <code>error</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>cost_usd</code> is only filled for Claude, which reports <code>total_cost_usd</code> in its result event. Codex reports tokens but no cost. In <code>orch runs</code> and <code>orch stats</code>, "In tok" counts input plus cache read and cache write tokens.</p>
+
+      <h3>Built-in reports</h3>
+      <div class="code-block"><pre><code>orch runs --limit 10     # one line per run: status, wall time, attempts, tokens, cost
+orch show 4              # tasks, every attempt with its error, final output
+orch stats               # all runs, grouped by backend and role
+orch stats --run 4       # one run, plus a per-agent table with busy time</code></pre></div>
+
+      <h3>Querying directly</h3>
+      <div class="code-block"><pre><code>sqlite3 ~/.orch/orch.db
+
+-- success rate and average time per backend for workers
+SELECT backend, COUNT(*) AS n, SUM(status = 'ok') AS ok, AVG(wall_ms) / 1000.0 AS avg_s
+FROM attempts WHERE role = 'worker' GROUP BY backend;
+
+-- why did attempts of run 4 fail?
+SELECT agent, backend, status, error FROM attempts
+WHERE run_id = 4 AND status &lt;&gt; 'ok';</code></pre></div>
+    </section>
+
+    <section id="testing" class="section">
+      <h2>Testing</h2>
+      <p>The tests need no API access. <code>tests/fakes/fake_claude</code> and <code>tests/fakes/fake_codex</code> are small Python scripts that print the same JSONL events as the real CLIs. The test fixture points <code>Config.claude_bin</code> and <code>codex_bin</code> at them.</p>
+      <p><code>fake_claude</code> answers planner and reviewer prompts and can be steered with environment variables: <code>FAKE_PLAN</code> (a custom plan), <code>FAKE_FAIL_ONCE</code> and <code>FAKE_FAIL_ALWAYS</code> (task keys that fail), <code>FAKE_HANG</code> (tasks that go silent) and <code>FAKE_SLOW</code> (tasks that take a second).</p>
+      <div class="code-block"><pre><code>pip install -e '.[dev]'
+pytest</code></pre></div>
+      <p>The suite in <code>tests/test_orch.py</code> covers plan parsing and cycle detection, both adapters' metrics, a missing binary, stall detection, a full run with metrics, reassignment to another slot, backend switching in <code>mixed</code> mode, skipping dependents after a permanent failure, the single-task fallback for a bad plan, the agent limit, waiting for an untried slot, the TUI, the <code>--no-tui</code> CLI path with <code>stats</code>, and rejection of zero limits.</p>
+      <p>GitHub Actions runs <code>pytest -q</code> on Python 3.10 and 3.13 for every push to <code>main</code> and every pull request.</p>
+    </section>
+
+    <section id="limitations" class="section">
+      <h2>Limitations</h2>
+      <div class="callout callout-warn">
+        <p><strong>All agents share one working directory.</strong> They edit the same checkout at the same time. Run <code>orch</code> on a git branch or a scratch copy of anything you care about.</p>
+      </div>
+      <ul>
+        <li>Keeping parallel tasks on separate files depends on the planner following its instructions. Nothing enforces it, so two agents can still overwrite each other's changes.</li>
+        <li>Agents are limited by the CLI permission flags. With the defaults, Claude agents can edit files but cannot run shell commands such as tests.</li>
+        <li>Context between tasks is only text: a dependent task sees its dependencies' final summaries (truncated to 4,000 characters each), not their sessions.</li>
+        <li>Runs cannot be resumed. Quitting the dashboard or pressing Ctrl+C cancels the run, and a new run starts over from planning.</li>
+        <li>Cost is recorded for Claude only. Codex attempts have tokens but no cost.</li>
+        <li>There are no budgets. A run is bounded only by the number of tasks, attempts and timeouts.</li>
+        <li>At most 10 agents per run, and one run per <code>orch</code> process.</li>
+        <li>Process cleanup uses POSIX process groups, and CI runs on Linux only. Windows has not been tested.</li>
+        <li>The adapters parse each CLI's JSONL output. If a CLI changes its event format, the fix belongs in <code>agents.py</code>.</li>
+      </ul>
+    </section>
+
+    <section id="future-work" class="section">
+      <h2>Future work</h2>
+      <p>These are ideas that fit the current design, not commitments.</p>
+      <ul class="roadmap">
+        <li><strong>Git worktree per agent.</strong> Give each slot its own <code>git worktree</code> and merge the branches at review time, so parallel tasks cannot clobber each other's files.</li>
+        <li><strong>File locking from the plan.</strong> Ask the planner to list the files each task owns and have the supervisor refuse to run two tasks with overlapping files at once, instead of relying on the prompt.</li>
+        <li><strong>Resumable runs.</strong> The <code>tasks</code> table already stores status and output, so <code>orch resume RUN_ID</code> could reload a run and continue with the tasks that are not done.</li>
+        <li><strong>Cost and token budgets.</strong> Stop scheduling new attempts once a run passes a limit such as <code>--max-cost</code> or <code>--max-tokens</code>, using the totals the supervisor already tracks.</li>
+        <li><strong>More backends.</strong> A new CLI needs a <code>Backend</code> subclass with <code>command</code> and <code>handle</code> and an entry in <code>make_backend</code> in <code>agents.py</code>, plus its name in <code>BACKENDS</code>, a binary setting in <code>config.py</code> and the <code>PATH</code> check in <code>cli.py</code>, so other agent CLIs could be added without touching the supervisor.</li>
+        <li><strong>Web dashboard.</strong> A read-only page over the SQLite store showing runs, attempts and per-backend charts, alongside the terminal UI.</li>
+        <li><strong>Smarter backend choice.</strong> Use the success rates and wall times from <code>orch stats</code> to choose the backend for a task or its retry.</li>
+        <li><strong>Replanning.</strong> When a task fails for good, ask the planner to split or rewrite it instead of skipping its dependents.</li>
+        <li><strong>Session reuse on retry.</strong> Each attempt's <code>session_id</code> is already stored. A retry on the same backend could continue that session instead of starting cold.</li>
+      </ul>
+    </section>
+
+    <section id="faq" class="section">
+      <h2>FAQ</h2>
+      <details class="faq-item">
+        <summary>Do I need an API key?</summary>
+        <p>No. <code>orch</code> runs the <code>claude</code> and <code>codex</code> CLIs as subprocesses, so it uses whatever login those CLIs already have.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Will agents overwrite each other's work?</summary>
+        <p>They can. The planner is told to give parallel tasks different files, but nothing enforces it and every agent works in the same directory. Use a git branch and review the diff.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Why can't my Claude agents run tests or other shell commands?</summary>
+        <p>The default <code>ORCH_CLAUDE_ARGS</code> is <code>--permission-mode acceptEdits</code>, which allows file edits but leaves shell commands needing approval, and those are refused in <code>-p</code> mode. Set <code>ORCH_CLAUDE_ARGS</code> to flags that grant the access you want, knowing that every agent gets it.</p>
+      </details>
+      <details class="faq-item">
+        <summary>What does <code>--backend mixed</code> do?</summary>
+        <p>Workers use both CLIs. A task's first attempt uses its preferred backend if the planner named one, otherwise <code>claude</code>; each retry switches to the other CLI.</p>
+      </details>
+      <details class="faq-item">
+        <summary>What happens if the planner returns bad JSON?</summary>
+        <p>It is asked once more with the parse error. If the second reply is also unusable, the whole goal runs as one task.</p>
+      </details>
+      <details class="faq-item">
+        <summary>What is the difference between a timeout and a stall?</summary>
+        <p>A timeout means an attempt ran longer than <code>--timeout</code> seconds in total. A stall means the CLI printed no output line for <code>--stall-timeout</code> seconds. Both kill the process and count as a failed attempt that can be retried.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Can I use it without the dashboard, for example in a script?</summary>
+        <p>Yes: <code>orch run - --no-tui &lt; goal.txt</code> prints log lines, then the final output, and exits 0 only if every task finished.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Where is my data, and how do I delete it?</summary>
+        <p>In <code>~/.orch/orch.db</code>, or the path in <code>--db</code> or <code>ORCH_DB</code>. It is an ordinary SQLite file; delete it to clear the history.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p><code>orch</code> 0.1.0 · Python 3.10+ · <a href="https://github.com/Cri71/agents-orchestrator">github.com/Cri71/agents-orchestrator</a></p>
+  </footer>
+</body>
+</html>
