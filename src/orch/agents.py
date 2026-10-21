@@ -1,0 +1,269 @@
+"""Adapters that run one prompt through the Claude Code or Codex CLI.
+
+Each backend builds its command line and parses the CLI's JSONL output.
+All CLI-specific flags live here, so a flag change in either CLI is a
+one-file fix.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from .config import Config
+
+STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
+
+
+@dataclass
+class AgentResult:
+    status: str = "failed"  # ok | failed | timeout | stalled | cancelled
+    text: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost_usd: float | None = None
+    session_id: str | None = None
+    exit_code: int | None = None
+    error: str | None = None
+    wall_ms: int = 0
+    events: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+    @property
+    def total_tokens(self) -> int:
+        return (self.input_tokens + self.output_tokens
+                + self.cache_read_tokens + self.cache_write_tokens)
+
+    def metrics(self) -> dict:
+        return {
+            "status": self.status,
+            "wall_ms": self.wall_ms,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cost_usd": self.cost_usd,
+            "exit_code": self.exit_code,
+            "session_id": self.session_id,
+            "error": self.error,
+        }
+
+
+@dataclass
+class _ParseState:
+    final_text: str | None = None
+    messages: list[str] = field(default_factory=list)
+    is_error: bool = False
+    error: str | None = None
+
+
+class Backend:
+    name = ""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def command(self, prompt: str) -> list[str]:
+        raise NotImplementedError
+
+    def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
+        raise NotImplementedError
+
+
+class ClaudeBackend(Backend):
+    """`claude -p --output-format stream-json --verbose`."""
+
+    name = "claude"
+
+    def command(self, prompt: str) -> list[str]:
+        cmd = [self.cfg.claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+        if self.cfg.model:
+            cmd += ["--model", self.cfg.model]
+        return cmd + self.cfg.claude_args
+
+    def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
+        kind = obj.get("type")
+        if kind == "system" and obj.get("session_id"):
+            res.session_id = obj["session_id"]
+        elif kind == "assistant":
+            for block in (obj.get("message") or {}).get("content") or []:
+                if block.get("type") == "text" and block.get("text"):
+                    st.messages.append(block["text"])
+        elif kind == "result":
+            st.final_text = obj.get("result")
+            st.is_error = bool(obj.get("is_error")) or obj.get("subtype", "success") != "success"
+            if st.is_error:
+                st.error = obj.get("result") or obj.get("subtype")
+            res.session_id = obj.get("session_id") or res.session_id
+            res.cost_usd = obj.get("total_cost_usd", res.cost_usd)
+            usage = obj.get("usage") or {}
+            res.input_tokens = int(usage.get("input_tokens") or 0)
+            res.output_tokens = int(usage.get("output_tokens") or 0)
+            res.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
+            res.cache_write_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+
+
+class CodexBackend(Backend):
+    """`codex exec --json`. Handles both the current `item.*`/`turn.*` event
+    format and the older `{"msg": {...}}` format."""
+
+    name = "codex"
+
+    def command(self, prompt: str) -> list[str]:
+        cmd = [self.cfg.codex_bin, "exec", "--json"]
+        if self.cfg.model:
+            cmd += ["--model", self.cfg.model]
+        return cmd + self.cfg.codex_args + [prompt]
+
+    def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
+        kind = obj.get("type")
+        if kind == "thread.started":
+            res.session_id = obj.get("thread_id")
+        elif kind == "item.completed":
+            item = obj.get("item") or {}
+            if item.get("type") in ("agent_message", "assistant_message") and item.get("text"):
+                st.messages.append(item["text"])
+        elif kind == "turn.completed":
+            usage = obj.get("usage") or {}
+            res.input_tokens += int(usage.get("input_tokens") or 0)
+            res.cache_read_tokens += int(usage.get("cached_input_tokens") or 0)
+            res.output_tokens += int(usage.get("output_tokens") or 0)
+        elif kind in ("turn.failed", "error"):
+            st.is_error = True
+            err = obj.get("error")
+            st.error = (err.get("message") if isinstance(err, dict) else err) or obj.get("message")
+        elif isinstance(obj.get("msg"), dict):  # legacy format
+            msg = obj["msg"]
+            mtype = msg.get("type")
+            if mtype == "agent_message" and msg.get("message"):
+                st.messages.append(msg["message"])
+            elif mtype == "token_count":
+                usage = (msg.get("info") or {}).get("total_token_usage") or msg
+                res.input_tokens = int(usage.get("input_tokens") or 0)
+                res.cache_read_tokens = int(usage.get("cached_input_tokens") or 0)
+                res.output_tokens = int(usage.get("output_tokens") or 0)
+            elif mtype == "error":
+                st.is_error = True
+                st.error = msg.get("message")
+
+
+def make_backend(name: str, cfg: Config) -> Backend:
+    return {"claude": ClaudeBackend, "codex": CodexBackend}[name](cfg)
+
+
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+async def run_agent(
+    backend: Backend,
+    prompt: str,
+    cwd: Path,
+    timeout: float,
+    stall_timeout: float,
+    on_event: Callable[[AgentResult], None] | None = None,
+) -> AgentResult:
+    """Run one CLI invocation to completion and collect its metrics.
+
+    `timeout` bounds total wall time; `stall_timeout` bounds the gap between
+    two output lines. `on_event` is called after each parsed line so the
+    supervisor can show live token counts.
+    """
+    res = AgentResult()
+    st = _ParseState()
+    started = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *backend.command(prompt),
+            cwd=str(cwd),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LIMIT,
+            start_new_session=True,
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        res.error = f"could not start {backend.name}: {exc}"
+        return res
+
+    stderr_tail: deque[str] = deque(maxlen=20)
+
+    async def drain_stderr() -> None:
+        assert proc.stderr
+        async for raw in proc.stderr:
+            stderr_tail.append(raw.decode(errors="replace").rstrip())
+
+    stderr_task = asyncio.create_task(drain_stderr())
+    deadline = started + timeout
+    try:
+        assert proc.stdout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                res.status, res.error = "timeout", f"exceeded {timeout:.0f}s"
+                break
+            try:
+                raw = await asyncio.wait_for(proc.stdout.readline(), min(remaining, stall_timeout))
+            except asyncio.TimeoutError:
+                if time.monotonic() >= deadline:
+                    res.status, res.error = "timeout", f"exceeded {timeout:.0f}s"
+                else:
+                    res.status, res.error = "stalled", f"no output for {stall_timeout:.0f}s"
+                break
+            if not raw:
+                break
+            line = raw.decode(errors="replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            res.events += 1
+            backend.handle(obj, st, res)
+            if on_event:
+                on_event(res)
+    except asyncio.CancelledError:
+        _kill(proc)
+        res.status, res.error = "cancelled", "cancelled"
+        raise
+    finally:
+        if res.status in ("timeout", "stalled"):
+            _kill(proc)
+        try:
+            res.exit_code = await asyncio.wait_for(proc.wait(), 10)
+        except asyncio.TimeoutError:
+            proc.kill()
+            res.exit_code = await proc.wait()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        res.wall_ms = int((time.monotonic() - started) * 1000)
+
+    res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
+    if res.status in ("timeout", "stalled"):
+        return res
+    if st.is_error or res.exit_code != 0:
+        res.status = "failed"
+        res.error = st.error or (stderr_tail[-1] if stderr_tail else None) or f"exit code {res.exit_code}"
+    else:
+        res.status = "ok"
+    return res
