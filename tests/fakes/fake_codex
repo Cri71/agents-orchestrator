@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Stand-in for `codex exec --json`, used by tests."""
+import json, sys
+
+prompt = sys.argv[-1]
+key = prompt.split("Your task (", 1)[1].split(":", 1)[0] if "Your task (" in prompt else "?"
+for obj in [
+    {"type": "thread.started", "thread_id": "th-1"},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": f"codex did {key}"}},
+    {"type": "turn.completed", "usage": {"input_tokens": 200, "cached_input_tokens": 20, "output_tokens": 30}},
+]:
+    print(json.dumps(obj), flush=True)

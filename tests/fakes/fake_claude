@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Stand-in for `claude -p ... --output-format stream-json`, used by tests."""
+import json, os, sys, time
+
+prompt = sys.argv[sys.argv.index("-p") + 1]
+state = os.environ.get("FAKE_STATE_DIR", ".")
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def finish(text, is_error=False, code=0):
+    emit({"type": "result", "subtype": "success", "is_error": is_error, "result": text,
+          "session_id": "sess-1", "total_cost_usd": 0.01,
+          "usage": {"input_tokens": 100, "output_tokens": 50,
+                    "cache_read_input_tokens": 10, "cache_creation_input_tokens": 5}})
+    sys.exit(code)
+
+
+emit({"type": "system", "subtype": "init", "session_id": "sess-1"})
+if "You are the planner" in prompt:
+    finish(os.environ.get("FAKE_PLAN") or json.dumps({"tasks": [
+        {"id": "t1", "title": "first", "prompt": "do one"},
+        {"id": "t2", "title": "second", "prompt": "do two"},
+        {"id": "t3", "title": "third", "prompt": "do three", "depends_on": ["t1", "t2"]},
+    ]}))
+if "You are the reviewer" in prompt:
+    finish("FINAL: all good")
+
+key = prompt.split("Your task (", 1)[1].split(":", 1)[0]
+fail_once = os.environ.get("FAKE_FAIL_ONCE", "").split(",")
+always = os.environ.get("FAKE_FAIL_ALWAYS", "").split(",")
+marker = os.path.join(state, f"tried-{key}")
+if key in always or (key in fail_once and not os.path.exists(marker)):
+    open(marker, "w").close()
+    finish("boom", is_error=True, code=1)
+if key in os.environ.get("FAKE_HANG", "").split(","):
+    time.sleep(30)
+if key in os.environ.get("FAKE_SLOW", "").split(","):
+    time.sleep(1)
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}})
+finish(f"done {key}")
