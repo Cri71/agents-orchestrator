@@ -43,6 +43,10 @@ class Config:
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
             raise ValueError("agents must be between 1 and 10")
+        if self.max_tasks < 1 or self.max_attempts < 1:
+            raise ValueError("max tasks and max attempts must be at least 1")
+        if self.task_timeout <= 0 or self.stall_timeout <= 0:
+            raise ValueError("timeouts must be positive")
         unknown = [b for b in self.backends if b not in BACKENDS]
         if unknown or not self.backends:
             raise ValueError(f"backends must be a non-empty subset of {BACKENDS}")

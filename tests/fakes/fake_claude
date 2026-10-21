@@ -37,5 +37,7 @@ if key in always or (key in fail_once and not os.path.exists(marker)):
     finish("boom", is_error=True, code=1)
 if key in os.environ.get("FAKE_HANG", "").split(","):
     time.sleep(30)
+if key in os.environ.get("FAKE_SLOW", "").split(","):
+    time.sleep(1)
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}})
 finish(f"done {key}")

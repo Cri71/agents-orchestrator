@@ -161,3 +161,22 @@ def test_cli_no_tui_and_stats(cfg, tmp_path, monkeypatch, capsys):
     assert main(["--db", db, "runs"]) == 0
     out = capsys.readouterr().out
     assert "FINAL: all good" in out and "agent-1" in out and "planner" in out
+
+
+async def test_retry_waits_for_untried_slot(cfg, store, monkeypatch):
+    # agent-2 is busy with slow t2 when t1 fails on agent-1; the retry must
+    # wait for agent-2 rather than go straight back to agent-1.
+    cfg.agents = 2
+    monkeypatch.setenv("FAKE_FAIL_ONCE", "t1")
+    monkeypatch.setenv("FAKE_SLOW", "t2")
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    t1 = [a["agent"] for a in store.attempts(run_id) if a["task_key"] == "t1"]
+    assert t1 == ["agent-1", "agent-2"]
+
+
+def test_config_rejects_zero_limits():
+    with pytest.raises(ValueError):
+        Config(max_tasks=0)
+    with pytest.raises(ValueError):
+        Config(max_attempts=0)

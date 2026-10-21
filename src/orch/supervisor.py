@@ -161,7 +161,7 @@ class Supervisor:
                 for task in self._ready():
                     slot = self._free_slot(task)
                     if slot is None:
-                        break
+                        continue
                     slot.status = "busy"  # reserve now; the coroutine starts later
                     task.status = "running"
                     running[asyncio.create_task(self._work(task, slot))] = (task, slot)
@@ -201,11 +201,14 @@ class Supervisor:
                     changed = True
 
     def _free_slot(self, task: TaskState) -> SlotState | None:
+        """An idle slot this task has not failed on yet. While such a slot exists
+        but is busy, wait for it; reuse a tried slot only once all were tried."""
         idle = [s for s in self.slots if s.status == "idle"]
-        if not idle:
-            return None
         fresh = [s for s in idle if s.name not in task.tried_agents]
-        return (fresh or idle)[0]
+        if fresh:
+            return fresh[0]
+        untried_busy = any(s.name not in task.tried_agents for s in self.slots)
+        return None if untried_busy or not idle else idle[0]
 
     def _backend_for(self, task: TaskState) -> str:
         order = list(self.cfg.backends)
