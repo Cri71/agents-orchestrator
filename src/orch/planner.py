@@ -87,7 +87,41 @@ Goal:
 
 Task results:
 {body}
+
+After the answer, on the very last line, rate how well each task's result does what its
+task asked, from 0 (useless) to 1 (fully correct and complete), as one line of JSON:
+{SCORES_TAG} {{"t1": 0.9, "t2": 0.4}}
 """
+
+
+SCORES_TAG = "SCORES:"
+
+
+def split_scores(text: str) -> tuple[str, dict[str, float]]:
+    """Remove the reviewer's trailing SCORES line and return (answer, {task key: score}).
+
+    The line may be wrapped in its own code fence; only that fence is removed, so a
+    code block that ends the answer itself stays intact."""
+    idx = text.rfind(SCORES_TAG)
+    if idx == -1:
+        return text, {}
+    payload = text[idx + len(SCORES_TAG):].strip()
+    fenced = payload.endswith("```")
+    if fenced:
+        payload = payload[:-3].strip()
+    try:
+        raw = json.loads(payload)
+    except json.JSONDecodeError:
+        return text, {}
+    scores: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                scores[str(key)] = min(1.0, max(0.0, float(val)))
+    answer = text[:idx]
+    if fenced:  # drop the fence that opened the SCORES block, e.g. "```json"
+        answer = re.sub(r"```[\w-]*\s*$", "", answer)
+    return answer.rstrip(), scores
 
 
 def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:

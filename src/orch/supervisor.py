@@ -11,22 +11,33 @@ from typing import Callable
 
 from .agents import AgentResult, make_backend, run_agent
 from .config import Config
-from .planner import PlannedTask, parse_plan, planner_prompt, reviewer_prompt, worker_prompt
+from .planner import (PlannedTask, parse_plan, planner_prompt, reviewer_prompt, split_scores,
+                      worker_prompt)
+from .profiles import AgentProfile
 from .store import Store
 
 
 @dataclass
 class SlotState:
     name: str
+    profile: AgentProfile
     status: str = "idle"  # idle | busy
     task_key: str | None = None
-    backend: str | None = None
+    model_resolved: str | None = None  # learned from the CLI after the first call
     started: float | None = None
     live_tokens: int = 0
     tokens: int = 0
     cost: float = 0.0
     completed: int = 0
     failed: int = 0
+
+    @property
+    def backend(self) -> str:
+        return self.profile.backend
+
+    @property
+    def label(self) -> str:
+        return self.profile.label(self.model_resolved)
 
 
 @dataclass
@@ -43,6 +54,7 @@ class TaskState:
     output: str = ""
     last_error: str | None = None
     tried_agents: set[str] = field(default_factory=set)
+    ok_attempt_id: int | None = None  # the attempt whose output was accepted
 
     @property
     def key(self) -> str:
@@ -55,7 +67,7 @@ class Supervisor:
         self.store = store
         self._log_cb = log
         self.logs: deque[str] = deque(maxlen=500)
-        self.slots = [SlotState(f"agent-{i + 1}") for i in range(cfg.agents)]
+        self.slots = [SlotState(f"agent-{i + 1}", p) for i, p in enumerate(cfg.slot_profiles())]
         self.tasks: dict[str, TaskState] = {}
         self.phase = "idle"
         self.run_id: int | None = None
@@ -65,7 +77,7 @@ class Supervisor:
         self.finished: float | None = None
         self.tokens = 0
         self.cost = 0.0
-        self.special = SlotState("planner")  # planner / reviewer activity
+        self.special = SlotState("planner", cfg.planner)  # planner / reviewer activity
 
     # logging
     def log(self, msg: str) -> None:
@@ -80,8 +92,8 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
         self.run_id = self.store.create_run(goal, str(self.cfg.cwd), cfg_dict)
-        self.log(f"run #{self.run_id} started with {self.cfg.agents} agents "
-                 f"({', '.join(self.cfg.backends)}) in {self.cfg.cwd}")
+        lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
+        self.log(f"run #{self.run_id} started in {self.cfg.cwd}: {lineup}")
         try:
             self._set_phase("planning")
             plan = await self._plan()
@@ -126,8 +138,7 @@ class Supervisor:
         prompt = planner_prompt(self.goal, self.cfg.max_tasks, self.cfg.agents, self.cfg.backends)
         last_error = ""
         for attempt in range(1, 3):
-            res = await self._attempt("planner", self.special, self.cfg.planner_backend,
-                                      prompt + last_error, None)
+            res = await self._attempt("planner", self.special, prompt + last_error, None)
             if res.ok:
                 try:
                     return parse_plan(res.text, self.cfg.max_tasks)
@@ -145,10 +156,17 @@ class Supervisor:
         results = [(t.planned, t.status, t.output or t.last_error or "")
                    for t in self.tasks.values()]
         self.special.name = "reviewer"
-        res = await self._attempt("reviewer", self.special, self.cfg.planner_backend,
-                                  reviewer_prompt(self.goal, results), None)
+        res = await self._attempt("reviewer", self.special, reviewer_prompt(self.goal, results),
+                                  None)
         if res.ok:
-            return res.text
+            answer, scores = split_scores(res.text)
+            for key, score in scores.items():
+                task = self.tasks.get(key)
+                if task and task.ok_attempt_id:
+                    self.store.set_score(task.ok_attempt_id, score, "reviewer")
+            if scores:
+                self.log("reviewer scores: " + ", ".join(f"{k} {v:.2f}" for k, v in scores.items()))
+            return answer
         self.log(f"reviewer failed: {res.error}")
         return "\n\n".join(f"## {t.key}: {t.title} [{s}]\n{o}" for t, s, o in results)
 
@@ -206,21 +224,14 @@ class Supervisor:
         idle = [s for s in self.slots if s.status == "idle"]
         fresh = [s for s in idle if s.name not in task.tried_agents]
         if fresh:
-            return fresh[0]
+            preferred = [s for s in fresh if s.backend == task.planned.agent]
+            return (preferred or fresh)[0]
         untried_busy = any(s.name not in task.tried_agents for s in self.slots)
         return None if untried_busy or not idle else idle[0]
 
-    def _backend_for(self, task: TaskState) -> str:
-        order = list(self.cfg.backends)
-        if task.planned.agent in order:
-            order.remove(task.planned.agent)
-            order.insert(0, task.planned.agent)
-        return order[(task.attempts - 1) % len(order)]
-
     async def _work(self, task: TaskState, slot: SlotState) -> AgentResult:
         task.attempts += 1
-        backend = self._backend_for(task)
-        task.status, task.agent, task.backend = "running", slot.name, backend
+        task.status, task.agent, task.backend = "running", slot.name, slot.backend
         task.tried_agents.add(slot.name)
         if task.started is None:
             task.started = time.time()
@@ -230,8 +241,8 @@ class Supervisor:
         prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error,
                                can_run_commands=self.cfg.permissions == "commands")
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
-        self.log(f"{task.key} {verb} to {slot.name} [{backend}]: {task.planned.title}")
-        return await self._attempt("worker", slot, backend, prompt, task)
+        self.log(f"{task.key} {verb} to {slot.name} [{slot.label}]: {task.planned.title}")
+        return await self._attempt("worker", slot, prompt, task)
 
     def _settle(self, task: TaskState, slot: SlotState, res: AgentResult) -> None:
         task.tokens += res.total_tokens
@@ -260,28 +271,37 @@ class Supervisor:
         self.store.update_task(task.id, status=status, output=task.output or error,
                                finished_at=task.finished)
 
-    async def _attempt(self, role: str, slot: SlotState, backend_name: str,
-                       prompt: str, task: TaskState | None) -> AgentResult:
-        attempt_id = self.store.start_attempt(self.run_id, task.id if task else None,
-                                              role, slot.name, backend_name)
-        slot.status, slot.backend, slot.started = "busy", backend_name, time.time()
+    async def _attempt(self, role: str, slot: SlotState, prompt: str,
+                       task: TaskState | None) -> AgentResult:
+        profile = slot.profile
+        attempt_id = self.store.start_attempt(self.run_id, task.id if task else None, role,
+                                              slot.name, profile.backend, profile.model,
+                                              profile.effort, slot.label)
+        slot.status, slot.started = "busy", time.time()
         slot.task_key = task.key if task else role
         slot.live_tokens = 0
 
         def on_event(r: AgentResult) -> None:
             slot.live_tokens = r.total_tokens
+            if r.model_resolved:
+                slot.model_resolved = r.model_resolved
 
         res = AgentResult(status="cancelled", error="cancelled")
         try:
-            res = await run_agent(make_backend(backend_name, self.cfg), prompt, self.cfg.cwd,
-                                  self.cfg.task_timeout, self.cfg.stall_timeout, on_event)
+            res = await run_agent(make_backend(profile.backend, self.cfg), profile, prompt,
+                                  self.cfg.cwd, self.cfg.task_timeout, self.cfg.stall_timeout,
+                                  on_event)
+            if res.model_resolved:
+                slot.model_resolved = res.model_resolved
+            if res.ok and task:
+                task.ok_attempt_id = attempt_id
             if res.denied_tools:
                 hint = (" (rerun with --permissions commands to let agents run shell commands)"
                         if self.cfg.permissions == "edit" else "")
                 self.log(f"{slot.name} was refused {len(res.denied_tools)} tool call(s): "
                          f"{', '.join(sorted(set(res.denied_tools)))}{hint}")
         finally:
-            self.store.finish_attempt(attempt_id, **res.metrics())
+            self.store.finish_attempt(attempt_id, label=slot.label, **res.metrics())
             slot.tokens += res.total_tokens
             slot.cost += res.cost_usd or 0.0
             self.tokens += res.total_tokens

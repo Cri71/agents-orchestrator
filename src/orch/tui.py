@@ -74,10 +74,10 @@ class OrchApp(App):
 
     def on_mount(self) -> None:
         self.query_one("#agents", DataTable).add_columns(
-            "Agent", "Status", "Backend", "Task", "Time", "Live tok", "Total tok", "Done", "Fail")
+            "Agent", "Model", "Status", "Task", "Time", "Live tok", "Total tok", "Done", "Fail")
         self.query_one("#tasks", DataTable).add_columns(
             "Task", "Title", "Status", "Agent", "Try", "Time", "Tokens")
-        self.sub_title = (f"{self.cfg.agents} agents · {', '.join(self.cfg.backends)} · "
+        self.sub_title = (f"{self.cfg.agents} agents · planner {self.cfg.planner.label()} · "
                           f"permissions: {self.cfg.permissions} · {self.cfg.cwd}")
         self.set_interval(0.5, self.refresh_tables)
         if self.initial_prompt:
@@ -121,8 +121,9 @@ class OrchApp(App):
         if sup is None:
             summary.update("Waiting for a prompt")
             if not agents.row_count:
-                for i in range(self.cfg.agents):
-                    agents.add_row(f"agent-{i + 1}", _styled("idle"), "", "", "", "", "", "", "")
+                for i, p in enumerate(self.cfg.slot_profiles()):
+                    agents.add_row(f"agent-{i + 1}", p.label(), _styled("idle"),
+                                   "", "", "", "", "", "")
             return
 
         done = sum(t.status == "done" for t in sup.tasks.values())
@@ -140,7 +141,7 @@ class OrchApp(App):
             slots.insert(0, sup.special)
         for s in slots:
             agents.add_row(
-                s.name, _styled(s.status), s.backend or "", s.task_key or "",
+                s.name, s.label, _styled(s.status), s.task_key or "",
                 _dur(now - s.started) if s.started else "",
                 f"{s.live_tokens:,}" if s.status == "busy" else "",
                 f"{s.tokens:,}", str(s.completed), str(s.failed),

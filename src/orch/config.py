@@ -5,7 +5,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BACKENDS = ("claude", "codex")
+from .profiles import BACKENDS, AgentProfile
 
 # What agents may do without a human to approve it. See "Permissions" in the README.
 #   edit:     edit files in the working directory; Claude can't run shell commands
@@ -47,7 +47,12 @@ class Config:
     codex_args: list[str] = field(
         default_factory=lambda: shlex.split(os.environ.get("ORCH_CODEX_ARGS", ""))
     )
+    # used to build profiles when `profiles` is empty (the --backend/--model/--effort shorthand)
     model: str | None = None
+    effort: str | None = None
+    # one profile per agent slot, cycled when there are more slots than profiles
+    profiles: list[AgentProfile] = field(default_factory=list)
+    planner: AgentProfile | None = None  # planner and reviewer; defaults to planner_backend
     db_path: Path = field(default_factory=default_db_path)
 
     def __post_init__(self) -> None:
@@ -64,6 +69,14 @@ class Config:
             raise ValueError(f"backends must be a non-empty subset of {BACKENDS}")
         if self.planner_backend not in BACKENDS:
             raise ValueError(f"planner backend must be one of {BACKENDS}")
+        if not self.profiles:
+            self.profiles = [AgentProfile(b, self.model, self.effort) for b in self.backends]
+        if self.planner is None:
+            self.planner = AgentProfile(self.planner_backend, self.model, self.effort)
+        self.backends = list(dict.fromkeys(p.backend for p in self.profiles))
+
+    def slot_profiles(self) -> list[AgentProfile]:
+        return [self.profiles[i % len(self.profiles)] for i in range(self.agents)]
 
     def claude_permission_args(self) -> list[str]:
         args = ["--permission-mode", "acceptEdits"]
