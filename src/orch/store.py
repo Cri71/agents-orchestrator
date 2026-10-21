@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     cost_usd           REAL,
     exit_code          INTEGER,
     session_id         TEXT,
-    error              TEXT
+    error              TEXT,
+    permission_denials INTEGER DEFAULT 0     -- tool calls refused for lack of approval
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
@@ -68,6 +69,12 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(attempts)")}
+        if "permission_denials" not in cols:
+            self._exec("ALTER TABLE attempts ADD COLUMN permission_denials INTEGER DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()

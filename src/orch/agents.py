@@ -36,6 +36,7 @@ class AgentResult:
     error: str | None = None
     wall_ms: int = 0
     events: int = 0
+    denied_tools: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -58,6 +59,7 @@ class AgentResult:
             "exit_code": self.exit_code,
             "session_id": self.session_id,
             "error": self.error,
+            "permission_denials": len(self.denied_tools),
         }
 
 
@@ -91,7 +93,7 @@ class ClaudeBackend(Backend):
         cmd = [self.cfg.claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose"]
         if self.cfg.model:
             cmd += ["--model", self.cfg.model]
-        return cmd + self.cfg.claude_args
+        return cmd + self.cfg.claude_permission_args() + self.cfg.claude_args
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")
@@ -108,6 +110,7 @@ class ClaudeBackend(Backend):
                 st.error = obj.get("result") or obj.get("subtype")
             res.session_id = obj.get("session_id") or res.session_id
             res.cost_usd = obj.get("total_cost_usd", res.cost_usd)
+            res.denied_tools = [d.get("tool_name", "?") for d in obj.get("permission_denials") or []]
             usage = obj.get("usage") or {}
             res.input_tokens = int(usage.get("input_tokens") or 0)
             res.output_tokens = int(usage.get("output_tokens") or 0)
@@ -125,7 +128,7 @@ class CodexBackend(Backend):
         cmd = [self.cfg.codex_bin, "exec", "--json"]
         if self.cfg.model:
             cmd += ["--model", self.cfg.model]
-        return cmd + self.cfg.codex_args + [prompt]
+        return cmd + self.cfg.codex_permission_args() + self.cfg.codex_args + [prompt]
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")

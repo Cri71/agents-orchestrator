@@ -7,6 +7,16 @@ from pathlib import Path
 
 BACKENDS = ("claude", "codex")
 
+# What agents may do without a human to approve it. See "Permissions" in the README.
+#   edit:     edit files in the working directory; Claude can't run shell commands
+#   commands: also run shell commands (Claude: Bash allowed; Codex: sandbox gets network)
+PERMISSIONS = ("edit", "commands")
+
+CODEX_PERMISSION_ARGS = {
+    "edit": ["--full-auto"],
+    "commands": ["--full-auto", "-c", "sandbox_workspace_write.network_access=true"],
+}
+
 
 def default_db_path() -> Path:
     if env := os.environ.get("ORCH_DB"):
@@ -27,15 +37,15 @@ class Config:
     review: bool = True
     claude_bin: str = field(default_factory=lambda: os.environ.get("ORCH_CLAUDE_BIN", "claude"))
     codex_bin: str = field(default_factory=lambda: os.environ.get("ORCH_CODEX_BIN", "codex"))
+    permissions: str = "edit"
+    # Claude tools allowed without approval; "commands" defaults to all of Bash
+    allowed_tools: list[str] = field(default_factory=list)
+    # extra flags appended after the permission flags
     claude_args: list[str] = field(
-        default_factory=lambda: shlex.split(
-            os.environ.get("ORCH_CLAUDE_ARGS", "--permission-mode acceptEdits")
-        )
+        default_factory=lambda: shlex.split(os.environ.get("ORCH_CLAUDE_ARGS", ""))
     )
     codex_args: list[str] = field(
-        default_factory=lambda: shlex.split(
-            os.environ.get("ORCH_CODEX_ARGS", "--full-auto --skip-git-repo-check")
-        )
+        default_factory=lambda: shlex.split(os.environ.get("ORCH_CODEX_ARGS", ""))
     )
     model: str | None = None
     db_path: Path = field(default_factory=default_db_path)
@@ -47,8 +57,21 @@ class Config:
             raise ValueError("max tasks and max attempts must be at least 1")
         if self.task_timeout <= 0 or self.stall_timeout <= 0:
             raise ValueError("timeouts must be positive")
+        if self.permissions not in PERMISSIONS:
+            raise ValueError(f"permissions must be one of {PERMISSIONS}")
         unknown = [b for b in self.backends if b not in BACKENDS]
         if unknown or not self.backends:
             raise ValueError(f"backends must be a non-empty subset of {BACKENDS}")
         if self.planner_backend not in BACKENDS:
             raise ValueError(f"planner backend must be one of {BACKENDS}")
+
+    def claude_permission_args(self) -> list[str]:
+        args = ["--permission-mode", "acceptEdits"]
+        tools = self.allowed_tools or (["Bash"] if self.permissions == "commands" else [])
+        if tools:
+            # `=` form: the flag is variadic and would otherwise swallow later arguments
+            args.append("--allowedTools=" + ",".join(tools))
+        return args
+
+    def codex_permission_args(self) -> list[str]:
+        return [*CODEX_PERMISSION_ARGS[self.permissions], "--skip-git-repo-check"]

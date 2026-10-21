@@ -11,7 +11,8 @@ def emit(obj):
 
 
 def finish(text, is_error=False, code=0):
-    emit({"type": "result", "subtype": "success", "is_error": is_error, "result": text,
+    denied = [{"tool_name": "Bash", "tool_use_id": "x", "tool_input": {}}] if os.environ.get("FAKE_DENY") else []
+    emit({"type": "result", "permission_denials": denied, "subtype": "success", "is_error": is_error, "result": text,
           "session_id": "sess-1", "total_cost_usd": 0.01,
           "usage": {"input_tokens": 100, "output_tokens": 50,
                     "cache_read_input_tokens": 10, "cache_creation_input_tokens": 5}})

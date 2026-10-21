@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import BACKENDS, Config, default_db_path
+from .config import BACKENDS, PERMISSIONS, Config, default_db_path
 from .store import Store
 
 console = Console()
@@ -33,6 +33,12 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="seconds without output before an agent counts as stalled (default 300)")
     p.add_argument("--model", help="model passed to the CLI")
     p.add_argument("--no-review", action="store_true", help="skip the final review pass")
+    p.add_argument("--permissions", choices=PERMISSIONS, default="edit",
+                   help="edit: agents only edit files (default). commands: agents may also run "
+                        "shell commands to test their work; read the README's Permissions section first")
+    p.add_argument("--allow-tool", action="append", default=[], metavar="RULE",
+                   help="Claude tool rule allowed without approval, e.g. 'Bash(npm test:*)'; "
+                        "repeatable; with --permissions commands it replaces the default of all Bash")
     p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
 
 
@@ -93,6 +99,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             stall_timeout=args.stall_timeout,
             review=not args.no_review,
             model=args.model,
+            permissions=args.permissions,
+            allowed_tools=args.allow_tool,
             db_path=Path(store.conn.execute("PRAGMA database_list").fetchone()[2] or ":memory:"),
         )
     except ValueError as exc:
@@ -103,6 +111,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if missing:
         console.print(f"[red]CLI not found on PATH: {', '.join(missing)}[/red]")
         return 2
+
+    if cfg.permissions == "commands":
+        console.print("[yellow]Agents may run shell commands as your user in "
+                      f"{cfg.cwd}. See README > Permissions.[/yellow]")
 
     if args.no_tui:
         if not prompt:
@@ -182,13 +194,14 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
 
     attempts = Table(title="Agent attempts")
     for col in ("#", "Role", "Task", "Agent", "Backend", "Status", "Wall", "In tok", "Out tok",
-                "Cache rd", "Cost", "Error"):
+                "Cache rd", "Cost", "Denied", "Error"):
         attempts.add_column(col)
     for a in store.attempts(run["id"]):
         attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-", a["agent"], a["backend"],
                          a["status"], _secs(a["wall_ms"]), f"{a['input_tokens'] or 0:,}",
                          f"{a['output_tokens'] or 0:,}", f"{a['cache_read_tokens'] or 0:,}",
-                         _cost(a["cost_usd"]), (a["error"] or "")[:60])
+                         _cost(a["cost_usd"]), str(a["permission_denials"] or 0),
+                         (a["error"] or "")[:60])
     console.print(attempts)
     if run["final_output"]:
         console.rule("Final output")

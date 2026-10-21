@@ -53,13 +53,44 @@ tasks disjoint files; use a git branch or a scratch copy for anything you care a
 | `--max-tasks` | 20 | upper bound on planned tasks |
 | `--model` | | model passed to the CLI |
 | `--no-review` | | skip the final review pass |
+| `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
+| `--allow-tool` | | Claude tool rule agents may use without approval, repeatable |
 | `--db` | `~/.orch/orch.db` | SQLite file (also `ORCH_DB`) |
 
-Environment overrides: `ORCH_CLAUDE_BIN`, `ORCH_CODEX_BIN`, and the extra flags passed to
-each CLI, `ORCH_CLAUDE_ARGS` (default `--permission-mode acceptEdits`) and
-`ORCH_CODEX_ARGS` (default `--full-auto --skip-git-repo-check`). Agents can only do what
-those permission flags allow; for example, with the default Claude flags they can edit
-files but shell commands need approval and are refused in `-p` mode.
+Environment overrides: `ORCH_CLAUDE_BIN`, `ORCH_CODEX_BIN`, and extra flags appended to
+each CLI call, `ORCH_CLAUDE_ARGS` and `ORCH_CODEX_ARGS`.
+
+## Permissions
+
+Agents run unattended, so nobody is there to answer a permission prompt. Whatever the CLI
+would ask about is refused instead. `--permissions` decides what agents may do up front.
+
+| Mode | Claude Code | Codex |
+| --- | --- | --- |
+| `edit` (default) | `--permission-mode acceptEdits`: edits files in the working directory; shell commands are refused | `--full-auto`: workspace-write sandbox, no network |
+| `commands` | adds `--allowedTools=Bash`: may run any shell command | adds `sandbox_workspace_write.network_access=true`: commands in the sandbox may use the network |
+
+In `edit` mode agents can't run `node`, `python`, test runners or a headless browser, so
+they can't check their own work. When an agent is refused a tool, orch logs it and
+`orch show` counts it in the **Denied** column.
+
+**Risks of `commands` mode.** Claude agents run shell commands as your user with your
+environment: they can delete or overwrite files, read anything your user can read
+(including credentials such as `~/.ssh` or cloud config), install packages, and reach the
+network. Instructions hidden in files or web pages an agent reads could steer those
+commands. Ten agents in parallel also means ten times the chance of a bad command.
+Codex keeps its sandbox: writes are limited to the working directory, but it gains network
+access.
+
+To reduce the risk:
+
+- Run it in a disposable checkout, git worktree, container or VM, not your home folder.
+- Commit or stash first so `git diff` shows exactly what changed.
+- Narrow Claude to the commands you need instead of all of Bash:
+  `orch "..." --permissions commands --allow-tool 'Bash(npm test:*)' --allow-tool 'Bash(node:*)'`.
+  `--allow-tool` also works in `edit` mode for a single extra rule.
+
+orch has no mode that turns permission checks off entirely.
 
 ## How it works
 
