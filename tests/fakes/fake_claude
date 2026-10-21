@@ -19,7 +19,8 @@ def finish(text, is_error=False, code=0):
     sys.exit(code)
 
 
-emit({"type": "system", "subtype": "init", "session_id": "sess-1"})
+model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "claude-opus-5-5"
+emit({"type": "system", "subtype": "init", "session_id": "sess-1", "model": model})
 if "You are the planner" in prompt:
     finish(os.environ.get("FAKE_PLAN") or json.dumps({"tasks": [
         {"id": "t1", "title": "first", "prompt": "do one"},
@@ -27,7 +28,7 @@ if "You are the planner" in prompt:
         {"id": "t3", "title": "third", "prompt": "do three", "depends_on": ["t1", "t2"]},
     ]}))
 if "You are the reviewer" in prompt:
-    finish("FINAL: all good")
+    finish(os.environ.get("FAKE_REVIEW") or "FINAL: all good")
 
 key = prompt.split("Your task (", 1)[1].split(":", 1)[0]
 fail_once = os.environ.get("FAKE_FAIL_ONCE", "").split(",")

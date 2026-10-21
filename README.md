@@ -35,11 +35,13 @@ pipx install .          # or: python -m venv .venv && .venv/bin/pip install .
 ```bash
 orch                                   # open the dashboard and type a prompt
 orch "Add a /health endpoint with tests" -n 5
-orch run "..." --backend mixed         # alternate claude and codex across retries
+orch run "..." --backend mixed         # alternate claude and codex agents
+orch "..." -a claude:opus:low*4 -a codex:gpt-5-codex:high*2   # per-agent model and effort
 orch run - --no-tui < goal.txt         # plain log output, prompt from stdin
 orch runs                              # recent runs with tokens and cost
 orch show 4                            # tasks, every agent attempt, final output
-orch stats --run 4                     # per backend/role and per agent metrics
+orch stats --run 4                     # per model/effort/role and per agent metrics
+orch rate 17 0.6                       # record your own 0-1 score for attempt #17
 ```
 
 Agents run in the current directory (or `-C DIR`). The planner is told to give parallel
@@ -47,14 +49,15 @@ tasks disjoint files; use a git branch or a scratch copy for anything you care a
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `-n, --agents` | 10 | parallel agents (1 to 10) |
-| `-b, --backend` | claude | `claude`, `codex` or `mixed` for workers |
-| `--planner` | claude | CLI used for planning and review |
+| `-n, --agents` | 10, or one per `--agent` | parallel agents (1 to 10) |
+| `-a, --agent` | | agent profile, repeatable; see [Agent profiles](#agent-profiles) |
+| `-b, --backend` | claude | without `--agent`: `claude`, `codex` or `mixed` for all workers |
+| `--model`, `--effort` | CLI default | without `--agent`: model and reasoning effort for all agents |
+| `--planner` | claude | profile used for planning and review |
 | `--max-attempts` | 3 | tries per task before it is marked failed |
 | `--timeout` | 900 | seconds per attempt |
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
-| `--model` | | model passed to the CLI |
 | `--no-review` | | skip the final review pass |
 | `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
 | `--allow-tool` | | Claude tool rule agents may use without approval, repeatable |
@@ -102,18 +105,59 @@ orch has no mode that turns permission checks off entirely.
 2. **Schedule.** Tasks whose dependencies are done go to idle agent slots, at most `-n` at
    a time. Dependent tasks receive their dependencies' output in their prompt.
 3. **Supervise.** Each attempt has a total timeout and a stall timeout. A failed, timed-out
-   or stalled attempt is retried on a *different* agent slot, rotating to the other CLI in
-   `mixed` mode, with the previous error in the prompt. After `--max-attempts` the task is
+   or stalled attempt is retried on a *different* agent slot (so with mixed profiles, often
+   a different CLI or model), with the previous error in the prompt. After `--max-attempts` the task is
    failed and its dependents are skipped.
-4. **Review.** A reviewer call checks the results and writes the final answer.
+4. **Review.** A reviewer call checks the results, writes the final answer, and scores each
+   task from 0 to 1. Each score is stored on the attempt that produced the accepted result.
+
+## Agent profiles
+
+Each agent slot runs one profile: a CLI, a model and a reasoning effort, written as
+`backend[:model[:effort]][*count]`.
+
+| Spec | Meaning |
+| --- | --- |
+| `claude` | Claude Code with its default model and effort |
+| `claude:opus:low` | Claude Code, `--model opus --effort low` |
+| `claude::max` | default model, `--effort max` |
+| `codex:gpt-5-codex:high*3` | three Codex agents, `--model gpt-5-codex -c model_reasoning_effort=high` |
+
+Slots take the profiles in order and cycle when `-n` is larger. Claude efforts are `low`,
+`medium`, `high`, `xhigh` and `max`; Codex efforts are `minimal`, `low`, `medium`, `high` and
+`xhigh`. The dashboard and logs name each agent by its profile, for example
+`agent-1 Claude Opus 5.5 Low`. When the CLI reports the model it actually used (Claude does,
+so an alias like `opus` resolves to `claude-opus-5-5`), that model is shown and stored.
+
+### Data for choosing models
+
+Every attempt stores its profile in separate columns, so you can compare models directly:
+
+```sql
+SELECT backend, COALESCE(model_resolved, model) AS model, effort,
+       COUNT(*) AS n, AVG(status = 'ok') AS success, AVG(wall_ms) / 1000.0 AS avg_s,
+       AVG(input_tokens + output_tokens) AS avg_tokens, AVG(cost_usd) AS avg_cost,
+       AVG(score) AS avg_score
+FROM attempts WHERE role = 'worker'
+GROUP BY 1, 2, 3 ORDER BY avg_score DESC;
+```
+
+`orch stats` shows the same numbers. Scores come from the reviewer (`score_source =
+'reviewer'`) or from you with `orch rate ATTEMPT_ID SCORE` (`'human'`, which replaces the
+reviewer's score).
 
 ## Metrics schema
 
 - `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output, timestamps.
 - `tasks`: per planned task, status, attempts, dependencies, output, timestamps.
-- `attempts`: one row per CLI call (planner, worker or reviewer) with agent slot, backend,
-  status, `wall_ms`, input/output/cache tokens, `cost_usd` (Claude only), exit code,
-  session id and error.
+- `attempts`: one row per CLI call (planner, worker or reviewer) with:
+  - who: agent slot, `backend`, `model` (requested), `model_resolved` (reported by the CLI),
+    `effort`, `label`
+  - outcome: `status`, `error`, `exit_code`, `score` (0 to 1) and `score_source`
+  - cost: `wall_ms`, input/output/cache tokens, `cost_usd` (Claude only), `num_turns`,
+    `permission_denials`, `session_id`
+
+  Older databases gain the new columns automatically.
 
 Query it directly with `sqlite3 ~/.orch/orch.db`.
 

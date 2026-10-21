@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS attempts (
     role               TEXT NOT NULL,          -- planner | worker | reviewer
     agent              TEXT NOT NULL,          -- slot name, e.g. agent-3
     backend            TEXT NOT NULL,          -- claude | codex
+    model              TEXT,                   -- model requested (NULL = CLI default)
+    model_resolved     TEXT,                   -- model the CLI reported using
+    effort             TEXT,                   -- reasoning effort (NULL = CLI default)
+    label              TEXT,                   -- display name, e.g. "Claude Opus 5.5 Low"
     status             TEXT NOT NULL,          -- running | ok | failed | timeout | stalled | cancelled
     started_at         REAL NOT NULL,
     finished_at        REAL,
@@ -53,7 +57,10 @@ CREATE TABLE IF NOT EXISTS attempts (
     exit_code          INTEGER,
     session_id         TEXT,
     error              TEXT,
-    permission_denials INTEGER DEFAULT 0     -- tool calls refused for lack of approval
+    permission_denials INTEGER DEFAULT 0,    -- tool calls refused for lack of approval
+    num_turns          INTEGER,                -- agent turns, when the CLI reports them
+    score              REAL,                   -- quality 0..1, see set_score()
+    score_source       TEXT                    -- reviewer | human | ...
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
@@ -71,10 +78,20 @@ class Store:
         self.conn.executescript(SCHEMA)
         self._migrate()
 
+    # columns added after the first release, so older databases get them too
+    _ADDED_COLUMNS = {
+        "permission_denials": "INTEGER DEFAULT 0",
+        "model": "TEXT", "model_resolved": "TEXT", "effort": "TEXT", "label": "TEXT",
+        "num_turns": "INTEGER", "score": "REAL", "score_source": "TEXT",
+    }
+
     def _migrate(self) -> None:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(attempts)")}
-        if "permission_denials" not in cols:
-            self._exec("ALTER TABLE attempts ADD COLUMN permission_denials INTEGER DEFAULT 0")
+        for name, decl in self._ADDED_COLUMNS.items():
+            if name not in cols:
+                self._exec(f"ALTER TABLE attempts ADD COLUMN {name} {decl}")
+        self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
+                   "ON attempts(backend, model_resolved, effort)")
 
     def close(self) -> None:
         self.conn.close()
@@ -108,14 +125,23 @@ class Store:
         self._update("tasks", task_id, fields)
 
     # attempts
-    def start_attempt(self, run_id: int, task_id: int | None, role: str,
-                      agent: str, backend: str) -> int:
+    def start_attempt(self, run_id: int, task_id: int | None, role: str, agent: str,
+                      backend: str, model: str | None = None, effort: str | None = None,
+                      label: str | None = None) -> int:
         cur = self._exec(
-            "INSERT INTO attempts (run_id, task_id, role, agent, backend, status, started_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (run_id, task_id, role, agent, backend, "running", time.time()),
+            "INSERT INTO attempts (run_id, task_id, role, agent, backend, model, effort, label,"
+            " status, started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (run_id, task_id, role, agent, backend, model, effort, label, "running", time.time()),
         )
         return cur.lastrowid
+
+    def set_score(self, attempt_id: int, score: float, source: str) -> bool:
+        """Record a 0..1 quality score for an attempt. Returns False if no such attempt."""
+        if not 0 <= score <= 1:
+            raise ValueError("score must be between 0 and 1")
+        cur = self._exec("UPDATE attempts SET score = ?, score_source = ? WHERE id = ?",
+                         (score, source, attempt_id))
+        return cur.rowcount == 1
 
     def finish_attempt(self, attempt_id: int, **fields: Any) -> None:
         fields.setdefault("finished_at", time.time())
@@ -155,26 +181,31 @@ class Store:
             (run_id,),
         ).fetchall()
 
-    def backend_stats(self, run_id: int | None = None) -> list[sqlite3.Row]:
+    def profile_stats(self, run_id: int | None = None) -> list[sqlite3.Row]:
+        """Per backend, model, effort and role: the numbers for choosing models."""
         where, params = ("WHERE run_id = ?", (run_id,)) if run_id else ("", ())
         return self.conn.execute(
-            f"""SELECT backend, role, COUNT(*) AS n,
+            f"""SELECT backend, COALESCE(model_resolved, model) AS model, effort, role,
+                       MAX(label) AS label, COUNT(*) AS n,
                        SUM(status = 'ok') AS ok,
                        AVG(wall_ms) AS avg_ms,
                        SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
                        SUM(output_tokens) AS out_tok,
-                       SUM(cost_usd) AS cost
+                       SUM(cost_usd) AS cost,
+                       AVG(score) AS avg_score, COUNT(score) AS n_scored
                 FROM attempts {where}
-                GROUP BY backend, role ORDER BY backend, role""",
+                GROUP BY backend, COALESCE(model_resolved, model), effort, role
+                ORDER BY role DESC, backend, model, effort""",
             params,
         ).fetchall()
 
     def agent_stats(self, run_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
-            """SELECT agent, COUNT(*) AS n, SUM(status = 'ok') AS ok,
+            """SELECT agent, MAX(label) AS label, COUNT(*) AS n, SUM(status = 'ok') AS ok,
                       SUM(wall_ms) AS busy_ms,
                       SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
-                      SUM(output_tokens) AS out_tok, SUM(cost_usd) AS cost
+                      SUM(output_tokens) AS out_tok, SUM(cost_usd) AS cost,
+                      AVG(score) AS avg_score
                FROM attempts WHERE run_id = ? GROUP BY agent ORDER BY agent""",
             (run_id,),
         ).fetchall()

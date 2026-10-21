@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config
+from .profiles import AgentProfile
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
 
@@ -37,6 +38,8 @@ class AgentResult:
     wall_ms: int = 0
     events: int = 0
     denied_tools: list[str] = field(default_factory=list)
+    model_resolved: str | None = None  # the model the CLI reports it used
+    num_turns: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -60,6 +63,8 @@ class AgentResult:
             "session_id": self.session_id,
             "error": self.error,
             "permission_denials": len(self.denied_tools),
+            "model_resolved": self.model_resolved,
+            "num_turns": self.num_turns,
         }
 
 
@@ -77,7 +82,7 @@ class Backend:
     def __init__(self, cfg: Config):
         self.cfg = cfg
 
-    def command(self, prompt: str) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
         raise NotImplementedError
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
@@ -89,16 +94,19 @@ class ClaudeBackend(Backend):
 
     name = "claude"
 
-    def command(self, prompt: str) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
         cmd = [self.cfg.claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose"]
-        if self.cfg.model:
-            cmd += ["--model", self.cfg.model]
+        if profile.model:
+            cmd += ["--model", profile.model]
+        if profile.effort:
+            cmd += ["--effort", profile.effort]
         return cmd + self.cfg.claude_permission_args() + self.cfg.claude_args
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")
-        if kind == "system" and obj.get("session_id"):
-            res.session_id = obj["session_id"]
+        if kind == "system":
+            res.session_id = obj.get("session_id") or res.session_id
+            res.model_resolved = obj.get("model") or res.model_resolved
         elif kind == "assistant":
             for block in (obj.get("message") or {}).get("content") or []:
                 if block.get("type") == "text" and block.get("text"):
@@ -110,6 +118,7 @@ class ClaudeBackend(Backend):
                 st.error = obj.get("result") or obj.get("subtype")
             res.session_id = obj.get("session_id") or res.session_id
             res.cost_usd = obj.get("total_cost_usd", res.cost_usd)
+            res.num_turns = obj.get("num_turns", res.num_turns)
             res.denied_tools = [d.get("tool_name", "?") for d in obj.get("permission_denials") or []]
             usage = obj.get("usage") or {}
             res.input_tokens = int(usage.get("input_tokens") or 0)
@@ -124,16 +133,19 @@ class CodexBackend(Backend):
 
     name = "codex"
 
-    def command(self, prompt: str) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
         cmd = [self.cfg.codex_bin, "exec", "--json"]
-        if self.cfg.model:
-            cmd += ["--model", self.cfg.model]
+        if profile.model:
+            cmd += ["--model", profile.model]
+        if profile.effort:
+            cmd += ["-c", f"model_reasoning_effort={profile.effort}"]
         return cmd + self.cfg.codex_permission_args() + self.cfg.codex_args + [prompt]
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")
         if kind == "thread.started":
             res.session_id = obj.get("thread_id")
+            res.model_resolved = obj.get("model") or res.model_resolved
         elif kind == "item.completed":
             item = obj.get("item") or {}
             if item.get("type") in ("agent_message", "assistant_message") and item.get("text"):
@@ -150,7 +162,9 @@ class CodexBackend(Backend):
         elif isinstance(obj.get("msg"), dict):  # legacy format
             msg = obj["msg"]
             mtype = msg.get("type")
-            if mtype == "agent_message" and msg.get("message"):
+            if mtype == "session_configured":
+                res.model_resolved = msg.get("model") or res.model_resolved
+            elif mtype == "agent_message" and msg.get("message"):
                 st.messages.append(msg["message"])
             elif mtype == "token_count":
                 usage = (msg.get("info") or {}).get("total_token_usage") or msg
@@ -180,6 +194,7 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
 
 async def run_agent(
     backend: Backend,
+    profile: AgentProfile,
     prompt: str,
     cwd: Path,
     timeout: float,
@@ -197,7 +212,7 @@ async def run_agent(
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
-            *backend.command(prompt),
+            *backend.command(prompt, profile),
             cwd=str(cwd),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,

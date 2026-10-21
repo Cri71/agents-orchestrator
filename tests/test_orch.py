@@ -6,10 +6,13 @@ import pytest
 from orch.agents import ClaudeBackend, CodexBackend, run_agent
 from orch.config import Config
 from orch.planner import parse_plan
+from orch.profiles import AgentProfile
 from orch.store import Store
 from orch.supervisor import Supervisor
 
 FAKES = Path(__file__).parent / "fakes"
+CLAUDE = AgentProfile("claude")
+CODEX = AgentProfile("codex")
 
 
 @pytest.fixture
@@ -44,27 +47,27 @@ def test_parse_plan_rejects_cycles():
 
 
 async def test_claude_adapter_metrics(cfg):
-    res = await run_agent(ClaudeBackend(cfg), "Your task (t9: x)", cfg.cwd, 10, 5)
+    res = await run_agent(ClaudeBackend(cfg), CLAUDE, "Your task (t9: x)", cfg.cwd, 10, 5)
     assert res.ok and res.text == "done t9"
     assert (res.input_tokens, res.output_tokens, res.cache_read_tokens) == (100, 50, 10)
     assert res.cost_usd == 0.01 and res.session_id == "sess-1"
 
 
 async def test_codex_adapter_metrics(cfg):
-    res = await run_agent(CodexBackend(cfg), "Your task (t4: x)", cfg.cwd, 10, 5)
+    res = await run_agent(CodexBackend(cfg), CODEX, "Your task (t4: x)", cfg.cwd, 10, 5)
     assert res.ok and res.text == "codex did t4"
     assert (res.input_tokens, res.cache_read_tokens, res.output_tokens) == (200, 20, 30)
 
 
 async def test_missing_binary(cfg):
     cfg.claude_bin = "/nonexistent/claude"
-    res = await run_agent(ClaudeBackend(cfg), "x", cfg.cwd, 10, 5)
+    res = await run_agent(ClaudeBackend(cfg), CLAUDE, "x", cfg.cwd, 10, 5)
     assert res.status == "failed" and "could not start" in res.error
 
 
 async def test_stall_is_detected(cfg, monkeypatch):
     monkeypatch.setenv("FAKE_HANG", "t1")
-    res = await run_agent(ClaudeBackend(cfg), "Your task (t1: x)", cfg.cwd, 10, 0.5)
+    res = await run_agent(ClaudeBackend(cfg), CLAUDE, "Your task (t1: x)", cfg.cwd, 10, 0.5)
     assert res.status == "stalled"
 
 
@@ -77,7 +80,7 @@ async def test_full_run_records_metrics(cfg, store):
         {"t1": "done", "t2": "done", "t3": "done"}
     roles = [a["role"] for a in store.attempts(run_id)]
     assert roles[0] == "planner" and roles[-1] == "reviewer" and roles.count("worker") == 3
-    stats = {r["role"]: r for r in store.backend_stats(run_id)}
+    stats = {r["role"]: r for r in store.profile_stats(run_id)}
     assert stats["worker"]["in_tok"] == 3 * 115 and stats["worker"]["out_tok"] == 150
     # t3 depends on t1 and t2, so it starts after both finish
     t = {r["key"]: r for r in store.tasks(run_id)}
@@ -95,7 +98,8 @@ async def test_failed_task_is_reassigned(cfg, store, monkeypatch):
 
 
 async def test_mixed_backends_switch_on_retry(cfg, store, monkeypatch):
-    cfg.backends = ["claude", "codex"]
+    # agent-1 is Claude and agent-2 Codex; a retry moves to the other agent and its CLI
+    cfg.profiles, cfg.agents = [CLAUDE, CODEX], 2
     monkeypatch.setenv("FAKE_FAIL_ONCE", "t1")
     sup = Supervisor(cfg, store)
     run_id = await sup.run("build it")
@@ -184,20 +188,20 @@ def test_config_rejects_zero_limits():
 
 def test_permission_flags_default_to_edit_only():
     cfg = Config()
-    assert ClaudeBackend(cfg).command("p")[-2:] == ["--permission-mode", "acceptEdits"]
-    assert not any("allowedTools" in a for a in ClaudeBackend(cfg).command("p"))
-    codex = CodexBackend(cfg).command("p")
+    assert ClaudeBackend(cfg).command("p", CLAUDE)[-2:] == ["--permission-mode", "acceptEdits"]
+    assert not any("allowedTools" in a for a in ClaudeBackend(cfg).command("p", CLAUDE))
+    codex = CodexBackend(cfg).command("p", CODEX)
     assert "--full-auto" in codex and not any("network_access" in a for a in codex)
-    assert not any("dangerously" in a for a in ClaudeBackend(cfg).command("p") + codex)
+    assert not any("dangerously" in a for a in ClaudeBackend(cfg).command("p", CLAUDE) + codex)
 
 
 def test_permission_flags_commands_mode():
     cfg = Config(permissions="commands", claude_args=[], codex_args=[])
-    assert "--allowedTools=Bash" in ClaudeBackend(cfg).command("p")
-    codex = CodexBackend(cfg).command("p")
+    assert "--allowedTools=Bash" in ClaudeBackend(cfg).command("p", CLAUDE)
+    codex = CodexBackend(cfg).command("p", CODEX)
     assert "sandbox_workspace_write.network_access=true" in codex and codex[-1] == "p"
     narrowed = Config(permissions="commands", allowed_tools=["Bash(npm test:*)", "Bash(node:*)"])
-    assert "--allowedTools=Bash(npm test:*),Bash(node:*)" in ClaudeBackend(narrowed).command("p")
+    assert "--allowedTools=Bash(npm test:*),Bash(node:*)" in ClaudeBackend(narrowed).command("p", CLAUDE)
     with pytest.raises(ValueError):
         Config(permissions="everything")
 
@@ -232,3 +236,117 @@ def test_old_database_is_migrated(tmp_path):
     cols = {r["name"] for r in s.conn.execute("PRAGMA table_info(attempts)")}
     assert "permission_denials" in cols
     s.close()
+
+
+@pytest.mark.parametrize("model, name", [
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-opus-5-5[1m]", "Opus 5.5"),
+    ("claude-sonnet-4-5-20250929", "Sonnet 4.5"),
+    ("claude-haiku-5", "Haiku 5"),
+    ("opus", "Opus"),
+    ("gpt-5-codex", "GPT-5 Codex"),
+    ("gpt-5.1", "GPT-5.1"),
+    (None, "default"),
+])
+def test_model_display_name(model, name):
+    from orch.profiles import model_display_name
+
+    assert model_display_name(model) == name
+
+
+def test_parse_spec_and_labels():
+    from orch.profiles import parse_spec
+
+    (p,) = parse_spec("claude:claude-opus-5-5:low")
+    assert (p.backend, p.model, p.effort) == ("claude", "claude-opus-5-5", "low")
+    assert p.label() == "Claude Opus 5.5 Low"
+    assert p.label("claude-sonnet-5-5") == "Claude Sonnet 5.5 Low"  # reported model wins
+    assert parse_spec("codex:gpt-5-codex:high*3") == [AgentProfile("codex", "gpt-5-codex", "high")] * 3
+    assert parse_spec("claude::max") == [AgentProfile("claude", None, "max")]
+    assert AgentProfile("claude").label() == "Claude default"
+    for bad in ("gemini", "claude:opus:turbo", "codex:x:max", "a:b:c:d", "claude*0"):
+        with pytest.raises(ValueError):
+            parse_spec(bad)
+
+
+def test_model_and_effort_flags():
+    cfg = Config(claude_args=[], codex_args=[])
+    claude = ClaudeBackend(cfg).command("p", AgentProfile("claude", "opus", "low"))
+    assert claude[claude.index("--model") + 1] == "opus"
+    assert claude[claude.index("--effort") + 1] == "low"
+    codex = CodexBackend(cfg).command("p", AgentProfile("codex", "gpt-5-codex", "high"))
+    assert codex[codex.index("--model") + 1] == "gpt-5-codex"
+    assert "model_reasoning_effort=high" in codex and codex[-1] == "p"
+    assert "--effort" not in ClaudeBackend(cfg).command("p", CLAUDE)
+
+
+def test_slots_cycle_through_profiles():
+    a, b = AgentProfile("claude", "opus", "low"), AgentProfile("codex")
+    assert Config(agents=3, profiles=[a, b]).slot_profiles() == [a, b, a]
+    assert Config(backends=["claude", "codex"], model="m", effort="high").profiles == [
+        AgentProfile("claude", "m", "high"), AgentProfile("codex", "m", "high")]
+
+
+async def test_attempts_record_profile_columns(cfg, store):
+    cfg.profiles = [AgentProfile("claude", "claude-opus-5-5", "low"),
+                    AgentProfile("claude", "claude-sonnet-5-5", "high")]
+    cfg.planner = AgentProfile("claude", "claude-haiku-5", None)
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    rows = store.attempts(run_id)
+    planner = rows[0]
+    assert (planner["role"], planner["model"], planner["effort"]) == ("planner", "claude-haiku-5", None)
+    labels = {(r["agent"], r["label"], r["model_resolved"], r["effort"])
+              for r in rows if r["role"] == "worker"}
+    assert ("agent-1", "Claude Opus 5.5 Low", "claude-opus-5-5", "low") in labels
+    assert ("agent-2", "Claude Sonnet 5.5 High", "claude-sonnet-5-5", "high") in labels
+    assert sup.slots[2].label == "Claude Opus 5.5 Low"
+    stats = store.profile_stats(run_id)
+    worker_models = {r["model"] for r in stats if r["role"] == "worker"}
+    assert {"claude-opus-5-5", "claude-sonnet-5-5"} <= worker_models
+
+
+async def test_reviewer_scores_are_stored(cfg, store, monkeypatch):
+    monkeypatch.setenv("FAKE_REVIEW", 'All done.\nSCORES: {"t1": 0.8, "t2": 1, "t3": 1.7, "zz": 0.1}')
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    assert sup.final_output == "All done."
+    scores = {r["task_key"]: (r["score"], r["score_source"])
+              for r in store.attempts(run_id) if r["role"] == "worker"}
+    assert scores == {"t1": (0.8, "reviewer"), "t2": (1.0, "reviewer"), "t3": (1.0, "reviewer")}
+    assert [r["avg_score"] for r in store.profile_stats(run_id) if r["role"] == "worker"] == \
+        [pytest.approx((0.8 + 1 + 1) / 3)]
+
+
+def test_split_scores_ignores_bad_lines():
+    from orch.planner import split_scores
+
+    assert split_scores("answer") == ("answer", {})
+    assert split_scores("answer\nSCORES: not json") == ("answer\nSCORES: not json", {})
+    assert split_scores('x\n```\nSCORES: {"t1": "high", "t2": 0.5}\n```') == ("x", {"t2": 0.5})
+
+
+def test_cli_agent_specs_and_rate(cfg, tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+
+    import orch.cli
+    from orch.cli import main
+
+    monkeypatch.setattr(orch.cli, "console", Console(width=300))
+
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    db = str(tmp_path / "cli.db")
+    assert main(["--db", db, "run", "build it", "--no-tui", "-C", str(tmp_path), "--no-review",
+                 "-a", "claude:claude-opus-5-5:low", "-a", "claude:claude-sonnet-5-5:high*2",
+                 "--planner", "claude:claude-haiku-5"]) == 0
+    s = Store(db)
+    workers = [r for r in s.attempts(1) if r["role"] == "worker"]
+    assert {r["agent"] for r in workers} <= {"agent-1", "agent-2", "agent-3"}
+    first = workers[0]["id"]
+    s.close()
+    assert main(["--db", db, "rate", str(first), "0.25"]) == 0
+    assert main(["--db", db, "rate", "999", "0.5"]) == 1
+    assert main(["--db", db, "rate", str(first), "2"]) == 2
+    assert main(["--db", db, "stats"]) == 0
+    out = capsys.readouterr().out
+    assert "Opus 5.5 Low" in out and "0.25" in out and "Haiku 5" in out

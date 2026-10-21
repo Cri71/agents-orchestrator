@@ -87,7 +87,31 @@ Goal:
 
 Task results:
 {body}
+
+After the answer, on the very last line, rate how well each task's result does what its
+task asked, from 0 (useless) to 1 (fully correct and complete), as one line of JSON:
+{SCORES_TAG} {{"t1": 0.9, "t2": 0.4}}
 """
+
+
+SCORES_TAG = "SCORES:"
+
+
+def split_scores(text: str) -> tuple[str, dict[str, float]]:
+    """Remove the reviewer's trailing SCORES line and return (answer, {task key: score})."""
+    idx = text.rfind(SCORES_TAG)
+    if idx == -1:
+        return text, {}
+    try:
+        raw = json.loads(text[idx + len(SCORES_TAG):].strip().strip("`").strip())
+    except json.JSONDecodeError:
+        return text, {}
+    scores: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                scores[str(key)] = min(1.0, max(0.0, float(val)))
+    return text[:idx].rstrip().rstrip("`").rstrip(), scores
 
 
 def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:

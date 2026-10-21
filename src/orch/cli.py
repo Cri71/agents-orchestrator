@@ -14,24 +14,31 @@ from rich.markdown import Markdown
 from rich.table import Table
 
 from .config import BACKENDS, PERMISSIONS, Config, default_db_path
+from .profiles import parse_spec
 from .store import Store
 
 console = Console()
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("-n", "--agents", type=int, default=10, help="parallel agents, 1-10 (default 10)")
+    p.add_argument("-n", "--agents", type=int, default=None,
+                   help="parallel agents, 1-10 (default: one per --agent profile, else 10)")
+    p.add_argument("-a", "--agent", action="append", default=[], metavar="SPEC",
+                   help="agent profile backend[:model[:effort]][*count], e.g. claude:opus:low "
+                        "or codex:gpt-5-codex:high*3; repeatable, slots cycle through them")
     p.add_argument("-b", "--backend", choices=[*BACKENDS, "mixed"], default="claude",
-                   help="CLI used by workers; 'mixed' alternates claude and codex (default claude)")
-    p.add_argument("--planner", choices=BACKENDS, default="claude",
-                   help="CLI used for planning and review (default claude)")
+                   help="shorthand when no --agent is given: CLI for all agents; 'mixed' "
+                        "alternates claude and codex (default claude)")
+    p.add_argument("--effort", help="shorthand when no --agent is given: reasoning effort")
+    p.add_argument("--planner", default="claude", metavar="SPEC",
+                   help="profile for planning and review, same format as --agent (default claude)")
     p.add_argument("-C", "--cwd", type=Path, default=Path.cwd(), help="working directory for agents")
     p.add_argument("--max-tasks", type=int, default=20)
     p.add_argument("--max-attempts", type=int, default=3, help="tries per task before giving up")
     p.add_argument("--timeout", type=float, default=900, help="seconds per attempt (default 900)")
     p.add_argument("--stall-timeout", type=float, default=300,
                    help="seconds without output before an agent counts as stalled (default 300)")
-    p.add_argument("--model", help="model passed to the CLI")
+    p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
     p.add_argument("--no-review", action="store_true", help="skip the final review pass")
     p.add_argument("--permissions", choices=PERMISSIONS, default="edit",
                    help="edit: agents only edit files (default). commands: agents may also run "
@@ -57,14 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="show tasks, attempts and the final output of a run")
     show.add_argument("run_id", type=int)
 
-    stats = sub.add_parser("stats", help="token, time and success metrics per backend and agent")
+    stats = sub.add_parser("stats", help="tokens, time, success and score per model and agent")
     stats.add_argument("--run", type=int, help="limit to one run")
+
+    rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
+    rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
+    rate.add_argument("score", type=float)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in ("run", "runs", "show", "stats", "-h", "--help", "--db"):
+    if not argv or argv[0] not in ("run", "runs", "show", "stats", "rate", "-h", "--help", "--db"):
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
     args = build_parser().parse_args(argv)
     store = Store(args.db or default_db_path())
@@ -77,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_show(args, store)
         if args.cmd == "stats":
             return cmd_stats(args, store)
+        if args.cmd == "rate":
+            return cmd_rate(args, store)
         build_parser().print_help()
         return 0
     finally:
@@ -88,10 +101,16 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if prompt == "-":
         prompt = sys.stdin.read().strip()
     try:
+        profiles = [p for spec in args.agent for p in parse_spec(spec)]
+        planner = parse_spec(args.planner)
+        if len(planner) != 1:
+            raise ValueError("--planner takes a single profile")
         cfg = Config(
-            agents=args.agents,
+            agents=args.agents if args.agents is not None else (len(profiles) or 10),
             backends=list(BACKENDS) if args.backend == "mixed" else [args.backend],
-            planner_backend=args.planner,
+            profiles=profiles,
+            planner=planner[0],
+            effort=args.effort,
             cwd=args.cwd.resolve(),
             max_tasks=args.max_tasks,
             max_attempts=args.max_attempts,
@@ -106,7 +125,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
-    missing = [b for b in {*cfg.backends, cfg.planner_backend}
+    missing = [b for b in {*cfg.backends, cfg.planner.backend}
                if not shutil.which(cfg.claude_bin if b == "claude" else cfg.codex_bin)]
     if missing:
         console.print(f"[red]CLI not found on PATH: {', '.join(missing)}[/red]")
@@ -193,14 +212,15 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
     console.print(tasks)
 
     attempts = Table(title="Agent attempts")
-    for col in ("#", "Role", "Task", "Agent", "Backend", "Status", "Wall", "In tok", "Out tok",
-                "Cache rd", "Cost", "Denied", "Error"):
+    for col in ("#", "Role", "Task", "Agent", "Model", "Status", "Wall", "In tok", "Out tok",
+                "Cache rd", "Cost", "Score", "Denied", "Error"):
         attempts.add_column(col)
     for a in store.attempts(run["id"]):
-        attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-", a["agent"], a["backend"],
+        attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-", a["agent"],
+                         a["label"] or a["backend"],
                          a["status"], _secs(a["wall_ms"]), f"{a['input_tokens'] or 0:,}",
                          f"{a['output_tokens'] or 0:,}", f"{a['cache_read_tokens'] or 0:,}",
-                         _cost(a["cost_usd"]), str(a["permission_denials"] or 0),
+                         _cost(a["cost_usd"]), _score(a["score"]), str(a["permission_denials"] or 0),
                          (a["error"] or "")[:60])
     console.print(attempts)
     if run["final_output"]:
@@ -209,23 +229,45 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def _score(s: float | None) -> str:
+    return f"{s:.2f}" if s is not None else "-"
+
+
 def cmd_stats(args: argparse.Namespace, store: Store) -> int:
-    table = Table(title="By backend and role" + (f" (run #{args.run})" if args.run else ""))
-    for col in ("Backend", "Role", "Attempts", "Success", "Avg wall", "In tok", "Out tok", "Cost"):
+    table = Table(title="By model, effort and role" + (f" (run #{args.run})" if args.run else ""))
+    for col in ("Profile", "Model id", "Effort", "Role", "Attempts", "Success", "Avg wall",
+                "In tok", "Out tok", "Cost", "Avg score"):
         table.add_column(col)
-    for r in store.backend_stats(args.run):
+    for r in store.profile_stats(args.run):
         rate = f"{100 * (r['ok'] or 0) / r['n']:.0f}%" if r["n"] else "-"
-        table.add_row(r["backend"], r["role"], str(r["n"]), rate, _secs(r["avg_ms"]),
-                      f"{r['in_tok'] or 0:,}", f"{r['out_tok'] or 0:,}", _cost(r["cost"]))
+        score = f"{r['avg_score']:.2f} ({r['n_scored']})" if r["n_scored"] else "-"
+        table.add_row(r["label"] or r["backend"], r["model"] or "default", r["effort"] or "default",
+                      r["role"], str(r["n"]), rate, _secs(r["avg_ms"]), f"{r['in_tok'] or 0:,}",
+                      f"{r['out_tok'] or 0:,}", _cost(r["cost"]), score)
     console.print(table)
     if args.run:
         per_agent = Table(title="By agent")
-        for col in ("Agent", "Attempts", "OK", "Busy", "In tok", "Out tok", "Cost"):
+        for col in ("Agent", "Profile", "Attempts", "OK", "Busy", "In tok", "Out tok", "Cost",
+                    "Avg score"):
             per_agent.add_column(col)
         for r in store.agent_stats(args.run):
-            per_agent.add_row(r["agent"], str(r["n"]), str(r["ok"] or 0), _secs(r["busy_ms"]),
-                              f"{r['in_tok'] or 0:,}", f"{r['out_tok'] or 0:,}", _cost(r["cost"]))
+            per_agent.add_row(r["agent"], r["label"] or "-", str(r["n"]), str(r["ok"] or 0),
+                              _secs(r["busy_ms"]), f"{r['in_tok'] or 0:,}",
+                              f"{r['out_tok'] or 0:,}", _cost(r["cost"]), _score(r["avg_score"]))
         console.print(per_agent)
+    return 0
+
+
+def cmd_rate(args: argparse.Namespace, store: Store) -> int:
+    try:
+        found = store.set_score(args.attempt_id, args.score, "human")
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    if not found:
+        console.print(f"[red]no attempt #{args.attempt_id}[/red]")
+        return 1
+    console.print(f"attempt #{args.attempt_id} scored {args.score:.2f}")
     return 0
 
 
