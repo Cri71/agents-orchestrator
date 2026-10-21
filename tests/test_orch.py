@@ -324,6 +324,10 @@ def test_split_scores_ignores_bad_lines():
     assert split_scores("answer") == ("answer", {})
     assert split_scores("answer\nSCORES: not json") == ("answer\nSCORES: not json", {})
     assert split_scores('x\n```\nSCORES: {"t1": "high", "t2": 0.5}\n```') == ("x", {"t2": 0.5})
+    # the answer's own closing fence survives an unfenced SCORES line
+    assert split_scores('see:\n```py\nf()\n```\nSCORES: {"t1": 1}') == ("see:\n```py\nf()\n```", {"t1": 1.0})
+    # a SCORES line fenced as json loses its whole fence, opener included
+    assert split_scores('done\n```json\nSCORES: {"t1": 0.5}\n```') == ("done", {"t1": 0.5})
 
 
 def test_cli_agent_specs_and_rate(cfg, tmp_path, monkeypatch, capsys):
@@ -350,3 +354,16 @@ def test_cli_agent_specs_and_rate(cfg, tmp_path, monkeypatch, capsys):
     assert main(["--db", db, "stats"]) == 0
     out = capsys.readouterr().out
     assert "Opus 5.5 Low" in out and "0.25" in out and "Haiku 5" in out
+
+
+def test_cli_shorthand_model_applies_to_planner(cfg, tmp_path, monkeypatch):
+    from orch.cli import main
+
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    db = str(tmp_path / "s.db")
+    assert main(["--db", db, "run", "x", "--no-tui", "-C", str(tmp_path), "-n", "1",
+                 "--model", "claude-opus-5-5", "--effort", "high"]) == 0
+    s = Store(db)
+    rows = {r["role"]: (r["model"], r["effort"]) for r in s.attempts(1)}
+    s.close()
+    assert rows["planner"] == rows["worker"] == rows["reviewer"] == ("claude-opus-5-5", "high")

@@ -30,8 +30,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="shorthand when no --agent is given: CLI for all agents; 'mixed' "
                         "alternates claude and codex (default claude)")
     p.add_argument("--effort", help="shorthand when no --agent is given: reasoning effort")
-    p.add_argument("--planner", default="claude", metavar="SPEC",
-                   help="profile for planning and review, same format as --agent (default claude)")
+    p.add_argument("--planner", metavar="SPEC",
+                   help="profile for planning and review, same format as --agent (default: "
+                        "claude, with --model/--effort if given)")
     p.add_argument("-C", "--cwd", type=Path, default=Path.cwd(), help="working directory for agents")
     p.add_argument("--max-tasks", type=int, default=20)
     p.add_argument("--max-attempts", type=int, default=3, help="tries per task before giving up")
@@ -102,7 +103,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         prompt = sys.stdin.read().strip()
     try:
         profiles = [p for spec in args.agent for p in parse_spec(spec)]
-        planner = parse_spec(args.planner)
+        planner = parse_spec(args.planner) if args.planner else [None]
         if len(planner) != 1:
             raise ValueError("--planner takes a single profile")
         cfg = Config(

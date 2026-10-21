@@ -98,12 +98,19 @@ SCORES_TAG = "SCORES:"
 
 
 def split_scores(text: str) -> tuple[str, dict[str, float]]:
-    """Remove the reviewer's trailing SCORES line and return (answer, {task key: score})."""
+    """Remove the reviewer's trailing SCORES line and return (answer, {task key: score}).
+
+    The line may be wrapped in its own code fence; only that fence is removed, so a
+    code block that ends the answer itself stays intact."""
     idx = text.rfind(SCORES_TAG)
     if idx == -1:
         return text, {}
+    payload = text[idx + len(SCORES_TAG):].strip()
+    fenced = payload.endswith("```")
+    if fenced:
+        payload = payload[:-3].strip()
     try:
-        raw = json.loads(text[idx + len(SCORES_TAG):].strip().strip("`").strip())
+        raw = json.loads(payload)
     except json.JSONDecodeError:
         return text, {}
     scores: dict[str, float] = {}
@@ -111,7 +118,10 @@ def split_scores(text: str) -> tuple[str, dict[str, float]]:
         for key, val in raw.items():
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 scores[str(key)] = min(1.0, max(0.0, float(val)))
-    return text[:idx].rstrip().rstrip("`").rstrip(), scores
+    answer = text[:idx]
+    if fenced:  # drop the fence that opened the SCORES block, e.g. "```json"
+        answer = re.sub(r"```[\w-]*\s*$", "", answer)
+    return answer.rstrip(), scores
 
 
 def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:
