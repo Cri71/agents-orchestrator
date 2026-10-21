@@ -227,7 +227,8 @@ class Supervisor:
         self.store.update_task(task.id, status="running", attempts=task.attempts,
                                started_at=task.started)
         deps = {d: self.tasks[d].output for d in task.planned.depends_on}
-        prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error)
+        prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error,
+                               can_run_commands=self.cfg.permissions == "commands")
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
         self.log(f"{task.key} {verb} to {slot.name} [{backend}]: {task.planned.title}")
         return await self._attempt("worker", slot, backend, prompt, task)
@@ -274,6 +275,11 @@ class Supervisor:
         try:
             res = await run_agent(make_backend(backend_name, self.cfg), prompt, self.cfg.cwd,
                                   self.cfg.task_timeout, self.cfg.stall_timeout, on_event)
+            if res.denied_tools:
+                hint = (" (rerun with --permissions commands to let agents run shell commands)"
+                        if self.cfg.permissions == "edit" else "")
+                self.log(f"{slot.name} was refused {len(res.denied_tools)} tool call(s): "
+                         f"{', '.join(sorted(set(res.denied_tools)))}{hint}")
         finally:
             self.store.finish_attempt(attempt_id, **res.metrics())
             slot.tokens += res.total_tokens

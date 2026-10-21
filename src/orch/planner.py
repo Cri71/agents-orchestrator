@@ -42,7 +42,8 @@ User goal:
 
 
 def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
-                  dep_results: dict[str, str], previous_error: str | None) -> str:
+                  dep_results: dict[str, str], previous_error: str | None,
+                  can_run_commands: bool = False) -> str:
     parts = [
         f"You are {agent_name}, one of several agents working in parallel toward a larger goal.",
         f"Overall goal:\n{goal}",
@@ -56,6 +57,13 @@ def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
             "A previous attempt at this task failed with this error. Avoid repeating it:\n"
             + _truncate(previous_error, 2000)
         )
+    parts.append(
+        "You can run shell commands. Use them to test and check your own work, and "
+        "leave the work in a state that passes those checks."
+        if can_run_commands else
+        "You can edit files but cannot run shell commands, so don't try; note in your "
+        "summary anything that still needs to be run or tested."
+    )
     parts.append(
         "Work only on your task; other agents handle the rest. Do not edit files that "
         "belong to other tasks. Finish with a short summary of what you did and which "

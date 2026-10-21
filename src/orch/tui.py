@@ -77,7 +77,8 @@ class OrchApp(App):
             "Agent", "Status", "Backend", "Task", "Time", "Live tok", "Total tok", "Done", "Fail")
         self.query_one("#tasks", DataTable).add_columns(
             "Task", "Title", "Status", "Agent", "Try", "Time", "Tokens")
-        self.sub_title = f"{self.cfg.agents} agents · {', '.join(self.cfg.backends)} · {self.cfg.cwd}"
+        self.sub_title = (f"{self.cfg.agents} agents · {', '.join(self.cfg.backends)} · "
+                          f"permissions: {self.cfg.permissions} · {self.cfg.cwd}")
         self.set_interval(0.5, self.refresh_tables)
         if self.initial_prompt:
             self.start(self.initial_prompt)

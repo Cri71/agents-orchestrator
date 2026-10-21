@@ -180,3 +180,55 @@ def test_config_rejects_zero_limits():
         Config(max_tasks=0)
     with pytest.raises(ValueError):
         Config(max_attempts=0)
+
+
+def test_permission_flags_default_to_edit_only():
+    cfg = Config()
+    assert ClaudeBackend(cfg).command("p")[-2:] == ["--permission-mode", "acceptEdits"]
+    assert not any("allowedTools" in a for a in ClaudeBackend(cfg).command("p"))
+    codex = CodexBackend(cfg).command("p")
+    assert "--full-auto" in codex and not any("network_access" in a for a in codex)
+    assert not any("dangerously" in a for a in ClaudeBackend(cfg).command("p") + codex)
+
+
+def test_permission_flags_commands_mode():
+    cfg = Config(permissions="commands", claude_args=[], codex_args=[])
+    assert "--allowedTools=Bash" in ClaudeBackend(cfg).command("p")
+    codex = CodexBackend(cfg).command("p")
+    assert "sandbox_workspace_write.network_access=true" in codex and codex[-1] == "p"
+    narrowed = Config(permissions="commands", allowed_tools=["Bash(npm test:*)", "Bash(node:*)"])
+    assert "--allowedTools=Bash(npm test:*),Bash(node:*)" in ClaudeBackend(narrowed).command("p")
+    with pytest.raises(ValueError):
+        Config(permissions="everything")
+
+
+async def test_denied_tools_are_recorded_and_explained(cfg, store, monkeypatch):
+    monkeypatch.setenv("FAKE_DENY", "1")
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    assert all(a["permission_denials"] == 1 for a in store.attempts(run_id))
+    assert any("--permissions commands" in line for line in sup.logs)
+
+
+def test_worker_prompt_says_whether_commands_are_allowed():
+    from orch.planner import PlannedTask, worker_prompt
+
+    t = PlannedTask(key="t1", title="x", prompt="do x")
+    assert "cannot run shell commands" in worker_prompt("g", t, "agent-1", {}, None)
+    assert "test and check your own work" in worker_prompt("g", t, "agent-1", {}, None,
+                                                          can_run_commands=True)
+
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE attempts (id INTEGER PRIMARY KEY, run_id INTEGER, task_id INTEGER,"
+                 " role TEXT, agent TEXT, backend TEXT, status TEXT, started_at REAL)")
+    conn.commit()
+    conn.close()
+    s = Store(db)
+    cols = {r["name"] for r in s.conn.execute("PRAGMA table_info(attempts)")}
+    assert "permission_denials" in cols
+    s.close()
