@@ -89,7 +89,8 @@ worktree. A directory that is not a git repo keeps today's shared mode
 (`--workspace shared|worktree`, default `worktree` when possible).
 
 - At run start orch records the base commit and creates an integration branch
-  `orch/run-<id>`.
+  `orch/run-<id>/integration` (task branches are its siblings, since git can't have a branch
+  `orch/run-<id>` and a branch under it at the same time).
 - Each attempt gets `.orch/worktrees/<run>/<task>-<attempt_no>` on a branch
   `orch/run-<id>/<task>`, created from the integration branch **after its dependencies have
   been merged into it**. So a dependent task starts with the real code its dependencies
