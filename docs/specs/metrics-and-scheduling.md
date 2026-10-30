@@ -1,6 +1,6 @@
 # Spec: metrics for model selection, run modes and scheduling
 
-Status: draft for discussion. Nothing here is built yet.
+Status: superseded by [roadmap.md](roadmap.md), which merges this spec with the other draft. Kept for history.
 
 ## Goal
 

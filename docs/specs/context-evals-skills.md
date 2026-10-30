@@ -1,6 +1,6 @@
 # Spec: single-loop baseline, context isolation, evals first, thin prompts and skills
 
-Status: draft for discussion. Nothing here is built yet.
+Status: superseded by [roadmap.md](roadmap.md), which merges this spec with the other draft. Kept for history.
 
 This spec applies Anthropic's article [Building agents: when to fold subagents into your main
 agent loop](https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop)
