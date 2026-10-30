@@ -17,6 +17,8 @@
       <a href="#how-it-works">How it works</a>
       <a href="#install">Install</a>
       <a href="#usage">Usage</a>
+      <a href="#permissions">Permissions</a>
+      <a href="#agent-profiles">Agent profiles</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#architecture">Architecture</a>
       <a href="#data">Data</a>
@@ -42,7 +44,7 @@
       <h2>Overview</h2>
       <p><code>orch</code> is a Python command line tool that coordinates several coding agents on one goal. It does not call a model API itself. Every agent is a subprocess of a CLI you already have installed and signed in to: <code>claude -p</code> (Claude Code) or <code>codex exec</code> (Codex).</p>
       <p>A single agent session works through a large request one step at a time. When the request splits into independent pieces, such as an API route, its tests and its docs, those pieces can run at the same time. <code>orch</code> handles the plumbing around that: it asks a planner for a task list with dependencies, runs ready tasks on free agent slots, retries failures on a different slot, and asks a reviewer to write one final answer.</p>
-      <p>Every CLI call (planner, worker or reviewer) is stored in a local SQLite database with its status, wall time, token counts and, for Claude, cost. You can compare backends and agents after the fact with <code>orch runs</code>, <code>orch show</code> and <code>orch stats</code>.</p>
+      <p>Each agent slot can run its own CLI, model and reasoning effort. Every CLI call (planner, worker or reviewer) is stored in a local SQLite database with that profile, its status, wall time, token counts, a 0 to 1 quality score and, for Claude, cost. You can compare models, efforts and agents after the fact with <code>orch runs</code>, <code>orch show</code> and <code>orch stats</code>.</p>
     </section>
 
     <section id="features" class="section">
@@ -54,15 +56,23 @@
         </article>
         <article class="card">
           <h3>Up to 10 parallel agents</h3>
-          <p>Tasks whose dependencies are done are dispatched to idle agent slots, at most <code>-n</code> at a time (1 to 10, default 10).</p>
+          <p>Tasks whose dependencies are done are dispatched to idle agent slots, at most <code>-n</code> at a time (1 to 10, default 10, or one per <code>--agent</code>).</p>
         </article>
         <article class="card">
           <h3>Two backends</h3>
-          <p>Workers run on <code>claude</code>, <code>codex</code>, or <code>mixed</code>, which alternates between the two on retries. The planner and reviewer use the CLI set by <code>--planner</code>.</p>
+          <p>Workers run on <code>claude</code>, <code>codex</code>, or <code>mixed</code>, which alternates Claude and Codex agents across the slots. The planner and reviewer use the profile set by <code>--planner</code>, which can be either CLI.</p>
+        </article>
+        <article class="card">
+          <h3>Agent profiles</h3>
+          <p>Mix CLIs, models and reasoning efforts in one run, e.g. <code>-a claude:opus:low*4 -a codex:gpt-5-codex:high*2</code>. Each slot is named after its profile, such as <code>Claude Opus 5.5 Low</code>.</p>
+        </article>
+        <article class="card">
+          <h3>Permission modes</h3>
+          <p><code>--permissions edit</code> (default) lets agents edit files only. <code>commands</code> also lets them run shell commands to test their work, and <code>--allow-tool</code> narrows that to specific commands.</p>
         </article>
         <article class="card">
           <h3>Retries and reassignment</h3>
-          <p>A failed, timed-out or stalled attempt is retried on a different agent slot, with the previous error added to the prompt, up to <code>--max-attempts</code> tries.</p>
+          <p>A failed, timed-out or stalled attempt is retried on a different agent slot, often a different CLI or model, with the previous error added to the prompt, up to <code>--max-attempts</code> tries.</p>
         </article>
         <article class="card">
           <h3>Timeout and stall detection</h3>
@@ -73,12 +83,16 @@
           <p>A reviewer call checks the task results for consistency and writes the final answer: what was done, what failed or is missing, and next steps.</p>
         </article>
         <article class="card">
+          <h3>Quality scores</h3>
+          <p>The reviewer scores each task from 0 to 1, and the score is stored on the attempt that produced it. <code>orch rate ATTEMPT_ID SCORE</code> records your own score, which replaces the reviewer's.</p>
+        </article>
+        <article class="card">
           <h3>Live terminal dashboard</h3>
           <p>A Textual UI shows a prompt box, an agents table, a tasks table, run totals and a log. Use <code>--no-tui</code> for plain log lines.</p>
         </article>
         <article class="card">
           <h3>Metrics in SQLite</h3>
-          <p>Runs, tasks and every agent attempt are stored in <code>~/.orch/orch.db</code>, with tokens (including cache reads and writes), wall time, exit code, session id and error.</p>
+          <p>Runs, tasks and every agent attempt are stored in <code>~/.orch/orch.db</code>, with the backend, model and effort, tokens (including cache reads and writes), wall time, score, refused tool calls, exit code, session id and error.</p>
         </article>
       </div>
     </section>
@@ -87,7 +101,7 @@
       <h2>How it works</h2>
       <p>A run moves through the phases <code>planning</code>, <code>running</code> and <code>reviewing</code>, then ends as <code>done</code>, <code>partial</code>, <code>failed</code> or <code>cancelled</code>.</p>
 
-      <div class="pipeline" role="img" aria-label="Pipeline: prompt, planner, supervisor, agent slots, reviewer, final answer. Every call is recorded in SQLite.">
+      <div class="pipeline" role="img" aria-label="Pipeline: prompt, planner, supervisor, agent slots with one profile each, reviewer that writes the final answer and scores each task. Every call is recorded in SQLite.">
         <div class="pipeline-step">
           <strong>Prompt</strong>
           <span>your goal</span>
@@ -105,12 +119,12 @@
         <span class="pipeline-arrow" aria-hidden="true">→</span>
         <div class="pipeline-step">
           <strong>Agent slots</strong>
-          <span>agent-1 … agent-10</span>
+          <span>agent-1 … agent-10, one profile each</span>
         </div>
         <span class="pipeline-arrow" aria-hidden="true">→</span>
         <div class="pipeline-step">
           <strong>Reviewer</strong>
-          <span>merged answer</span>
+          <span>merged answer, 0–1 scores</span>
         </div>
         <span class="pipeline-arrow" aria-hidden="true">→</span>
         <div class="pipeline-step">
@@ -126,14 +140,14 @@
       <p>The parser accepts JSON inside a code fence or surrounded by prose. It keeps at most <code>--max-tasks</code> tasks, renames duplicate ids, drops dependencies on unknown or self ids, and rejects dependency cycles. If the reply is unusable, the planner is asked once more with the error. If that also fails, the whole goal runs as a single task.</p>
 
       <h3>2. Supervisor and agent slots</h3>
-      <p>The supervisor owns <code>-n</code> named slots, <code>agent-1</code> to <code>agent-N</code>. In a loop it skips tasks whose dependencies failed, starts every ready task on a free slot, and waits for the first attempt to finish. A dependent task's prompt includes the output of each task it depends on (up to 4,000 characters each).</p>
+      <p>The supervisor owns <code>-n</code> named slots, <code>agent-1</code> to <code>agent-N</code>, each with a fixed <a href="#agent-profiles">agent profile</a> (CLI, model and effort). In a loop it skips tasks whose dependencies failed, starts every ready task on a free slot, and waits for the first attempt to finish. If the planner named a preferred backend for a task, a free slot on that CLI is picked first. A dependent task's prompt includes the output of each task it depends on (up to 4,000 characters each), and every worker prompt says whether the agent may run shell commands.</p>
 
       <h3>3. Retries and reassignment</h3>
       <p>An attempt ends as <code>ok</code>, <code>failed</code> (non-zero exit or an error event from the CLI), <code>timeout</code>, <code>stalled</code> or <code>cancelled</code>. On anything but <code>ok</code>:</p>
       <ul>
         <li>If the task has attempts left, it goes back to <code>pending</code> with the error saved. The next prompt includes that error (up to 2,000 characters) and asks the agent not to repeat it.</li>
         <li>The retry goes to an idle slot the task has not tried yet. If an untried slot exists but is busy, the task waits for it. A slot that already failed the task is reused only once every slot has been tried.</li>
-        <li>The backend is picked by attempt number: the task's preferred backend first, then the others in rotation. In <code>mixed</code> mode a task that failed on <code>claude</code> is retried on <code>codex</code>, and the other way round.</li>
+        <li>The retry runs with the new slot's profile. With mixed profiles that often means a different CLI or model: in <code>mixed</code> mode the slots alternate <code>claude</code> and <code>codex</code>, so a task that failed on one is usually retried on the other.</li>
         <li>After <code>--max-attempts</code> tries the task is marked <code>failed</code>, and every task that depends on it, directly or indirectly, is marked <code>skipped</code>.</li>
       </ul>
 
@@ -141,7 +155,7 @@
       <p>Each CLI runs in its own process session with its JSONL output read line by line. If no line arrives within <code>--stall-timeout</code> seconds, the attempt is <code>stalled</code>. If the total time passes <code>--timeout</code>, it is <code>timeout</code>. In both cases the process group gets <code>SIGTERM</code>, and a process still alive 10 seconds later is killed.</p>
 
       <h3>5. Reviewer</h3>
-      <p>If review is on and at least one task finished, the reviewer receives the goal and every task's status and output (up to 6,000 characters each) and writes the final answer. If review is off, no task succeeded, or the reviewer call fails, the final output is the task outputs joined under headings.</p>
+      <p>If review is on and at least one task finished, the reviewer receives the goal and every task's status and output (up to 6,000 characters each) and writes the final answer. On its last line it also scores each task from 0 (useless) to 1 (fully correct and complete) as one line of JSON, <code>SCORES: {"t1": 0.9, "t2": 0.4}</code>. That line is removed from the answer, and each score is stored on the attempt whose output was accepted for the task, with <code>score_source = 'reviewer'</code>. If review is off, no task succeeded, or the reviewer call fails, the final output is the task outputs joined under headings.</p>
 
       <h3>6. Store</h3>
       <p>The run, each planned task and each CLI call are written to SQLite as they happen. A run with every task done is <code>done</code>; with every task failed or skipped it is <code>failed</code>; anything in between is <code>partial</code>.</p>
@@ -161,11 +175,13 @@ pipx install .
       <h2>Usage</h2>
       <div class="code-block"><pre><code>orch                                   # open the dashboard and type a prompt
 orch "Add a /health endpoint with tests" -n 5
-orch run "..." --backend mixed         # alternate claude and codex across retries
+orch run "..." --backend mixed         # alternate claude and codex agents
+orch "..." -a claude:opus:low*4 -a codex:gpt-5-codex:high*2   # per-agent model and effort
 orch run - --no-tui &lt; goal.txt         # plain log output, prompt from stdin
 orch runs                              # recent runs with tokens and cost
 orch show 4                            # tasks, every agent attempt, final output
-orch stats --run 4                     # per backend/role and per agent metrics</code></pre></div>
+orch stats --run 4                     # per model/effort/role and per agent metrics
+orch rate 17 0.6                       # record your own 0-1 score for attempt #17</code></pre></div>
 
       <h3>Commands</h3>
       <dl>
@@ -174,9 +190,11 @@ orch stats --run 4                     # per backend/role and per agent metrics<
         <dt><code>orch runs [--limit N]</code></dt>
         <dd>List recent runs (20 by default) with start time, status, wall time, number of attempts, input and output tokens, cost and the start of the prompt.</dd>
         <dt><code>orch show RUN_ID</code></dt>
-        <dd>Print the prompt, a table of tasks, a table of every agent attempt with tokens, cost and error, and the final output rendered as Markdown.</dd>
+        <dd>Print the prompt, a table of tasks, a table of every agent attempt (with its <code>#</code> id, model, tokens, cost, score, number of denied tool calls and error), and the final output rendered as Markdown.</dd>
         <dt><code>orch stats [--run RUN_ID]</code></dt>
-        <dd>Attempts, success rate, average wall time, tokens and cost grouped by backend and role. With <code>--run</code>, it is limited to that run and adds a per-agent table with busy time.</dd>
+        <dd>Attempts, success rate, average wall time, tokens, cost and average score grouped by profile (backend, model and effort) and role. With <code>--run</code>, it is limited to that run and adds a per-agent table with each slot's profile, busy time and average score.</dd>
+        <dt><code>orch rate ATTEMPT_ID SCORE</code></dt>
+        <dd>Record your own quality score from 0 to 1 for an attempt, using the <code>#</code> column of <code>orch show</code>. It is stored with <code>score_source = 'human'</code> and replaces any reviewer score. A score outside 0 to 1 exits with code 2, an unknown attempt with code 1.</dd>
       </dl>
 
       <h3>Run options</h3>
@@ -186,22 +204,25 @@ orch stats --run 4                     # per backend/role and per agent metrics<
             <tr><th scope="col">Option</th><th scope="col">Default</th><th scope="col">Meaning</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>-n, --agents</code></td><td>10</td><td>Parallel agents, 1 to 10.</td></tr>
-            <tr><td><code>-b, --backend</code></td><td><code>claude</code></td><td><code>claude</code>, <code>codex</code> or <code>mixed</code> for workers.</td></tr>
-            <tr><td><code>--planner</code></td><td><code>claude</code></td><td>CLI used for planning and review (<code>claude</code> or <code>codex</code>).</td></tr>
+            <tr><td><code>-n, --agents</code></td><td>10, or one per <code>--agent</code></td><td>Parallel agents, 1 to 10.</td></tr>
+            <tr><td><code>-a, --agent</code></td><td>none</td><td>Agent profile <code>backend[:model[:effort]][*count]</code>, repeatable. See <a href="#agent-profiles">Agent profiles</a>.</td></tr>
+            <tr><td><code>-b, --backend</code></td><td><code>claude</code></td><td>Without <code>--agent</code>: <code>claude</code>, <code>codex</code> or <code>mixed</code> for all workers.</td></tr>
+            <tr><td><code>--model</code>, <code>--effort</code></td><td>CLI default</td><td>Without <code>--agent</code>: model and reasoning effort for all agents, and for the planner unless <code>--planner</code> is given.</td></tr>
+            <tr><td><code>--planner</code></td><td><code>claude</code></td><td>Profile used for planning and review, same format as <code>--agent</code> but a single profile.</td></tr>
             <tr><td><code>-C, --cwd</code></td><td>current directory</td><td>Working directory for the agents.</td></tr>
             <tr><td><code>--max-tasks</code></td><td>20</td><td>Upper bound on planned tasks.</td></tr>
             <tr><td><code>--max-attempts</code></td><td>3</td><td>Tries per task before it is marked failed.</td></tr>
             <tr><td><code>--timeout</code></td><td>900</td><td>Seconds per attempt.</td></tr>
             <tr><td><code>--stall-timeout</code></td><td>300</td><td>Seconds without output before an agent is treated as stalled.</td></tr>
-            <tr><td><code>--model</code></td><td>none</td><td>Model name passed to the CLI with <code>--model</code>.</td></tr>
             <tr><td><code>--no-review</code></td><td>off</td><td>Skip the final review pass.</td></tr>
+            <tr><td><code>--permissions</code></td><td><code>edit</code></td><td><code>edit</code> or <code>commands</code>. See <a href="#permissions">Permissions</a>.</td></tr>
+            <tr><td><code>--allow-tool</code></td><td>none</td><td>Claude tool rule agents may use without approval, e.g. <code>'Bash(npm test:*)'</code>. Repeatable.</td></tr>
             <tr><td><code>--no-tui</code></td><td>off</td><td>Print plain log lines instead of the dashboard. Needs a prompt.</td></tr>
             <tr><td><code>--db</code></td><td><code>~/.orch/orch.db</code></td><td>SQLite file. Goes before the subcommand, e.g. <code>orch --db runs.db run "..."</code>.</td></tr>
           </tbody>
         </table>
       </div>
-      <p>Zero or negative limits are rejected with exit code 2. With <code>--no-tui</code>, the exit code is 0 when the run ends <code>done</code>, 1 otherwise, and 130 if you press Ctrl+C.</p>
+      <p>Zero or negative limits, bad agent specs and unknown efforts are rejected with exit code 2. With <code>--no-tui</code>, the exit code is 0 when the run ends <code>done</code>, 1 otherwise, and 130 if you press Ctrl+C.</p>
 
       <h3>Environment variables</h3>
       <div class="table-wrap">
@@ -213,22 +234,101 @@ orch stats --run 4                     # per backend/role and per agent metrics<
             <tr><td><code>ORCH_DB</code></td><td><code>~/.orch/orch.db</code></td><td>Database path when <code>--db</code> is not given.</td></tr>
             <tr><td><code>ORCH_CLAUDE_BIN</code></td><td><code>claude</code></td><td>Claude Code executable.</td></tr>
             <tr><td><code>ORCH_CODEX_BIN</code></td><td><code>codex</code></td><td>Codex executable.</td></tr>
-            <tr><td><code>ORCH_CLAUDE_ARGS</code></td><td><code>--permission-mode acceptEdits</code></td><td>Extra flags appended to every <code>claude</code> call.</td></tr>
-            <tr><td><code>ORCH_CODEX_ARGS</code></td><td><code>--full-auto --skip-git-repo-check</code></td><td>Extra flags appended to every <code>codex</code> call.</td></tr>
+            <tr><td><code>ORCH_CLAUDE_ARGS</code></td><td>empty</td><td>Extra flags appended to each <code>claude</code> call, after the permission flags.</td></tr>
+            <tr><td><code>ORCH_CODEX_ARGS</code></td><td>empty</td><td>Extra flags appended to each <code>codex</code> call, after the permission flags.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="callout callout-info">
-        <p>Agents can only do what those permission flags allow. With the default Claude flags they can edit files, but shell commands need approval, and in <code>-p</code> mode nobody is there to approve them, so they are refused.</p>
+        <p>Permission flags no longer come from these variables. They are set by <code>--permissions</code> and <code>--allow-tool</code>; see <a href="#permissions">Permissions</a>.</p>
       </div>
       <p>The full command lines are:</p>
-      <div class="code-block"><pre><code>claude -p "&lt;prompt&gt;" --output-format stream-json --verbose [--model M] $ORCH_CLAUDE_ARGS
-codex exec --json [--model M] $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></div>
+      <div class="code-block"><pre><code>claude -p "&lt;prompt&gt;" --output-format stream-json --verbose [--model M] [--effort E] \
+  --permission-mode acceptEdits [--allowedTools=RULES] $ORCH_CLAUDE_ARGS
+codex exec --json [--model M] [-c model_reasoning_effort=E] --full-auto \
+  [-c sandbox_workspace_write.network_access=true] --skip-git-repo-check $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></div>
+    </section>
+
+    <section id="permissions" class="section">
+      <h2>Permissions</h2>
+      <p>Agents run unattended, so nobody is there to answer a permission prompt. Whatever the CLI would ask about is refused instead. <code>--permissions</code> decides what agents may do up front.</p>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">Mode</th><th scope="col">Claude Code</th><th scope="col">Codex</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>edit</code> (default)</td><td><code>--permission-mode acceptEdits</code>: edits files in the working directory; shell commands are refused.</td><td><code>--full-auto</code>: workspace-write sandbox, no network.</td></tr>
+            <tr><td><code>commands</code></td><td>Adds <code>--allowedTools=Bash</code>: may run any shell command.</td><td>Adds <code>sandbox_workspace_write.network_access=true</code>: commands in the sandbox may use the network.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>In <code>edit</code> mode agents can't run <code>node</code>, <code>python</code>, test runners or a headless browser, so they can't check their own work. The worker prompt tells each agent which mode it is in, so in <code>edit</code> mode it lists what still needs to be run or tested in its summary instead.</p>
+      <p>When a Claude agent is refused a tool, <code>orch</code> logs it with the tool names (and, in <code>edit</code> mode, a hint to rerun with <code>--permissions commands</code>), stores the count in <code>permission_denials</code>, and <code>orch show</code> lists it in the <strong>Denied</strong> column.</p>
+
+      <h3>Risks of <code>commands</code> mode</h3>
+      <div class="callout callout-warn">
+        <p>Claude agents run shell commands as your user with your environment. They can delete or overwrite files, read anything your user can read (including credentials such as <code>~/.ssh</code> or cloud config), install packages, and reach the network. Instructions hidden in files or web pages an agent reads could steer those commands, and ten agents in parallel means ten times the chance of a bad command.</p>
+      </div>
+      <p>Codex keeps its sandbox: writes are limited to the working directory, but it gains network access. <code>orch</code> prints a warning with the working directory when a run starts in <code>commands</code> mode.</p>
+      <p>To reduce the risk:</p>
+      <ul>
+        <li>Run it in a disposable checkout, git worktree, container or VM, not your home folder.</li>
+        <li>Commit or stash first so <code>git diff</code> shows exactly what changed.</li>
+        <li>Narrow Claude to the commands you need instead of all of Bash. <code>--allow-tool</code> replaces the default of all Bash, and also works in <code>edit</code> mode for a single extra rule:</li>
+      </ul>
+      <div class="code-block"><pre><code>orch "..." --permissions commands --allow-tool 'Bash(npm test:*)' --allow-tool 'Bash(node:*)'</code></pre></div>
+      <p><code>orch</code> has no mode that turns permission checks off entirely.</p>
+    </section>
+
+    <section id="agent-profiles" class="section">
+      <h2>Agent profiles</h2>
+      <p>Each agent slot runs one profile: a CLI, a model and a reasoning effort, written as <code>backend[:model[:effort]][*count]</code> and passed with <code>-a</code>/<code>--agent</code>, which can be repeated.</p>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">Spec</th><th scope="col">Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>claude</code></td><td>Claude Code with its default model and effort.</td></tr>
+            <tr><td><code>claude:opus:low</code></td><td>Claude Code, <code>--model opus --effort low</code>.</td></tr>
+            <tr><td><code>claude::max</code></td><td>Default model, <code>--effort max</code>.</td></tr>
+            <tr><td><code>codex:gpt-5-codex:high*3</code></td><td>Three Codex agents, <code>--model gpt-5-codex -c model_reasoning_effort=high</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Slots take the profiles in order and cycle when <code>-n</code> is larger than the number of profiles. Without <code>-n</code>, there is one slot per profile. Without any <code>--agent</code>, the profiles come from <code>--backend</code>, <code>--model</code> and <code>--effort</code>, so <code>--backend mixed</code> gives slots that alternate <code>claude</code> and <code>codex</code>. <code>--planner</code> takes a single profile in the same format.</p>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th scope="col">CLI</th><th scope="col">Valid efforts</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Claude Code</td><td><code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code>, <code>max</code></td></tr>
+            <tr><td>Codex</td><td><code>minimal</code>, <code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The dashboard and logs name each agent by its profile, for example <code>agent-1 Claude Opus 5.5 Low</code>. When the CLI reports the model it actually used, that model is shown and stored as <code>model_resolved</code>. Claude does, so an alias like <code>opus</code> resolves to <code>claude-opus-5-5</code>. The requested name stays in <code>model</code>.</p>
+
+      <h3>Data for choosing models</h3>
+      <p>Every attempt stores its profile in separate columns, so you can compare models directly:</p>
+      <div class="code-block"><pre><code>SELECT backend, COALESCE(model_resolved, model) AS model, effort,
+       COUNT(*) AS n, AVG(status = 'ok') AS success, AVG(wall_ms) / 1000.0 AS avg_s,
+       AVG(input_tokens + output_tokens) AS avg_tokens, AVG(cost_usd) AS avg_cost,
+       AVG(score) AS avg_score
+FROM attempts WHERE role = 'worker'
+GROUP BY 1, 2, 3 ORDER BY avg_score DESC;</code></pre></div>
+      <p><code>orch stats</code> shows the same numbers. Scores come from two sources:</p>
+      <ul>
+        <li><strong>Reviewer</strong> (<code>score_source = 'reviewer'</code>): after each run with review on, the reviewer rates each task from 0 to 1, and the score goes on the attempt that produced the accepted result. Failed attempts get no reviewer score.</li>
+        <li><strong>Human</strong> (<code>score_source = 'human'</code>): <code>orch rate ATTEMPT_ID SCORE</code> records your own score, which replaces the reviewer's.</li>
+      </ul>
     </section>
 
     <section id="dashboard" class="section">
       <h2>Dashboard</h2>
-      <p>By default <code>orch run</code> opens a Textual dashboard. From top to bottom it has a prompt box, a one-line summary (run number, phase, elapsed time, tasks done and failed, total tokens and cost), an Agents table next to a Tasks table, and a scrolling log. The tables refresh every half second.</p>
+      <p>By default <code>orch run</code> opens a Textual dashboard. From top to bottom it has a prompt box, a one-line summary (run number, phase, elapsed time, tasks done and failed, total tokens and cost), an Agents table next to a Tasks table, and a scrolling log. The subtitle shows the number of agents, the planner's profile, the permission mode and the working directory. The tables refresh every half second.</p>
       <div class="code-block"><pre><code>┌ Run #4 · running · 1:12 · tasks 3/7 done · 412,331 tokens · $0.31 ───────────────┐
 │ Agents                                  │ Tasks                                   │
 │ agent-1  busy  claude  t4  0:21  18,220 │ t1  Scaffold API   done     agent-1  1  │
@@ -239,46 +339,51 @@ codex exec --json [--model M] $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></di
 │ 08:40:25 t2 reassigned (attempt 2) to agent-3 [codex]: Create primes.py           │
 └──────────────────────────────────────────────────────────────────────────────────┘</code></pre></div>
       <ul>
-        <li><strong>Agents</strong>: slot, status (idle or busy), backend, current task, time on it, live tokens of the running call, total tokens, tasks completed and attempts failed. While the planner or reviewer is working, it appears as an extra row at the top.</li>
+        <li><strong>Agents</strong>: slot, profile label (for example <code>Claude Opus 5.5 Low</code>), status (idle or busy), current task, time on it, live tokens of the running call, total tokens, tasks completed and attempts failed. While the planner or reviewer is working, it appears as an extra row at the top.</li>
         <li><strong>Tasks</strong>: key, title, status (pending, running, done, failed or skipped), last agent, attempt number, time and tokens.</li>
-        <li><strong>Log</strong>: assignments, reassignments, failures and phase changes. When the run ends, the final output is rendered here as Markdown.</li>
+        <li><strong>Log</strong>: the slot lineup with each profile, assignments, reassignments, failures, refused tool calls, reviewer scores and phase changes. When the run ends, the final output is rendered here as Markdown.</li>
       </ul>
       <p>Keys: <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> quits, <kbd>l</kbd> focuses the log. After you quit, <code>orch</code> prints a one-line summary pointing to <code>orch show</code> and <code>orch stats</code>.</p>
     </section>
 
     <section id="architecture" class="section">
       <h2>Architecture</h2>
-      <p>The package lives in <code>src/orch</code> and is about 1,300 lines of Python. Each module has one job.</p>
+      <p>The package lives in <code>src/orch</code> and is about 1,600 lines of Python. Each module has one job.</p>
       <div class="card-grid">
         <article class="card">
           <h3><code>cli.py</code></h3>
-          <p>Command line entry point (<code>orch = orch.cli:main</code>). Parses arguments, rewrites bare <code>orch</code> and <code>orch "prompt"</code> into <code>orch run</code>, checks the CLIs are on <code>PATH</code>, and prints the <code>runs</code>, <code>show</code> and <code>stats</code> tables with Rich.</p>
-          <p>Key functions: <code>main</code>, <code>build_parser</code>, <code>cmd_run</code>, <code>cmd_runs</code>, <code>cmd_show</code>, <code>cmd_stats</code>.</p>
+          <p>Command line entry point (<code>orch = orch.cli:main</code>). Parses arguments, rewrites bare <code>orch</code> and <code>orch "prompt"</code> into <code>orch run</code>, parses <code>--agent</code> and <code>--planner</code> specs, checks the CLIs are on <code>PATH</code>, warns when agents may run commands, prints the <code>runs</code>, <code>show</code> and <code>stats</code> tables with Rich, and records scores from <code>orch rate</code>.</p>
+          <p>Key functions: <code>main</code>, <code>build_parser</code>, <code>cmd_run</code>, <code>cmd_runs</code>, <code>cmd_show</code>, <code>cmd_stats</code>, <code>cmd_rate</code>.</p>
+        </article>
+        <article class="card">
+          <h3><code>profiles.py</code></h3>
+          <p>Agent profiles: parses <code>backend[:model[:effort]][*count]</code> specs, checks the backend and that the effort is valid for that CLI, and builds display names such as <code>Claude Opus 5.5 Low</code> from the requested or reported model id.</p>
+          <p>Key names: <code>AgentProfile</code> (<code>spec</code>, <code>label</code>), <code>parse_spec</code>, <code>model_display_name</code>, <code>BACKENDS</code>, <code>EFFORTS</code>.</p>
         </article>
         <article class="card">
           <h3><code>config.py</code></h3>
-          <p>The <code>Config</code> dataclass with every run setting and its default, reading the <code>ORCH_*</code> environment variables. Validates limits and backend names in <code>__post_init__</code>.</p>
-          <p>Key names: <code>Config</code>, <code>BACKENDS</code>, <code>default_db_path</code>.</p>
+          <p>The <code>Config</code> dataclass with every run setting and its default, reading the <code>ORCH_*</code> environment variables. Validates limits, backends and the permission mode, builds profiles from the <code>--backend</code>/<code>--model</code>/<code>--effort</code> shorthand, assigns profiles to slots, and turns the permission mode into each CLI's flags.</p>
+          <p>Key names: <code>Config</code> (<code>slot_profiles</code>, <code>claude_permission_args</code>, <code>codex_permission_args</code>), <code>PERMISSIONS</code>, <code>default_db_path</code>.</p>
         </article>
         <article class="card">
           <h3><code>planner.py</code></h3>
-          <p>Builds the planner, worker and reviewer prompts and turns the planner's reply into a validated task list: JSON extraction, deduplicated ids, cleaned dependencies, cycle check.</p>
-          <p>Key names: <code>PlannedTask</code>, <code>planner_prompt</code>, <code>worker_prompt</code>, <code>reviewer_prompt</code>, <code>parse_plan</code>.</p>
+          <p>Builds the planner, worker and reviewer prompts and turns the planner's reply into a validated task list: JSON extraction, deduplicated ids, cleaned dependencies, cycle check. The worker prompt says whether the agent may run shell commands; the reviewer prompt asks for a <code>SCORES:</code> line, which <code>split_scores</code> strips from the answer and parses.</p>
+          <p>Key names: <code>PlannedTask</code>, <code>planner_prompt</code>, <code>worker_prompt</code>, <code>reviewer_prompt</code>, <code>parse_plan</code>, <code>split_scores</code>.</p>
         </article>
         <article class="card">
           <h3><code>supervisor.py</code></h3>
-          <p>Runs the whole lifecycle with asyncio: plan, schedule ready tasks onto slots, settle results, retry and reassign, skip blocked dependents, review, and record each attempt.</p>
-          <p>Key names: <code>Supervisor</code> (<code>run</code>, <code>_execute</code>, <code>_free_slot</code>, <code>_backend_for</code>, <code>_settle</code>), <code>SlotState</code>, <code>TaskState</code>.</p>
+          <p>Runs the whole lifecycle with asyncio: plan, schedule ready tasks onto slots (preferring the task's preferred backend), settle results, retry and reassign, skip blocked dependents, review and store the reviewer's scores, and record each attempt with its profile, resolved model and refused tool calls.</p>
+          <p>Key names: <code>Supervisor</code> (<code>run</code>, <code>_execute</code>, <code>_free_slot</code>, <code>_attempt</code>, <code>_settle</code>), <code>SlotState</code>, <code>TaskState</code>.</p>
         </article>
         <article class="card">
           <h3><code>agents.py</code></h3>
-          <p>Adapters for the two CLIs. Each builds a command line and parses that CLI's JSONL events into text, tokens, cost and session id. Also starts the subprocess and enforces the total and stall timeouts. Codex's current <code>item.*</code>/<code>turn.*</code> events and its older <code>msg</code> format are both handled.</p>
+          <p>Adapters for the two CLIs. Each builds a command line from a profile (model, effort) and the permission flags, and parses that CLI's JSONL events into text, tokens, cost, session id, the model the CLI reports, turns and refused tool calls. Also starts the subprocess and enforces the total and stall timeouts. Codex's current <code>item.*</code>/<code>turn.*</code> events and its older <code>msg</code> format are both handled.</p>
           <p>Key names: <code>run_agent</code>, <code>AgentResult</code>, <code>ClaudeBackend</code>, <code>CodexBackend</code>, <code>make_backend</code>.</p>
         </article>
         <article class="card">
           <h3><code>store.py</code></h3>
-          <p>SQLite persistence in WAL mode: the schema for <code>runs</code>, <code>tasks</code> and <code>attempts</code>, inserts and updates, and the aggregate queries behind the reporting commands.</p>
-          <p>Key names: <code>Store</code> (<code>create_run</code>, <code>start_attempt</code>, <code>finish_attempt</code>, <code>runs</code>, <code>attempts</code>, <code>backend_stats</code>, <code>agent_stats</code>).</p>
+          <p>SQLite persistence in WAL mode: the schema for <code>runs</code>, <code>tasks</code> and <code>attempts</code>, adding new columns to older databases, inserts and updates, scores, and the aggregate queries behind the reporting commands.</p>
+          <p>Key names: <code>Store</code> (<code>create_run</code>, <code>start_attempt</code>, <code>finish_attempt</code>, <code>set_score</code>, <code>runs</code>, <code>attempts</code>, <code>profile_stats</code>, <code>agent_stats</code>).</p>
         </article>
         <article class="card">
           <h3><code>tui.py</code></h3>
@@ -299,17 +404,19 @@ codex exec --json [--model M] $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></di
           <tbody>
             <tr><td><code>runs</code></td><td>run</td><td><code>prompt</code>, <code>status</code> (<code>done</code>, <code>partial</code>, <code>failed</code>, <code>cancelled</code>, or the current phase while running), <code>workdir</code>, <code>config_json</code>, <code>final_output</code>, <code>created_at</code>, <code>finished_at</code></td></tr>
             <tr><td><code>tasks</code></td><td>planned task</td><td><code>run_id</code>, <code>key</code>, <code>title</code>, <code>prompt</code>, <code>depends_on</code> (JSON), <code>preferred</code> backend, <code>status</code>, <code>attempts</code>, <code>output</code>, <code>started_at</code>, <code>finished_at</code></td></tr>
-            <tr><td><code>attempts</code></td><td>CLI call</td><td><code>run_id</code>, <code>task_id</code>, <code>role</code> (planner, worker, reviewer), <code>agent</code>, <code>backend</code>, <code>status</code>, <code>wall_ms</code>, <code>input_tokens</code>, <code>output_tokens</code>, <code>cache_read_tokens</code>, <code>cache_write_tokens</code>, <code>cost_usd</code>, <code>exit_code</code>, <code>session_id</code>, <code>error</code></td></tr>
+            <tr><td><code>attempts</code></td><td>CLI call</td><td><code>run_id</code>, <code>task_id</code>, <code>role</code> (planner, worker, reviewer), <code>agent</code>, <code>backend</code>, <code>model</code> (requested), <code>model_resolved</code> (reported by the CLI), <code>effort</code>, <code>label</code>, <code>status</code>, <code>score</code> (0 to 1), <code>score_source</code> (<code>reviewer</code> or <code>human</code>), <code>wall_ms</code>, <code>input_tokens</code>, <code>output_tokens</code>, <code>cache_read_tokens</code>, <code>cache_write_tokens</code>, <code>cost_usd</code>, <code>num_turns</code>, <code>permission_denials</code>, <code>exit_code</code>, <code>session_id</code>, <code>error</code></td></tr>
           </tbody>
         </table>
       </div>
+      <p><code>model</code> and <code>effort</code> are <code>NULL</code> when the CLI's default was used. <code>label</code> is the display name, such as <code>Claude Opus 5.5 Low</code>. <code>num_turns</code> is filled when the CLI reports it. Older databases gain the new columns automatically the first time <code>orch</code> opens them.</p>
       <p><code>cost_usd</code> is only filled for Claude, which reports <code>total_cost_usd</code> in its result event. Codex reports tokens but no cost. In <code>orch runs</code> and <code>orch stats</code>, "In tok" counts input plus cache read and cache write tokens.</p>
 
       <h3>Built-in reports</h3>
       <div class="code-block"><pre><code>orch runs --limit 10     # one line per run: status, wall time, attempts, tokens, cost
-orch show 4              # tasks, every attempt with its error, final output
-orch stats               # all runs, grouped by backend and role
-orch stats --run 4       # one run, plus a per-agent table with busy time</code></pre></div>
+orch show 4              # tasks, every attempt with model, score, denied tools and error, final output
+orch stats               # all runs, grouped by backend, model, effort and role, with average score
+orch stats --run 4       # one run, plus a per-agent table with profile, busy time and score
+orch rate 17 0.6         # your own 0-1 score for attempt #17, replacing the reviewer's</code></pre></div>
 
       <h3>Querying directly</h3>
       <div class="code-block"><pre><code>sqlite3 ~/.orch/orch.db
@@ -319,17 +426,18 @@ SELECT backend, COUNT(*) AS n, SUM(status = 'ok') AS ok, AVG(wall_ms) / 1000.0 A
 FROM attempts WHERE role = 'worker' GROUP BY backend;
 
 -- why did attempts of run 4 fail?
-SELECT agent, backend, status, error FROM attempts
+SELECT agent, label, status, permission_denials, error FROM attempts
 WHERE run_id = 4 AND status &lt;&gt; 'ok';</code></pre></div>
+      <p>For a per-model comparison with scores, see <a href="#agent-profiles">Data for choosing models</a>.</p>
     </section>
 
     <section id="testing" class="section">
       <h2>Testing</h2>
       <p>The tests need no API access. <code>tests/fakes/fake_claude</code> and <code>tests/fakes/fake_codex</code> are small Python scripts that print the same JSONL events as the real CLIs. The test fixture points <code>Config.claude_bin</code> and <code>codex_bin</code> at them.</p>
-      <p><code>fake_claude</code> answers planner and reviewer prompts and can be steered with environment variables: <code>FAKE_PLAN</code> (a custom plan), <code>FAKE_FAIL_ONCE</code> and <code>FAKE_FAIL_ALWAYS</code> (task keys that fail), <code>FAKE_HANG</code> (tasks that go silent) and <code>FAKE_SLOW</code> (tasks that take a second).</p>
+      <p><code>fake_claude</code> answers planner and reviewer prompts and can be steered with environment variables: <code>FAKE_PLAN</code> (a custom plan), <code>FAKE_FAIL_ONCE</code> and <code>FAKE_FAIL_ALWAYS</code> (task keys that fail), <code>FAKE_HANG</code> (tasks that go silent), <code>FAKE_SLOW</code> (tasks that take a second), <code>FAKE_DENY</code> (report a refused Bash call) and <code>FAKE_REVIEW</code> (a custom reviewer reply). It reports the model passed with <code>--model</code>, or <code>claude-opus-5-5</code>, as the model it used.</p>
       <div class="code-block"><pre><code>pip install -e '.[dev]'
 pytest</code></pre></div>
-      <p>The suite in <code>tests/test_orch.py</code> covers plan parsing and cycle detection, both adapters' metrics, a missing binary, stall detection, a full run with metrics, reassignment to another slot, backend switching in <code>mixed</code> mode, skipping dependents after a permanent failure, the single-task fallback for a bad plan, the agent limit, waiting for an untried slot, the TUI, the <code>--no-tui</code> CLI path with <code>stats</code>, and rejection of zero limits.</p>
+      <p>The suite in <code>tests/test_orch.py</code> covers plan parsing and cycle detection, both adapters' metrics, a missing binary, stall detection, a full run with metrics, reassignment to another slot, backend switching in <code>mixed</code> mode, skipping dependents after a permanent failure, the single-task fallback for a bad plan, the agent limit, waiting for an untried slot, the TUI, the <code>--no-tui</code> CLI path with <code>stats</code>, rejection of zero limits, the permission flags for both modes, recording of denied tools, migration of an older database, spec parsing, labels and slot cycling, model and effort flags, profile columns on attempts, reviewer scores, and <code>--agent</code> with <code>orch rate</code> on the command line.</p>
       <p>GitHub Actions runs <code>pytest -q</code> on Python 3.10 and 3.13 for every push to <code>main</code> and every pull request.</p>
     </section>
 
@@ -340,7 +448,9 @@ pytest</code></pre></div>
       </div>
       <ul>
         <li>Keeping parallel tasks on separate files depends on the planner following its instructions. Nothing enforces it, so two agents can still overwrite each other's changes.</li>
-        <li>Agents are limited by the CLI permission flags. With the defaults, Claude agents can edit files but cannot run shell commands such as tests.</li>
+        <li>In the default <code>edit</code> mode, Claude agents can edit files but cannot run shell commands such as tests. <code>--permissions commands</code> allows them, at the risks described under <a href="#permissions">Permissions</a>; the mode applies to every agent in the run.</li>
+        <li>Refused tool calls are counted for Claude only, since Codex does not report them.</li>
+        <li>Reviewer scores are one model's judgment of a task's final summary, not a test result. Use <code>orch rate</code> where it matters.</li>
         <li>Context between tasks is only text: a dependent task sees its dependencies' final summaries (truncated to 4,000 characters each), not their sessions.</li>
         <li>Runs cannot be resumed. Quitting the dashboard or pressing Ctrl+C cancels the run, and a new run starts over from planning.</li>
         <li>Cost is recorded for Claude only. Codex attempts have tokens but no cost.</li>
@@ -359,9 +469,9 @@ pytest</code></pre></div>
         <li><strong>File locking from the plan.</strong> Ask the planner to list the files each task owns and have the supervisor refuse to run two tasks with overlapping files at once, instead of relying on the prompt.</li>
         <li><strong>Resumable runs.</strong> The <code>tasks</code> table already stores status and output, so <code>orch resume RUN_ID</code> could reload a run and continue with the tasks that are not done.</li>
         <li><strong>Cost and token budgets.</strong> Stop scheduling new attempts once a run passes a limit such as <code>--max-cost</code> or <code>--max-tokens</code>, using the totals the supervisor already tracks.</li>
-        <li><strong>More backends.</strong> A new CLI needs a <code>Backend</code> subclass with <code>command</code> and <code>handle</code> and an entry in <code>make_backend</code> in <code>agents.py</code>, plus its name in <code>BACKENDS</code>, a binary setting in <code>config.py</code> and the <code>PATH</code> check in <code>cli.py</code>, so other agent CLIs could be added without touching the supervisor.</li>
+        <li><strong>More backends.</strong> A new CLI needs a <code>Backend</code> subclass with <code>command</code> and <code>handle</code> and an entry in <code>make_backend</code> in <code>agents.py</code>, plus its name in <code>BACKENDS</code> and its efforts in <code>EFFORTS</code> in <code>profiles.py</code>, a binary setting and permission flags in <code>config.py</code> and the <code>PATH</code> check in <code>cli.py</code>, so other agent CLIs could be added without touching the supervisor.</li>
         <li><strong>Web dashboard.</strong> A read-only page over the SQLite store showing runs, attempts and per-backend charts, alongside the terminal UI.</li>
-        <li><strong>Smarter backend choice.</strong> Use the success rates and wall times from <code>orch stats</code> to choose the backend for a task or its retry.</li>
+        <li><strong>Smarter profile choice.</strong> Use the success rates, wall times, costs and scores per model and effort that <code>orch stats</code> already reports to choose the slot for a task or its retry, instead of taking the first idle one.</li>
         <li><strong>Replanning.</strong> When a task fails for good, ask the planner to split or rewrite it instead of skipping its dependents.</li>
         <li><strong>Session reuse on retry.</strong> Each attempt's <code>session_id</code> is already stored. A retry on the same backend could continue that session instead of starting cold.</li>
       </ul>
@@ -379,11 +489,19 @@ pytest</code></pre></div>
       </details>
       <details class="faq-item">
         <summary>Why can't my Claude agents run tests or other shell commands?</summary>
-        <p>The default <code>ORCH_CLAUDE_ARGS</code> is <code>--permission-mode acceptEdits</code>, which allows file edits but leaves shell commands needing approval, and those are refused in <code>-p</code> mode. Set <code>ORCH_CLAUDE_ARGS</code> to flags that grant the access you want, knowing that every agent gets it.</p>
+        <p>The default <code>--permissions edit</code> runs Claude with <code>--permission-mode acceptEdits</code>, which allows file edits but leaves shell commands needing approval, and those are refused in <code>-p</code> mode. Each refusal is logged and counted in the <strong>Denied</strong> column of <code>orch show</code>. Rerun with <code>--permissions commands</code>, or allow specific commands with <code>--allow-tool</code>.</p>
+      </details>
+      <details class="faq-item">
+        <summary>How do I let agents run tests without giving them my whole shell?</summary>
+        <p>Allow only the commands you need, and run in a disposable checkout, worktree or container with your work committed first: <code>orch "..." --permissions commands --allow-tool 'Bash(npm test:*)'</code>. With <code>--allow-tool</code>, Claude agents get those rules instead of all of Bash. Codex stays in its workspace-write sandbox either way. There is no mode that turns permission checks off.</p>
       </details>
       <details class="faq-item">
         <summary>What does <code>--backend mixed</code> do?</summary>
-        <p>Workers use both CLIs. A task's first attempt uses its preferred backend if the planner named one, otherwise <code>claude</code>; each retry switches to the other CLI.</p>
+        <p>Agent slots alternate between the two CLIs: <code>agent-1</code> runs <code>claude</code>, <code>agent-2</code> runs <code>codex</code>, and so on. A task goes to a slot on its preferred backend if the planner named one, and a retry goes to a slot the task has not tried, usually on the other CLI.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Can different agents use different models?</summary>
+        <p>Yes. Pass one <code>-a</code>/<code>--agent</code> profile per kind of agent, such as <code>-a claude:opus:low*4 -a codex:gpt-5-codex:high*2</code>. Then compare them with <code>orch stats</code> or the SQL query under <a href="#agent-profiles">Agent profiles</a>.</p>
       </details>
       <details class="faq-item">
         <summary>What happens if the planner returns bad JSON?</summary>
