@@ -72,7 +72,7 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `--keep-worktrees` | | leave `.orch/worktrees/N/` in place after the run |
 | `--apply` | | worktree mode: merge the result into your branch when the final checks pass (`--force` to apply without checks) |
 | `--check` | | shell command run after each successful attempt and once at the end; recorded only; repeatable |
-| `--topology` | fanout | `fanout` splits the goal across agents; `solo` gives the whole goal to one agent (the first profile) |
+| `--topology` | fanout | `fanout` splits the goal across agents; `solo` gives the whole goal to one agent (the first profile); `auto` decides after planning |
 | `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
 | `--allow-tool` | | Claude tool rule agents may use without approval, repeatable |
 | `--db` | `~/.orch/orch.db` | SQLite file (also `ORCH_DB`) |
@@ -184,6 +184,22 @@ are unused. When the working directory is a git repository, the solo reviewer ge
 `git diff` against the commit the run started from, so it judges the change itself and
 not only the agent's summary. A retry continues on the current tree; orch never resets
 your directory. `runs.topology` records which one ran.
+
+`--topology auto` runs the planner, then decides in code (`src/orch/topology.py`) and logs
+why in `runs.topology_reason`:
+
+1. A task is merged into one it depends on when they share a file (not counting the
+   ignore list), at most 3 original tasks per merged task. The merged task's prompt is the
+   originals' in dependency order; `tasks.merged_from` lists them.
+2. Independent tasks that share a file get an ordering edge, the smaller task first.
+3. The run collapses to solo when one task is left, the plan's width (the most tasks that
+   could run at once) is 1, its max parallelism (total task time over the critical path,
+   from per-difficulty priors of 2, 6 and 15 minutes) is below 1.5, or every task is
+   `research`.
+4. Otherwise it fans out with the adjusted plan.
+
+The thresholds live in `AUTO_RULES` and are meant to be tuned from bench results, e.g.
+`orch bench orch --config auto:claude*3 --config fanout:claude*3`.
 
 ## Benchmarks (`orch bench`)
 

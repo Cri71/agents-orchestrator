@@ -101,7 +101,7 @@ def parse_config(text: str) -> BenchConfig:
     if topology not in TOPOLOGIES:
         raise ValueError(f"config {text!r} must start with one of {TOPOLOGIES}")
     profiles = [p for spec in (specs or "claude").split(",") for p in parse_spec(spec)]
-    if topology == "fanout" and len(profiles) > 10:
+    if topology != "solo" and len(profiles) > 10:
         raise ValueError(f"config {text!r} has more than 10 agents")
     return BenchConfig(text, topology, profiles)
 
@@ -194,7 +194,7 @@ class Bench:
             cfg = replace(self.base, profiles=list(conf.profiles), topology=conf.topology,
                           agents=1 if conf.topology == "solo" else len(conf.profiles),
                           cwd=clone, bench_id=bench_id,
-                          reset_on_retry=conf.topology == "solo")
+                          reset_on_retry=True)  # applied only to solo runs in a shared tree
             sup = Supervisor(cfg, self.store, log=lambda line: self.log(f"  {line}"))
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)

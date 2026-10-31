@@ -201,11 +201,12 @@ class Store:
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
             "bench_id": "INTEGER", "workspace": "TEXT", "result_branch": "TEXT",
+            "topology_reason": "TEXT",
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
             "files": "TEXT DEFAULT '[]'", "interface": "TEXT", "depth": "INTEGER",
-            "on_critical_path": "INTEGER",
+            "on_critical_path": "INTEGER", "merged_from": "TEXT",
         },
     }
 

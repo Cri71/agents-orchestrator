@@ -22,6 +22,7 @@ from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner
 from .prices import estimate_cost
 from .profiles import AgentProfile
 from .store import Store
+from .topology import decide
 from .workspace import Workspace, repo_root
 
 
@@ -93,6 +94,7 @@ class Supervisor:
         self.base_commit: str | None = None  # HEAD of cwd at run start, if it is a git repo
         self.final_checks: list[CheckResult] = []
         self.ws: Workspace | None = None  # set in worktree mode
+        self.topology = cfg.topology  # auto resolves to solo or fanout after planning
 
     # logging
     def log(self, msg: str) -> None:
@@ -109,22 +111,32 @@ class Supervisor:
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
         self.run_id = self.store.create_run(
-            goal, str(self.cfg.cwd), cfg_dict, topology=self.cfg.topology,
+            goal, str(self.cfg.cwd), cfg_dict,
+            topology=None if self.topology == "auto" else self.topology,
+            topology_reason=None if self.topology == "auto" else "explicit",
             base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
             bench_id=self.cfg.bench_id, workspace=workspace)
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
-        self.log(f"run #{self.run_id} ({self.cfg.topology}, {workspace}) started in "
+        self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
                  f"{self.cfg.cwd}: {lineup}")
         try:
             if workspace == "worktree":
                 self._setup_workspace()
             self._set_phase("planning")
-            plan = await (self._tag_solo() if self.cfg.topology == "solo" else self._plan())
+            plan = await (self._tag_solo() if self.topology == "solo" else self._plan())
+            if self.topology == "auto":
+                self.topology, reason, plan = decide(self.goal, plan)
+                if self.topology == "solo":
+                    self.slots = self.slots[:1]  # one agent, the first profile
+                self.store.update_run(self.run_id, topology=self.topology, topology_reason=reason)
+                self.log(f"topology {reason}")
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
                                              difficulty=t.difficulty, files=json.dumps(t.files),
-                                             interface=t.interface, depth=t.depth)
+                                             interface=t.interface, depth=t.depth,
+                                             merged_from=json.dumps(t.merged_from)
+                                             if t.merged_from else None)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
             self.log(f"plan ready: {len(plan)} task(s)")
             self._set_phase("running")
@@ -224,7 +236,7 @@ class Supervisor:
             results = [(t.planned, t.status, t.output or t.last_error or "")
                        for t in self.tasks.values()]
         diff = None
-        if self.cfg.topology == "solo" and self.base_commit and not self.ws:
+        if self.topology == "solo" and self.base_commit and not self.ws:
             try:
                 diff = gitutil.diff_text(self.cfg.cwd, self.base_commit)
             except RuntimeError as exc:
@@ -364,7 +376,8 @@ class Supervisor:
         task.tried_agents.add(slot.name)
         if task.started is None:
             task.started = time.time()
-        if task.attempts > 1 and self.cfg.reset_on_retry and self.base_commit and not self.ws:
+        if (task.attempts > 1 and self.cfg.reset_on_retry and self.topology == "solo"
+                and self.base_commit and not self.ws):
             gitutil.reset_hard(self.cfg.cwd, self.base_commit)
             self.log(f"{task.key}: working tree reset to {self.base_commit[:8]} for the retry")
         self.store.update_task(task.id, status="running", attempts=task.attempts,

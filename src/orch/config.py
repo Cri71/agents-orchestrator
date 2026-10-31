@@ -12,8 +12,9 @@ from .profiles import BACKENDS, AgentProfile
 #   commands: also run shell commands (Claude: Bash allowed; Codex: sandbox gets network)
 PERMISSIONS = ("edit", "commands")
 
-# solo: one agent does the whole goal; fanout: the planner splits it across agents
-TOPOLOGIES = ("solo", "fanout")
+# solo: one agent does the whole goal; fanout: the planner splits it across agents;
+# auto: plan, then decide in code (see topology.py)
+TOPOLOGIES = ("solo", "fanout", "auto")
 # worktree: every attempt in its own git worktree; shared: everyone in the working
 # directory; auto: worktree when the working directory is in a git repository
 WORKSPACES = ("auto", "worktree", "shared")
@@ -62,7 +63,7 @@ class Config:
     db_path: Path = field(default_factory=default_db_path)
     topology: str = "fanout"
     bench_id: int | None = None  # set for runs started by `orch bench`
-    # bench only: a retry starts from the base commit (runs in throwaway clones)
+    # bench only: a solo retry in a shared tree starts from the base commit (throwaway clones)
     reset_on_retry: bool = False
     # shell commands run after each successful worker attempt and once at the end
     checks: list[str] = field(default_factory=list)

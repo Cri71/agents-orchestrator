@@ -24,6 +24,7 @@ class PlannedTask:
     files: list[str] = field(default_factory=list)  # files the task owns
     interface: str = ""  # what other tasks may rely on
     depth: int = 1  # tasks on the longest dependency chain ending here, roots are 1
+    merged_from: list[str] = field(default_factory=list)  # planner keys merged into this one
 
 
 TASK_TYPES = ("code", "fix", "refactor", "test", "docs", "config", "research")

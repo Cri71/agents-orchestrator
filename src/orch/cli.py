@@ -39,7 +39,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
     p.add_argument("--topology", choices=TOPOLOGIES, default="fanout",
                    help="fanout: the planner splits the goal across agents (default). solo: one "
-                        "agent, the first profile, does the whole goal")
+                        "agent, the first profile, does the whole goal. auto: plan, then merge "
+                        "coupled tasks and fall back to solo when splitting would not pay")
     p.add_argument("--check", action="append", default=[], metavar="CMD",
                    help="shell command orch runs after each successful attempt and once at the "
                         "end, e.g. 'pytest -q'; results are recorded; repeatable")
