@@ -9,10 +9,11 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
+from . import gitutil
 from .agents import AgentResult, make_backend, run_agent
 from .config import Config
-from .planner import (PlannedTask, parse_plan, planner_prompt, reviewer_prompt, split_scores,
-                      worker_prompt)
+from .planner import (PlannedTask, parse_plan, parse_tags, planner_prompt, reviewer_prompt,
+                      split_scores, tagger_prompt, worker_prompt)
 from .profiles import AgentProfile
 from .store import Store
 
@@ -78,6 +79,7 @@ class Supervisor:
         self.tokens = 0
         self.cost = 0.0
         self.special = SlotState("planner", cfg.planner)  # planner / reviewer activity
+        self.base_commit: str | None = None  # HEAD of cwd at run start, if it is a git repo
 
     # logging
     def log(self, msg: str) -> None:
@@ -91,15 +93,20 @@ class Supervisor:
         self.goal = goal
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
-        self.run_id = self.store.create_run(goal, str(self.cfg.cwd), cfg_dict)
+        self.base_commit = gitutil.head_commit(self.cfg.cwd)
+        self.run_id = self.store.create_run(
+            goal, str(self.cfg.cwd), cfg_dict, topology=self.cfg.topology,
+            base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
+            bench_id=self.cfg.bench_id)
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
-        self.log(f"run #{self.run_id} started in {self.cfg.cwd}: {lineup}")
+        self.log(f"run #{self.run_id} ({self.cfg.topology}) started in {self.cfg.cwd}: {lineup}")
         try:
             self._set_phase("planning")
-            plan = await self._plan()
+            plan = await (self._tag_solo() if self.cfg.topology == "solo" else self._plan())
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
-                                             t.depends_on, t.agent)
+                                             t.depends_on, t.agent, type=t.type,
+                                             difficulty=t.difficulty)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
             self.log(f"plan ready: {len(plan)} task(s)")
             self._set_phase("running")
@@ -151,13 +158,29 @@ class Supervisor:
         self.log("falling back to a single task with the whole goal")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal)]
 
+    async def _tag_solo(self) -> list[PlannedTask]:
+        """Solo: no split, one cheap call so the task gets a type and difficulty."""
+        res = await self._attempt("planner", self.special, tagger_prompt(self.goal), None)
+        kind, difficulty = parse_tags(res.text) if res.ok else (None, None)
+        if not res.ok:
+            self.log(f"tagger failed: {res.error}")
+        self.log(f"solo task tagged {kind or '?'} / {difficulty or '?'}")
+        return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal, type=kind,
+                            difficulty=difficulty)]
+
     # reviewer
     async def _review(self) -> str:
         results = [(t.planned, t.status, t.output or t.last_error or "")
                    for t in self.tasks.values()]
+        diff = None
+        if self.cfg.topology == "solo" and self.base_commit:
+            try:
+                diff = gitutil.diff_text(self.cfg.cwd, self.base_commit)
+            except RuntimeError as exc:
+                self.log(f"could not diff for the reviewer: {exc}")
         self.special.name = "reviewer"
-        res = await self._attempt("reviewer", self.special, reviewer_prompt(self.goal, results),
-                                  None)
+        res = await self._attempt("reviewer", self.special,
+                                  reviewer_prompt(self.goal, results, diff), None)
         if res.ok:
             answer, scores = split_scores(res.text)
             for key, score in scores.items():
@@ -235,6 +258,9 @@ class Supervisor:
         task.tried_agents.add(slot.name)
         if task.started is None:
             task.started = time.time()
+        if task.attempts > 1 and self.cfg.reset_on_retry and self.base_commit:
+            gitutil.reset_hard(self.cfg.cwd, self.base_commit)
+            self.log(f"{task.key}: working tree reset to {self.base_commit[:8]} for the retry")
         self.store.update_task(task.id, status="running", attempts=task.attempts,
                                started_at=task.started)
         deps = {d: self.tasks[d].output for d in task.planned.depends_on}
@@ -249,6 +275,7 @@ class Supervisor:
         if res.ok:
             slot.completed += 1
             task.output = res.text
+            self.store.update_task(task.id, accepted_attempt_id=task.ok_attempt_id)
             self._finish_task(task, "done")
             self.log(f"{task.key} done by {slot.name} in {res.wall_ms / 1000:.1f}s, "
                      f"{res.total_tokens:,} tokens")
@@ -302,6 +329,7 @@ class Supervisor:
                          f"{', '.join(sorted(set(res.denied_tools)))}{hint}")
         finally:
             self.store.finish_attempt(attempt_id, label=slot.label, **res.metrics())
+            self.store.add_skills(attempt_id, res.skills)
             slot.tokens += res.total_tokens
             slot.cost += res.cost_usd or 0.0
             self.tokens += res.total_tokens

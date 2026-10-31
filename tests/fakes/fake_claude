@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stand-in for `claude -p ... --output-format stream-json`, used by tests."""
-import json, os, sys, time
+import json, os, re, sys, time
 
 prompt = sys.argv[sys.argv.index("-p") + 1]
 state = os.environ.get("FAKE_STATE_DIR", ".")
@@ -27,7 +27,16 @@ if "You are the planner" in prompt:
         {"id": "t2", "title": "second", "prompt": "do two"},
         {"id": "t3", "title": "third", "prompt": "do three", "depends_on": ["t1", "t2"]},
     ]}))
+if "You are the tagger" in prompt:
+    finish(os.environ.get("FAKE_TAGS") or '{"type": "code", "difficulty": "easy"}')
+if "You are the grader" in prompt:
+    failing = os.environ.get("FAKE_GRADE_FAIL", "").split(",")
+    ids = re.findall(r"^([RN]\d+): ", prompt, re.M)
+    grades = {i: {"pass": i not in failing, "reason": "fake"} for i in ids}
+    finish(os.environ.get("FAKE_GRADE") or "Looks fine.\nGRADES: " + json.dumps(grades))
 if "You are the reviewer" in prompt:
+    with open(os.path.join(state, "reviewer-prompt.txt"), "w") as f:
+        f.write(prompt)
     finish(os.environ.get("FAKE_REVIEW") or "FINAL: all good")
 
 key = prompt.split("Your task (", 1)[1].split(":", 1)[0]
@@ -36,7 +45,19 @@ always = os.environ.get("FAKE_FAIL_ALWAYS", "").split(",")
 marker = os.path.join(state, f"tried-{key}")
 if key in always or (key in fail_once and not os.path.exists(marker)):
     open(marker, "w").close()
+    if os.environ.get("FAKE_JUNK"):  # a half-done edit left by the failed attempt
+        open(os.environ["FAKE_JUNK"], "w").close()
     finish("boom", is_error=True, code=1)
+for spec in filter(None, os.environ.get("FAKE_WRITE", "").split(";")):
+    path, _, body = spec.partition("=")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        f.write(body)
+if os.environ.get("FAKE_SKILL"):
+    emit({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Skill", "input": {"skill": os.environ["FAKE_SKILL"]}},
+        {"type": "tool_use", "name": "Read",
+         "input": {"file_path": "/r/.claude/skills/other-skill/SKILL.md"}}]}})
 if key in os.environ.get("FAKE_HANG", "").split(","):
     time.sleep(30)
 if key in os.environ.get("FAKE_SLOW", "").split(","):

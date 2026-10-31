@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import time
 from collections import deque
@@ -21,6 +22,7 @@ from .config import Config
 from .profiles import AgentProfile
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
+SKILL_PATH = re.compile(r"([\w.-]+)/SKILL\.md\b")
 
 
 @dataclass
@@ -40,6 +42,11 @@ class AgentResult:
     denied_tools: list[str] = field(default_factory=list)
     model_resolved: str | None = None  # the model the CLI reports it used
     num_turns: int | None = None
+    skills: list[tuple[str, float]] = field(default_factory=list)  # (skill, time loaded)
+
+    def add_skill(self, name: str) -> None:
+        if name and name not in {s for s, _ in self.skills}:
+            self.skills.append((name, time.time()))
 
     @property
     def ok(self) -> bool:
@@ -111,6 +118,13 @@ class ClaudeBackend(Backend):
             for block in (obj.get("message") or {}).get("content") or []:
                 if block.get("type") == "text" and block.get("text"):
                     st.messages.append(block["text"])
+                elif block.get("type") == "tool_use":
+                    # a skill load is a `Skill` tool call, or a Read of a SKILL.md file
+                    inp = block.get("input") or {}
+                    if block.get("name") == "Skill":
+                        res.add_skill(str(inp.get("skill") or inp.get("name") or ""))
+                    elif m := SKILL_PATH.search(str(inp.get("file_path") or "")):
+                        res.add_skill(m.group(1))
         elif kind == "result":
             st.final_text = obj.get("result")
             st.is_error = bool(obj.get("is_error")) or obj.get("subtype", "success") != "success"
@@ -150,6 +164,9 @@ class CodexBackend(Backend):
             item = obj.get("item") or {}
             if item.get("type") in ("agent_message", "assistant_message") and item.get("text"):
                 st.messages.append(item["text"])
+            elif item.get("type") == "command_execution":  # a skill load is a SKILL.md read
+                for m in SKILL_PATH.finditer(str(item.get("command") or "")):
+                    res.add_skill(m.group(1))
         elif kind == "turn.completed":
             usage = obj.get("usage") or {}
             res.input_tokens += int(usage.get("input_tokens") or 0)

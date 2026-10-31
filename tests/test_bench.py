@@ -1,0 +1,275 @@
+"""Phase 0: solo topology, the check runner, skill logging and `orch bench`."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from conftest import CLAUDE, CODEX
+from orch.bench import (Bench, Case, check_path_rule, load_suite, parse_config, parse_grades,
+                        score_case, summarize)
+from orch.checks import guess_kind, run_check
+from orch.planner import parse_tags
+from orch.store import Store
+from orch.supervisor import Supervisor
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd,
+                   check=True, capture_output=True)
+
+
+def make_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q")
+    (path / "README.md").write_text("hello\n")
+    (path / "protected").mkdir()
+    (path / "protected" / "keep.txt").write_text("keep\n")
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", "init")
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def test_parse_tags():
+    assert parse_tags('{"type": "fix", "difficulty": "HARD"}') == ("fix", "hard")
+    assert parse_tags('{"type": "poetry", "difficulty": "trivial"}') == ("other", None)
+    assert parse_tags("no json") == (None, None)
+
+
+async def test_solo_run_is_one_tagged_task_on_one_slot(cfg, store, tmp_path, monkeypatch):
+    make_repo(tmp_path / "w")
+    cfg.cwd = tmp_path / "w"
+    cfg.topology = "solo"
+    cfg.profiles = [CLAUDE, CODEX]
+    monkeypatch.setenv("FAKE_WRITE", "new.txt=hi")
+    monkeypatch.setenv("FAKE_TAGS", '{"type": "docs", "difficulty": "medium"}')
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("write new.txt")
+    assert sup.phase == "done" and [s.name for s in sup.slots] == ["agent-1"]
+    run = store.run(run_id)
+    assert run["topology"] == "solo" and len(run["base_commit"]) == 40
+    assert run["orch_commit"]  # the test suite runs from a git checkout of orch
+    (task,) = store.tasks(run_id)
+    assert (task["key"], task["type"], task["difficulty"]) == ("t1", "docs", "medium")
+    workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert [a["backend"] for a in workers] == ["claude"]  # the first profile only
+    assert task["accepted_attempt_id"] == workers[0]["id"]
+    prompt = (tmp_path / "reviewer-prompt.txt").read_text()
+    assert "git diff" in prompt and "new file: new.txt" in prompt
+
+
+async def test_fanout_reviewer_gets_no_diff(cfg, store, tmp_path):
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    assert store.run(run_id)["topology"] == "fanout"
+    assert "git diff" not in (tmp_path / "reviewer-prompt.txt").read_text()
+    assert all(t["accepted_attempt_id"] for t in store.tasks(run_id))
+
+
+async def test_solo_retry_resets_tree_only_when_asked(cfg, store, tmp_path, monkeypatch):
+    work = tmp_path / "w"
+    make_repo(work)
+    cfg.cwd, cfg.topology = work, "solo"
+    monkeypatch.setenv("FAKE_FAIL_ONCE", "t1")
+    monkeypatch.setenv("FAKE_JUNK", str(work / "junk.txt"))
+    cfg.reset_on_retry = True
+    await Supervisor(cfg, store).run("x")
+    assert not (work / "junk.txt").exists()
+    # everyday runs never reset the user's directory
+    (tmp_path / "tried-t1").unlink()
+    cfg.reset_on_retry = False
+    await Supervisor(cfg, store).run("x")
+    assert (work / "junk.txt").exists()
+
+
+async def test_skill_loads_are_recorded(cfg, store, monkeypatch):
+    monkeypatch.setenv("FAKE_SKILL", "orch-review")
+    cfg.profiles, cfg.agents = [CLAUDE, CODEX], 2
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("build it")
+    by_backend = {}
+    attempts = {a["id"]: a for a in store.attempts(run_id)}
+    for s in store.skills(run_id):
+        by_backend.setdefault(attempts[s["attempt_id"]]["backend"], set()).add(s["skill"])
+    assert by_backend["claude"] == {"orch-review", "other-skill"}
+    assert by_backend["codex"] == {"db-migration"}
+
+
+async def test_check_runner(tmp_path):
+    ok = await run_check("echo hi", tmp_path, 5)
+    assert ok.passed and ok.exit_code == 0 and "hi" in ok.output_tail
+    bad = await run_check("echo oops >&2; exit 3", tmp_path, 5)
+    assert not bad.passed and bad.exit_code == 3 and "oops" in bad.output_tail
+    slow = await run_check("sleep 5", tmp_path, 0.3)
+    assert not slow.passed and slow.exit_code is None and "timed out" in slow.output_tail
+    assert [guess_kind(c) for c in ("pytest -q", "ruff check .", "npm run build", "./x")] == \
+        ["test", "lint", "build", "custom"]
+
+
+def test_parse_grades_and_score():
+    text = 'ok\nGRADES: {"R1": {"pass": true, "reason": "a"}, "R2": false}'
+    g = parse_grades(text, ["R1", "R2", "N1"])
+    assert g == {"R1": {"pass": True, "reason": "a"}, "R2": {"pass": False, "reason": ""},
+                 "N1": {"pass": False, "reason": "not graded"}}
+    assert parse_grades("no line", ["R1"]) is None
+    assert score_case(True, True, [True, True, True, True, False]) == (0.8, 1)
+    assert score_case(True, True, [True, False]) == (0.5, 0)
+    assert score_case(False, True, [True]) == (0.0, 0)
+    assert score_case(True, False, None) == (0.0, 0)
+    assert score_case(True, True, None) == (None, None)
+
+
+def test_path_rules():
+    changed = [("A", "tests/new_test.py"), ("M", "src/a.py")]
+    assert check_path_rule({"paths_modified": "tests/**", "allow_added": True}, changed) is None
+    assert check_path_rule({"paths_modified": "tests/**"}, changed) == "modified tests/new_test.py"
+    assert check_path_rule({"paths_modified": "src/*"}, changed) == "modified src/a.py"
+
+
+def test_parse_config():
+    c = parse_config("fanout:claude:sonnet*4")
+    assert (c.topology, len(c.profiles), c.profiles[0].model) == ("fanout", 4, "sonnet")
+    assert parse_config("solo").profiles == [CLAUDE]
+    assert [p.backend for p in parse_config("fanout:claude,codex*2").profiles] == \
+        ["claude", "codex", "codex"]
+    with pytest.raises(ValueError):
+        parse_config("parallel:claude")
+
+
+@pytest.fixture
+def suite(tmp_path):
+    commit = make_repo(tmp_path / "origin")
+    d = tmp_path / "suite"
+    (d / "hidden").mkdir(parents=True)
+    (d / "hidden" / "check_hello.py").write_text(
+        "import pathlib, sys\nsys.exit(0 if pathlib.Path('hello.txt').read_text() == 'hi' else 1)\n")
+    (d / "hello.toml").write_text(f'''
+id = "hello"
+type = "code"
+difficulty = "easy"
+repo = "../origin"
+commit = "{commit}"
+prompt = "Create hello.txt containing hi"
+checks = ["test -f hello.txt", "python3 hidden/check_hello.py"]
+hidden_files = ["hidden/check_hello.py"]
+rubric = ["hello.txt exists", "it contains hi"]
+must_not = [{{ paths_modified = "protected/*", allow_added = true }}, {{ text = "No other files" }}]
+expect_skills = ["greeting"]
+''')
+    return d
+
+
+def test_load_suite(suite):
+    (case,) = load_suite(suite)
+    assert isinstance(case, Case) and case.id == "hello" and len(case.must_not) == 2
+    assert case.repo_source() == str((suite.parent / "origin").resolve())
+    (suite / "bad.toml").write_text('id = "x"\n')
+    with pytest.raises(ValueError, match="missing"):
+        load_suite(suite)
+
+
+async def test_bench_end_to_end(cfg, store, suite, monkeypatch):
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    configs = [parse_config("solo:claude"), parse_config("fanout:claude*2")]
+    bench_id = await Bench(store, cfg, CLAUDE, log=lambda _: None).run(suite, configs, 2)
+    rows = store.bench_results(bench_id)
+    assert len(rows) == 4
+    assert all(r["passed"] == 1 and r["score"] == 1.0 for r in rows)
+    r = rows[0]
+    assert [c["passed"] for c in json.loads(r["checks_json"])] == [True, True]
+    rules = json.loads(r["rules_json"])
+    assert [(x["by"], x["pass"]) for x in rules] == [("code", True), ("grader", True)]
+    assert store.run(r["run_id"])["bench_id"] == bench_id
+    roles = [a["role"] for a in store.attempts(r["run_id"])]
+    assert roles[-1] == "grader"
+    bench = store.bench("suite")
+    assert bench["id"] == bench_id and bench["repeats"] == 2 and bench["prompts_hash"]
+    assert json.loads(bench["configs_json"]) == ["solo:claude", "fanout:claude*2"]
+    rep = summarize(rows, {c.id: c for c in load_suite(suite)},
+                    {x["run_id"]: set() for x in rows})
+    assert [c["pass_k"] for c in rep["configs"]] == [1.0, 1.0] and rep["flips"] == []
+    assert len(rep["missed_skills"]) == 4  # no run loaded the expected skill
+
+
+async def test_bench_failures_score_zero_or_partial(cfg, store, suite, monkeypatch):
+    bench = Bench(store, cfg, CLAUDE, log=lambda _: None)
+    (case,) = load_suite(suite)
+    conf = parse_config("solo:claude")
+    # the hidden check fails
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=bye")
+    bid = store.create_bench(suite="suite", repeats=1)
+    await bench.run_one(bid, "suite", case, conf, 1)
+    # a protected file is modified
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi;protected/keep.txt=changed")
+    await bench.run_one(bid, "suite", case, conf, 2)
+    # the grader fails one of two rubric lines
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    monkeypatch.setenv("FAKE_GRADE_FAIL", "R2")
+    await bench.run_one(bid, "suite", case, conf, 3)
+    # the grader replies without a GRADES line
+    monkeypatch.setenv("FAKE_GRADE", "I could not decide")
+    await bench.run_one(bid, "suite", case, conf, 4)
+    rows = store.bench_results(bid)
+    assert [(r["score"], r["passed"]) for r in rows] == [(0.0, 0), (0.0, 0), (0.5, 0), (None, None)]
+    assert json.loads(rows[1]["rules_json"])[0]["reason"] == "modified protected/keep.txt"
+
+
+def test_flip_table():
+    rows = [{"case_id": "a", "config": c, "repeat_no": n, "run_id": None, "score": s,
+             "passed": p, "wall_ms": 1000, "cost_usd": 0.1}
+            for c, n, s, p in [("x", 1, 1.0, 1), ("x", 2, 1.0, 1), ("y", 1, 1.0, 1), ("y", 2, 0.5, 0)]]
+    rows += [{**r, "case_id": "b"} for r in rows if r["config"] == "x"]
+    rep = summarize(rows)
+    conf = {c["config"]: c for c in rep["configs"]}
+    assert conf["x"]["pass_k"] == 1.0 and conf["y"]["pass_k"] == 0.0
+    assert conf["y"]["pass_rate"] == 0.5
+    (flip,) = rep["flips"]
+    assert flip["case"] == "a" and flip["sides"]["y"] == {"outcome": "mixed", "scores": [1.0, 0.5]}
+
+
+def test_cli_bench_and_report(cfg, suite, tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+
+    import orch.cli
+    from orch.cli import main
+
+    monkeypatch.setattr(orch.cli, "console", Console(width=300))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    db = str(tmp_path / "b.db")
+    assert main(["--db", db, "bench", str(suite), "--config", "solo:claude", "--repeat", "1",
+                 "--timeout", "10"]) == 0
+    assert main(["--db", db, "bench", "report", str(suite)]) == 0
+    assert main(["--db", db, "bench", "report", "nosuch"]) == 1
+    assert main(["--db", db, "bench", str(suite), "--config", "solo:claude",
+                 "--cases", "nope"]) == 2
+    out = capsys.readouterr().out
+    assert "pass^1" in out and "solo:claude" in out and "100%" in out
+
+
+def test_old_runs_and_tasks_tables_are_migrated(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, prompt TEXT, status TEXT,"
+                 " created_at REAL)")
+    conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, run_id INTEGER, key TEXT,"
+                 " title TEXT, prompt TEXT, status TEXT)")
+    conn.commit()
+    conn.close()
+    s = Store(db)
+    cols = lambda t: {r["name"] for r in s.conn.execute(f"PRAGMA table_info({t})")}
+    assert {"topology", "orch_commit", "base_commit", "bench_id"} <= cols("runs")
+    assert {"type", "difficulty", "accepted_attempt_id"} <= cols("tasks")
+    s.close()
+
+
+def test_shipped_suite_loads():
+    suite = Path(__file__).parent.parent / "bench" / "orch"
+    cases = load_suite(suite)
+    assert len(cases) >= 3
+    for c in cases:
+        assert all((suite / f).is_file() for f in c.hidden_files)

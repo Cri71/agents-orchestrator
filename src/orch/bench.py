@@ -1,0 +1,347 @@
+"""`orch bench`: run a fixed suite of cases under several configs and grade the results.
+
+A suite is a directory of TOML files, one per case (see docs/specs/roadmap.md, Part 1).
+Each (case, config, repeat) is a normal orch run in a throwaway clone at the case's
+commit, tagged with the bench id. Grading, in order: hidden checks, `must_not` rules that
+code can check, then one grader call for the rubric and the prose rules."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import re
+import shutil
+import statistics
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from string import Template
+from typing import Callable
+
+from . import gitutil
+from .agents import make_backend, run_agent
+from .checks import run_check
+from .config import TOPOLOGIES, Config
+from .profiles import AgentProfile, parse_spec
+from .store import Store
+from .supervisor import Supervisor
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+PROMPTS_DIR = Path(__file__).parent / "prompts"
+# a case passes when every hidden check passes, no must_not rule is broken and at least
+# this fraction of the rubric lines pass
+PASS_THRESHOLD = 0.8
+GRADES_TAG = "GRADES:"
+
+
+@dataclass
+class Case:
+    id: str
+    prompt: str
+    repo: str
+    commit: str
+    dir: Path  # the suite directory; hidden_files and a relative repo resolve against it
+    type: str | None = None
+    difficulty: str | None = None
+    checks: list[str] = field(default_factory=list)
+    hidden_files: list[str] = field(default_factory=list)
+    rubric: list[str] = field(default_factory=list)
+    must_not: list[dict] = field(default_factory=list)
+    expect_skills: list[str] = field(default_factory=list)
+
+    def repo_source(self) -> str:
+        if "://" in self.repo or self.repo.startswith("git@"):
+            return self.repo
+        return str((self.dir / self.repo).resolve())
+
+
+def load_case(path: Path) -> Case:
+    data = tomllib.loads(path.read_text())
+    missing = [k for k in ("id", "prompt", "repo", "commit") if not data.get(k)]
+    if missing:
+        raise ValueError(f"{path.name}: missing {', '.join(missing)}")
+    for rule in data.get("must_not", []):
+        if not isinstance(rule, dict) or not ({"paths_modified", "text"} & rule.keys()):
+            raise ValueError(f"{path.name}: each must_not rule needs paths_modified or text")
+    known = Case.__dataclass_fields__.keys() - {"dir"}
+    return Case(dir=path.parent, **{k: v for k, v in data.items() if k in known})
+
+
+def resolve_suite(name: str, root: Path | None = None) -> Path:
+    for cand in (Path(name), (root or Path.cwd()) / "bench" / name):
+        if cand.is_dir():
+            return cand.resolve()
+    raise ValueError(f"no suite {name!r} (looked for a directory {name} and bench/{name})")
+
+
+def load_suite(suite_dir: Path) -> list[Case]:
+    cases = [load_case(p) for p in sorted(suite_dir.glob("*.toml"))]
+    if not cases:
+        raise ValueError(f"suite {suite_dir} has no *.toml cases")
+    ids = [c.id for c in cases]
+    if len(set(ids)) != len(ids):
+        raise ValueError("case ids must be unique within a suite")
+    return cases
+
+
+@dataclass
+class BenchConfig:
+    name: str
+    topology: str
+    profiles: list[AgentProfile]
+
+
+def parse_config(text: str) -> BenchConfig:
+    """`topology:spec[,spec...]`, e.g. `solo:claude:opus` or `fanout:claude:sonnet*4`."""
+    topology, _, specs = text.partition(":")
+    if topology not in TOPOLOGIES:
+        raise ValueError(f"config {text!r} must start with one of {TOPOLOGIES}")
+    profiles = [p for spec in (specs or "claude").split(",") for p in parse_spec(spec)]
+    if topology == "fanout" and len(profiles) > 10:
+        raise ValueError(f"config {text!r} has more than 10 agents")
+    return BenchConfig(text, topology, profiles)
+
+
+def prompts_hash() -> str:
+    h = hashlib.sha256()
+    for p in sorted(PROMPTS_DIR.glob("*")):
+        h.update(p.name.encode() + b"\0" + p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def load_prompt(name: str) -> Template:
+    text = (PROMPTS_DIR / f"{name}.md").read_text()
+    return Template(re.sub(r"\A<!--.*?-->\s*", "", text, flags=re.S))
+
+
+def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
+    lines = lambda prefix, items: "\n".join(f"{prefix}{i}: {t}" for i, t in enumerate(items, 1))
+    return load_prompt("grader").substitute(
+        goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
+        diff=diff or "(no changes)")
+
+
+def parse_grades(text: str, ids: list[str]) -> dict[str, dict] | None:
+    """{id: {"pass": bool, "reason": str}} from the grader's GRADES line; None if absent
+    or not JSON. An id the grader left out counts as failed."""
+    idx = text.rfind(GRADES_TAG)
+    if idx == -1:
+        return None
+    payload = text[idx + len(GRADES_TAG):].strip().removesuffix("```").strip()
+    try:
+        raw = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for i in ids:
+        v = raw.get(i)
+        if isinstance(v, dict):
+            out[i] = {"pass": v.get("pass") is True, "reason": str(v.get("reason") or "")}
+        elif isinstance(v, bool):
+            out[i] = {"pass": v, "reason": ""}
+        else:
+            out[i] = {"pass": False, "reason": "not graded"}
+    return out
+
+
+def check_path_rule(rule: dict, changed: list[tuple[str, str]]) -> str | None:
+    """The reason a `paths_modified` rule is broken, or None. Globs use fnmatch, so `*`
+    also matches `/`; `allow_added = true` lets new files match."""
+    pattern = rule["paths_modified"]
+    hits = [p for status, p in changed if fnmatch.fnmatch(p, pattern)
+            and not (status == "A" and rule.get("allow_added"))]
+    return f"modified {', '.join(hits[:5])}" if hits else None
+
+
+def score_case(checks_ok: bool, rules_ok: bool, rubric: list[bool] | None) -> tuple[float | None, int | None]:
+    """(score, passed). rubric None means the grader failed; then only a result already
+    sunk by checks or rules can be scored."""
+    if not checks_ok or not rules_ok:
+        return 0.0, 0
+    if rubric is None:
+        return None, None
+    frac = sum(rubric) / len(rubric) if rubric else 1.0
+    return frac, int(frac >= PASS_THRESHOLD)
+
+
+class Bench:
+    def __init__(self, store: Store, base: Config, grader: AgentProfile,
+                 log: Callable[[str], None] = print, keep: bool = False):
+        self.store, self.base, self.grader, self.log, self.keep = store, base, grader, log, keep
+
+    async def run(self, suite_dir: Path, configs: list[BenchConfig], repeat: int,
+                  case_ids: list[str] | None = None) -> int:
+        cases = load_suite(suite_dir)
+        if case_ids:
+            unknown = set(case_ids) - {c.id for c in cases}
+            if unknown:
+                raise ValueError(f"unknown case(s): {', '.join(sorted(unknown))}")
+            cases = [c for c in cases if c.id in case_ids]
+        bench_id = self.store.create_bench(
+            suite=suite_dir.name, orch_commit=gitutil.orch_commit(), prompts_hash=prompts_hash(),
+            grader_profile=self.grader.spec, configs_json=json.dumps([c.name for c in configs]),
+            repeats=repeat)
+        total = len(cases) * len(configs) * repeat
+        self.log(f"bench #{bench_id}: {len(cases)} case(s) x {len(configs)} config(s) x "
+                 f"{repeat} repeat(s) = {total} run(s)")
+        for case in cases:
+            for conf in configs:
+                for n in range(1, repeat + 1):
+                    await self.run_one(bench_id, suite_dir.name, case, conf, n)
+        return bench_id
+
+    async def run_one(self, bench_id: int, suite: str, case: Case, conf: BenchConfig,
+                      repeat_no: int) -> int:
+        tmp = Path(tempfile.mkdtemp(prefix=f"orch-bench-{case.id}-"))
+        clone = tmp / "repo"
+        try:
+            gitutil.git(tmp, "clone", "--quiet", case.repo_source(), str(clone))
+            gitutil.git(clone, "checkout", "--quiet", case.commit)
+            cfg = replace(self.base, profiles=list(conf.profiles), topology=conf.topology,
+                          agents=1 if conf.topology == "solo" else len(conf.profiles),
+                          cwd=clone, bench_id=bench_id,
+                          reset_on_retry=conf.topology == "solo")
+            sup = Supervisor(cfg, self.store, log=lambda line: self.log(f"  {line}"))
+            self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
+            run_id = await sup.run(case.prompt)
+            grade = await self.grade(case, clone, run_id)
+            run = self.store.run(run_id)
+            score, passed = grade["score"], grade["passed"]
+            self.log(f"{case.id} · {conf.name} · repeat {repeat_no}: score "
+                     f"{'-' if score is None else f'{score:.2f}'}, "
+                     f"{ {1: 'pass', 0: 'fail', None: 'ungraded'}[passed] }")
+            return self.store.add_bench_result(
+                bench_id=bench_id, suite=suite, case_id=case.id, config=conf.name,
+                repeat_no=repeat_no, run_id=run_id, checks_json=json.dumps(grade["checks"]),
+                rubric_json=json.dumps(grade["rubric"]), rules_json=json.dumps(grade["rules"]),
+                score=score, passed=passed,
+                wall_ms=int(((run["finished_at"] or time.time()) - run["created_at"]) * 1000),
+                cost_usd=self.store.run_cost(run_id, exclude_roles=("grader",)))
+        finally:
+            if not self.keep:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    async def grade(self, case: Case, clone: Path, run_id: int) -> dict:
+        changed = gitutil.changed_paths(clone, case.commit)
+        diff = gitutil.diff_text(clone, case.commit)
+
+        # hidden checks, with the hidden files present only while they run
+        saved: dict[Path, bytes | None] = {}
+        for rel in case.hidden_files:
+            dest = clone / rel
+            saved[dest] = dest.read_bytes() if dest.exists() else None
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(case.dir / rel, dest)
+        try:
+            checks = [await run_check(c, clone, self.base.task_timeout) for c in case.checks]
+        finally:
+            for dest, old in saved.items():
+                if old is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    dest.write_bytes(old)
+
+        rules: list[dict] = []
+        text_rules = []
+        for rule in case.must_not:
+            if "paths_modified" in rule:
+                broken = check_path_rule(rule, changed)
+                rules.append({"rule": f"paths_modified {rule['paths_modified']}", "by": "code",
+                              "pass": broken is None, "reason": broken or ""})
+            else:
+                text_rules.append(rule["text"])
+
+        rubric_results = None
+        ids = [f"R{i}" for i in range(1, len(case.rubric) + 1)]
+        nids = [f"N{i}" for i in range(1, len(text_rules) + 1)]
+        if ids or nids:
+            grades = await self._call_grader(case, clone, run_id, text_rules, diff, ids + nids)
+            if grades is not None:
+                rubric_results = [{"line": t, **grades[i]} for t, i in zip(case.rubric, ids)]
+                rules += [{"rule": t, "by": "grader", **grades[i]} for t, i in zip(text_rules, nids)]
+        else:
+            rubric_results = []
+        checks_ok = all(c.passed for c in checks)
+        # a prose rule the grader could not judge does not count as broken
+        rules_ok = all(r["pass"] for r in rules)
+        score, passed = score_case(
+            checks_ok, rules_ok,
+            None if rubric_results is None else [r["pass"] for r in rubric_results])
+        return {"checks": [c.to_dict() for c in checks], "rubric": rubric_results,
+                "rules": rules, "score": score, "passed": passed}
+
+    async def _call_grader(self, case: Case, clone: Path, run_id: int, text_rules: list[str],
+                           diff: str, ids: list[str]) -> dict[str, dict] | None:
+        prompt = grader_prompt(case.prompt, case.rubric, text_rules, diff)
+        attempt_id = self.store.start_attempt(run_id, None, "grader", "grader", self.grader.backend,
+                                              self.grader.model, self.grader.effort,
+                                              self.grader.label())
+        cfg = replace(self.base, cwd=clone)
+        res = await run_agent(make_backend(self.grader.backend, cfg), self.grader, prompt, clone,
+                              cfg.task_timeout, cfg.stall_timeout)
+        self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
+                                  **res.metrics())
+        grades = parse_grades(res.text, ids) if res.ok else None
+        if grades is None:
+            self.log(f"  grader gave no usable GRADES line ({res.error or 'bad reply'})")
+        return grades
+
+
+# report
+def summarize(rows: list, cases: dict[str, Case] | None = None,
+              skills_by_run: dict[int, set[str]] | None = None) -> dict:
+    """Per config: mean score, pass rate, pass^k, median wall and cost; the flip table;
+    runs that did not load an expected skill."""
+    by_conf: dict[str, list] = {}
+    by_case: dict[str, dict[str, list]] = {}
+    for r in rows:
+        by_conf.setdefault(r["config"], []).append(r)
+        by_case.setdefault(r["case_id"], {}).setdefault(r["config"], []).append(r)
+
+    configs = []
+    for name, rs in by_conf.items():
+        graded = [r for r in rs if r["passed"] is not None]
+        scores = [r["score"] for r in rs if r["score"] is not None]
+        per_case: dict[str, list] = {}
+        for r in rs:
+            per_case.setdefault(r["case_id"], []).append(r["passed"])
+        costs = [r["cost_usd"] for r in rs if r["cost_usd"] is not None]
+        configs.append({
+            "config": name, "runs": len(rs), "ungraded": len(rs) - len(graded),
+            "mean_score": statistics.mean(scores) if scores else None,
+            "pass_rate": sum(r["passed"] for r in graded) / len(graded) if graded else None,
+            "pass_k": sum(all(p == 1 for p in ps) for ps in per_case.values()) / len(per_case),
+            "median_wall_ms": statistics.median(r["wall_ms"] for r in rs),
+            "median_cost": statistics.median(costs) if costs else None,
+        })
+
+    def outcome(rs: list) -> str:
+        p = [r["passed"] for r in rs]
+        return "pass" if all(x == 1 for x in p) else "fail" if all(x == 0 for x in p) else "mixed"
+
+    flips = []
+    for case_id, confs in by_case.items():
+        outcomes = {c: outcome(rs) for c, rs in confs.items()}
+        if len(set(outcomes.values())) > 1:
+            flips.append({"case": case_id, "sides": {
+                c: {"outcome": outcomes[c], "scores": [r["score"] for r in rs]}
+                for c, rs in confs.items()}})
+
+    missed = []
+    if cases and skills_by_run is not None:
+        for r in rows:
+            want = set(cases[r["case_id"]].expect_skills) if r["case_id"] in cases else set()
+            lost = want - skills_by_run.get(r["run_id"], set())
+            if lost:
+                missed.append({"case": r["case_id"], "config": r["config"],
+                               "repeat": r["repeat_no"], "skills": sorted(lost)})
+    return {"configs": configs, "flips": flips, "missed_skills": missed}

@@ -16,6 +16,51 @@ class PlannedTask:
     prompt: str
     depends_on: list[str] = field(default_factory=list)
     agent: str | None = None  # preferred backend, or None for any
+    type: str | None = None  # see TASK_TYPES
+    difficulty: str | None = None  # easy | medium | hard
+
+
+TASK_TYPES = ("code", "fix", "refactor", "test", "docs", "config", "research")
+DIFFICULTIES = ("easy", "medium", "hard")
+
+
+def tagger_prompt(goal: str) -> str:
+    return f"""You are the tagger. Classify the user's goal below; do not do the work.
+
+- type: one of {", ".join(TASK_TYPES)}. code is a new feature, fix is debugging or a bug fix,
+  config is build, CI or packaging, research is an answer with no file changes.
+- difficulty: easy (one file, obvious change), medium (a few files or some design),
+  hard (cross-cutting, or needs debugging).
+
+Reply with JSON only: {{"type": "code", "difficulty": "medium"}}
+
+User goal:
+{goal}
+"""
+
+
+def parse_tags(text: str) -> tuple[str | None, str | None]:
+    """(type, difficulty) from the tagger's reply. An unknown type becomes 'other';
+    an unusable reply gives (None, None)."""
+    try:
+        data = _extract_json(text)
+    except ValueError:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return normalize_type(data.get("type")), normalize_difficulty(data.get("difficulty"))
+
+
+def normalize_type(value) -> str | None:
+    if value is None:
+        return None
+    value = str(value).strip().lower()
+    return value if value in TASK_TYPES else "other"
+
+
+def normalize_difficulty(value) -> str | None:
+    value = str(value or "").strip().lower()
+    return value if value in DIFFICULTIES else None
 
 
 def planner_prompt(goal: str, max_tasks: int, agents: int, backends: list[str]) -> str:
@@ -72,11 +117,15 @@ def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
     return "\n\n".join(parts)
 
 
-def reviewer_prompt(goal: str, results: list[tuple[PlannedTask, str, str]]) -> str:
+def reviewer_prompt(goal: str, results: list[tuple[PlannedTask, str, str]],
+                    diff: str | None = None) -> str:
     body = "\n\n".join(
         f"--- {t.key}: {t.title} [{status}] ---\n{_truncate(out or '(no output)', 6000)}"
         for t, status, out in results
     )
+    diff_part = (f"\nThe changes in the working tree (`git diff` against the starting commit). "
+                 f"Judge the result by this diff, not only by the summaries:\n{diff or '(no changes)'}\n"
+                 if diff is not None else "")
     return f"""You are the reviewer of a team of agents. They worked in parallel on the goal below.
 Check their results for consistency, then write the final answer for the user: what
 was done, anything that failed or is missing, and suggested next steps. If the goal
@@ -87,7 +136,7 @@ Goal:
 
 Task results:
 {body}
-
+{diff_part}
 After the answer, on the very last line, rate how well each task's result does what its
 task asked, from 0 (useless) to 1 (fully correct and complete), as one line of JSON:
 {SCORES_TAG} {{"t1": 0.9, "t2": 0.4}}
