@@ -14,6 +14,7 @@ fast profiles go on the critical path and cheap ones on tasks with slack."""
 from __future__ import annotations
 
 import math
+import random
 import statistics
 from dataclasses import dataclass
 from typing import Iterable
@@ -34,6 +35,8 @@ PRIOR_SUCCESS = 0.85
 EFFORT_FACTOR = {"minimal": 0.5, "low": 0.7, "medium": 1.0, "high": 1.4, "xhigh": 1.8,
                  "max": 2.2}
 CRITICAL_SLACK_MS = 1000  # a task with less slack than this is on the critical path
+# a slot meets the mode's quality target when quality + TARGET_Z * its standard error does
+TARGET_Z = 1.0
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,13 @@ class Prediction:
     quality: float
     n: int  # local tasks in the exact bucket
     source: str  # hardcoded | bundled (prior only) | blended (history + prior) | local
+    quality_se: float = 0.0  # uncertainty (standard error) of `quality`
+
+    def meets(self, target: float) -> bool:
+        """The quality target is within reach: a profile is rejected only when its
+        quality is confidently below the target, so one without history is not
+        rejected just for lacking it."""
+        return self.quality + TARGET_Z * self.quality_se >= target
 
     @property
     def exp_ms(self) -> float:
@@ -74,6 +84,8 @@ class _Bucket:
     cost: float | None
     success: float | None
     quality: float | None
+    quality_sd: float | None = None  # spread of the scores (local) or of the prior's mean
+    quality_n: int = 0  # scores behind `quality` (0 for a prior)
 
 
 def _bucket(rows: list) -> _Bucket:
@@ -85,7 +97,9 @@ def _bucket(rows: list) -> _Bucket:
         tasks=len({r["task_id"] for r in rows}),
         ms=med("wall_ms"), tokens=med("tokens"), cost=med("cost_usd"),
         success=sum(bool(r["accepted"]) for r in rows) / len(rows) if rows else None,
-        quality=statistics.mean(quality) if quality else None)
+        quality=statistics.mean(quality) if quality else None,
+        quality_sd=statistics.stdev(quality) if len(quality) > 1 else None,
+        quality_n=len(quality))
 
 
 class Predictor:
@@ -132,7 +146,7 @@ class Predictor:
         if self.bundle is None:
             ms = (PRIOR_MINUTES.get(difficulty or "medium", PRIOR_MINUTES["medium"]) * 60000
                   * EFFORT_FACTOR.get(profile.effort or "medium", 1.0))
-            return (_Bucket(0, ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY), "hardcoded",
+            return (_Bucket(0, ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY, 0.0), "hardcoded",
                     HARDCODED_K)
         s, _ = self.bundle.lookup({"cli": profile.backend, "model": profile.model,
                                    "effort": profile.effort, "task_type": kind,
@@ -147,7 +161,8 @@ class Predictor:
             cost = estimate_cost(profile.backend, profile.model, tok["in"], tok["out"], *extra)
         quality = s.get("quality")
         return (_Bucket(0, s["duration_s"]["p50"] * 1000, tokens, cost, s["pass_rate"],
-                        PRIOR_QUALITY if quality is None else quality), "bundled",
+                        PRIOR_QUALITY if quality is None else quality,
+                        s.get("quality_sd") or 0.0), "bundled",
                 s.get("k", self.bundle.k))
 
     def local(self, profile: AgentProfile, kind: str | None,
@@ -211,7 +226,21 @@ class Predictor:
 
         return Prediction(ms=blend("ms"), tokens=blend("tokens"), cost=blend("cost"),
                           success=blend("success"), quality=blend("quality"), n=n_exact,
-                          source=source)
+                          source=source, quality_se=self._quality_se(parts, prior, w))
+
+    @staticmethod
+    def _quality_se(parts: list[tuple[_Bucket, float]], prior: _Bucket, w: float) -> float:
+        """Standard error of the blended quality: the local scores' (their spread, or the
+        prior's when there is a single score, over sqrt(scores)) and the prior's own,
+        weighted like the means."""
+        prior_sd = prior.quality_sd or 0.0
+        scored = [b for b, _ in parts if b.quality_n]
+        if not scored or w == 0:
+            return prior_sd
+        b = scored[-1]  # the widest local sample
+        sd = b.quality_sd if b.quality_sd is not None else prior_sd
+        local_se = sd / math.sqrt(b.quality_n)
+        return math.hypot(w * local_se, (1 - w) * prior_sd)
 
 
 @dataclass
@@ -246,18 +275,21 @@ class Choice:
     runner_up_score: float | None
     reason: str
     candidates: list[dict]
+    explored: bool = False  # picked by the exploration rule, not by score
 
     def sched_json(self) -> dict:
         return {"choice": self.slot, "score": self.score, "runner_up": self.runner_up,
                 "runner_up_score": self.runner_up_score, "reason": self.reason,
-                "candidates": self.candidates}
+                "explored": self.explored, "candidates": self.candidates}
 
 
 class Scheduler:
-    def __init__(self, predictor: Predictor, params: dict, profiles: Iterable[AgentProfile]):
+    def __init__(self, predictor: Predictor, params: dict, profiles: Iterable[AgentProfile],
+                 rng: random.Random | None = None):
         self.pred = predictor
         self.params = params
         self.profiles = list(dict.fromkeys(profiles))
+        self.rng = rng or random.Random()
 
     def predict(self, task: TaskView, profile: AgentProfile) -> Prediction:
         return self.pred.predict(profile, task.type, task.difficulty)
@@ -275,7 +307,7 @@ class Scheduler:
         if self.params["critical"] == "best":
             return max(preds, key=lambda x: x[1].quality)[0]
         if self.params["critical"] == "cheapest":
-            good = [x for x in preds if x[1].quality >= target] or preds
+            good = [x for x in preds if x[1].meets(target)] or preds
             return min(good, key=lambda x: (x[1].exp_cost if x[1].exp_cost is not None else inf,
                                             -x[1].quality))[0]
         return max(preds, key=lambda x: (x[1].quality / x[1].exp_cost if x[1].exp_cost
@@ -339,7 +371,9 @@ class Scheduler:
             if task.agent_hint and s.profile.backend == task.agent_hint:
                 value *= 0.95  # the planner's hint is a small bonus, not a rule
             return {"slot": s.name, "score": value, "exp_ms": p.exp_ms, "exp_cost": p.exp_cost,
-                    "quality": p.quality, "extend_min": extend_min, "source": p.source,
+                    "quality": p.quality, "quality_se": p.quality_se,
+                    "meets": p.meets(self.params["quality_target"]),
+                    "extend_min": extend_min, "source": p.source,
                     "budget_cost": self.budget_cost(task, s.profile)}
 
         idle = [s for s in slots if s.idle]
@@ -352,13 +386,15 @@ class Scheduler:
         known = [c for s in slots if (c := self.predict(task, s.profile).exp_cost) is not None]
         cands = [score(s, known) for s in pool]
         target = self.params["quality_target"]
-        good = [c for c in cands if c["quality"] >= target]
+        good = [c for c in cands if c["meets"]]
         reason = "meets target"
         if good:
+            # equal scores (e.g. unknown costs on a task with slack): the cheaper-looking one
             if critical and self.params["critical"] == "best":
-                good.sort(key=lambda c: (round(c["extend_min"], 1), -c["quality"], c["score"]))
+                good.sort(key=lambda c: (round(c["extend_min"], 1), -c["quality"], c["score"],
+                                         c["budget_cost"]))
             else:
-                good.sort(key=lambda c: c["score"])
+                good.sort(key=lambda c: (c["score"], c["budget_cost"]))
             ranked = good
         else:
             ranked = sorted(cands, key=lambda c: -c["quality"])
@@ -381,10 +417,17 @@ class Scheduler:
             for s in untried_busy:
                 p = self.predict(task, s.profile)
                 wait = max(((s.busy_until or now) - now) * 1000, 0.0)
-                if (p.quality >= target and p.exp_ms + wait < ranked[0]["exp_ms"]
+                if (p.meets(target) and p.exp_ms + wait < ranked[0]["exp_ms"]
                         and wait < lost):
                     return Choice(None, p, int(rank), int(slack), None, ranked[0]["slot"],
                                   ranked[0]["score"], f"hold back for {s.name}", cands)
+
+        explored = False
+        if not critical and not reason.startswith("budget"):
+            pick = self._explore(ranked, task, tasks, spent, max_cost)
+            if pick is not None:
+                ranked = [pick] + [c for c in ranked if c is not pick]
+                reason, explored = f"exploring: no history for {pick['slot']}'s profile", True
 
         pick = ranked[0]
         runner = ranked[1] if len(ranked) > 1 else None
@@ -392,7 +435,25 @@ class Scheduler:
                                                               if s.name == pick["slot"])),
                       int(rank), int(slack), pick["score"],
                       runner["slot"] if runner else None, runner["score"] if runner else None,
-                      reason + (" (critical path)" if critical else ""), cands)
+                      reason + (" (critical path)" if critical else ""), cands, explored)
+
+    def _explore(self, ranked: list[dict], task: TaskView, tasks: dict[str, TaskView],
+                 spent: float, max_cost: float | None) -> dict | None:
+        """With probability `explore`, a task with slack goes to a profile that has no
+        history for it yet, if that profile meets the target, fits in the slack and, with
+        --max-cost, would not bring the projected total over the budget."""
+        eps = self.params.get("explore", 0.0)
+        if ranked[0]["source"] in ("bundled", "hardcoded") or eps <= 0:
+            return None  # the pick is already untried, or exploring is off
+        untried = [c for c in ranked if c["source"] in ("bundled", "hardcoded")
+                   and c["meets"] and c["extend_min"] == 0]
+        if not untried or self.rng.random() >= eps:
+            return None
+        pick = untried[0]
+        if max_cost is not None and (spent + pick["budget_cost"]
+                                     + self._rest_cost(task, tasks)) > max_cost:
+            return None  # the budget is tight: no experiments
+        return pick
 
     def budget_cost(self, task: TaskView, profile: AgentProfile) -> float:
         return self.pred.budget_cost(profile, task.type, task.difficulty)[0]

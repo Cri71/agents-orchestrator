@@ -73,6 +73,7 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `--max-cost` | | hard USD budget for the run, see [Budget](#budget-max-cost); orch exits 3 when it stopped the run |
 | `--scheduler` | shadow | `shadow`: first fit, the scheduler's choice only recorded; `live`: the critical-path scheduler dispatches fanout runs |
 | `--predictions` | bundled file | predictions file used as the prior, or `off` for the hardcoded priors; see [Predictions](#predictions) |
+| `--explore` | by mode | chance that a task with slack tries a profile with no history for it; 0 turns it off |
 | `--prior-k` | from the file | debugging: override the predictions file's `k` (history weighs `n / (n + k)`) |
 | `--timeout` | 900 | seconds per attempt |
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
@@ -313,8 +314,13 @@ always computed from the local price table and the predicted tokens, never read 
 file. If the file is missing, fails [its schema](docs/predictions.schema.json), has
 another `format_version` or needs a newer orch, orch logs one warning and uses the
 hardcoded priors (2, 6 or 15 minutes by difficulty, scaled by effort, success 0.85,
-quality 0.75); so does `--predictions off`. The shipped file encodes exactly those
-hardcoded priors until a trained one is committed. Both formats are specified in
+quality 0.75, no uncertainty); so does `--predictions off`.
+
+Until a trained file is committed, the shipped file holds hand-set priors by reasoning
+effort. Lower effort is faster per attempt but passes less often, so the CLI default and
+`medium` effort are the fastest to an accepted result, and lower effort is used where
+there is slack. Every prior has a quality of 0.70 to 0.88 with an uncertainty of 0.2.
+Both formats are specified in
 [docs/trainer-contract.md](docs/trainer-contract.md), the only interface with the trainer.
 
 Each worker attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`,
@@ -336,15 +342,27 @@ Every time a slot frees up or a task becomes ready it:
    largest rank among the tasks that depend on them, so tasks on or near the critical
    path come first;
 2. gives each task its slack: how much later it could finish without making the run longer;
-3. scores each idle slot the task has not failed on, among those whose predicted quality
-   meets the mode's target, as `expected cost + λ × minutes added to the critical path`
-   (zero when the slack absorbs it). Fast profiles land on the critical path and cheap ones
-   on tasks with slack. The planner's `agent` hint is a 5% bonus;
+3. scores each idle slot the task has not failed on, among those that meet the mode's
+   quality target, as `expected cost + λ × minutes added to the critical path` (zero when
+   the slack absorbs it). Fast profiles land on the critical path and cheap ones on tasks
+   with slack. On equal scores the slot whose attempt looks cheaper wins (the conservative
+   cost used by `--max-cost`). The planner's `agent` hint is a 5% bonus.
+
+   A slot meets the target when `quality + 1 × its standard error ≥ target`. A profile
+   without history therefore isn't rejected for lacking it, since its prior's uncertainty
+   keeps it in reach, but it isn't preferred either, because scores decide among those
+   that pass. History narrows the error until a profile that is confidently below the
+   target drops out;
 4. may hold a critical-path task back for a busy, better slot that frees up sooner than
    the time the task would lose on an idle one (not in `low` mode);
 5. with `--max-cost`, gives a task the cheapest slot when this attempt plus the cheapest
    attempt of every other unstarted task would pass the budget, and logs the downgrade.
    This is the step before the hard stop below.
+
+6. explores: with probability `--explore` (by mode 0.1, `high` 0.05), a task with slack
+   goes to a profile that has no history for that kind of task, if that profile meets the
+   target, fits in the slack, and wouldn't bring the projected total over `--max-cost`.
+   Critical-path tasks are never explored. `sched_json.explored` records it.
 
 `--scheduler shadow`, the default, keeps first-fit dispatch and only records the choice,
 so predictions can be compared with what happened before they steer anything.

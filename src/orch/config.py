@@ -86,6 +86,7 @@ class Config:
     predictions: str | None = None
     # debugging only: override the predictions file's k (history weight n / (n + k))
     prior_k: float | None = None
+    explore: float | None = None  # None: the mode's chance of trying an untried profile
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
@@ -96,6 +97,8 @@ class Config:
             raise ValueError(f"mode must be one of {tuple(MODES)}")
         if self.scheduler not in SCHEDULERS:
             raise ValueError(f"scheduler must be one of {SCHEDULERS}")
+        if self.explore is not None and not 0 <= self.explore <= 1:
+            raise ValueError("explore must be between 0 and 1")
         if self.prior_k is not None and self.prior_k < 0:
             raise ValueError("prior k must be at least 0")
         if self.max_cost is not None and self.max_cost <= 0:
@@ -121,7 +124,9 @@ class Config:
 
     @property
     def params(self) -> dict:
-        return MODES[self.mode]
+        if self.explore is None:
+            return MODES[self.mode]
+        return {**MODES[self.mode], "explore": self.explore}
 
     def attempts_limit(self) -> int:
         return self.max_attempts or self.params["max_attempts"]
@@ -139,7 +144,8 @@ class Config:
                 "attempt_checks": self.checks_per_attempt(),
                 "quality_target": self.params["quality_target"], "lam": self.params["lam"],
                 "max_cost": self.max_cost, "scheduler": self.scheduler,
-                "predictions": self.predictions, "prior_k": self.prior_k}
+                "predictions": self.predictions, "prior_k": self.prior_k,
+                "explore": self.params["explore"]}
 
     def slot_profiles(self) -> list[AgentProfile]:
         if self.topology == "solo":  # one agent, the first profile listed
