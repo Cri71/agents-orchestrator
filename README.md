@@ -42,6 +42,7 @@ orch runs                              # recent runs with tokens and cost
 orch show 4                            # tasks, every agent attempt, final output
 orch stats --run 4                     # per model/effort/role and per agent metrics
 orch rate 17 0.6 --note "missed X"     # your own 0-1 score for attempt #17 (reviewer's is kept)
+orch apply 4                           # merge run #4's result branch into your current branch
 orch rework 17 --note "redone in #9"   # mark an accepted result as needing rework
 orch "..." --check "pytest -q"         # run and record a check after each attempt and at the end
 orch stats --by type                   # quality, cost and time per task type, difficulty and model
@@ -50,8 +51,10 @@ orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repe
 orch bench report orch                 # pass rate, pass^k and flips of the latest bench
 ```
 
-Agents run in the current directory (or `-C DIR`). The planner is told to give parallel
-tasks disjoint files; use a git branch or a scratch copy for anything you care about.
+Agents work on the current directory (or `-C DIR`). In a git repository each attempt
+gets its own worktree and the result lands on a branch, `orch/run-N/integration`; your
+checkout is not touched until you run `orch apply N`. Outside git, agents share the
+directory; use a scratch copy for anything you care about. See [Workspaces](#workspaces).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -65,6 +68,9 @@ tasks disjoint files; use a git branch or a scratch copy for anything you care a
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
 | `--no-review` | | skip the final review pass |
+| `--workspace` | auto | `worktree`, `shared`, or `auto` (worktree inside a git repository) |
+| `--keep-worktrees` | | leave `.orch/worktrees/N/` in place after the run |
+| `--apply` | | worktree mode: merge the result into your branch when the final checks pass (`--force` to apply without checks) |
 | `--check` | | shell command run after each successful attempt and once at the end; recorded only; repeatable |
 | `--topology` | fanout | `fanout` splits the goal across agents; `solo` gives the whole goal to one agent (the first profile) |
 | `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
@@ -111,7 +117,8 @@ orch has no mode that turns permission checks off entirely.
 1. **Plan.** One planner call returns JSON tasks with optional `depends_on` and preferred
    `agent`. Bad JSON is retried once, then the whole goal runs as a single task.
 2. **Schedule.** Tasks whose dependencies are done go to idle agent slots, at most `-n` at
-   a time. Dependent tasks receive their dependencies' output in their prompt.
+   a time. Dependent tasks receive their dependencies' `RESULT` blocks and changed files
+   (see [Workspaces](#workspaces)).
 3. **Supervise.** Each attempt has a total timeout and a stall timeout. A failed, timed-out
    or stalled attempt is retried on a *different* agent slot (so with mixed profiles, often
    a different CLI or model), with the previous error in the prompt. After `--max-attempts` the task is
@@ -132,6 +139,41 @@ dependency `depth`. When the run ends it stores per-run metrics (`run_metrics`):
 critical path and chain, bottleneck, schedule overhead, utilization, parallelism and
 max parallelism, retries, reworks, cost and quality. `orch show` prints them under
 "Schedule".
+
+## Workspaces
+
+In a git repository (`--workspace auto`, the default) orch isolates every attempt:
+
+- At run start it creates `orch/run-N/integration` from your `HEAD` (the base commit).
+  Uncommitted changes are not visible to agents; orch warns when there are some.
+- Each attempt runs in `.orch/worktrees/N/<task>-<try>` on branch `orch/run-N/<task>`,
+  created from the integration branch after the task's dependencies were merged into
+  it, so a dependent task starts with their real code. A retry always gets a fresh
+  worktree; a failed try's half-done edits never leak.
+- A successful attempt is committed and merged into the integration branch (`--no-ff`,
+  one merge per task). Only then is it accepted. A merge conflict counts as a failed try
+  (`retry_reason = 'merge_conflict'`) and the retry starts from the current integration
+  branch with the conflicting paths in its prompt.
+- Tasks whose `files` overlap are never run at the same time. Files many tasks touch for
+  unrelated reasons (`README*`, `CHANGELOG*`, `pyproject.toml`, `package.json`, lockfiles,
+  `__init__.py`) don't count.
+- Checks run in the attempt's own worktree, and the final checks and the reviewer in the
+  integration branch's checkout. The reviewer is read-only (Claude: no `Edit`/`Write`
+  tools; Codex: `--sandbox read-only`). It gets each task's `RESULT` block, the diff stat
+  and the check results, and reads the code itself, with orch's `orch-review` skill
+  (`src/orch/skills/`) installed in its checkout.
+- Worktrees and task branches are removed at the end; the integration branch stays.
+  `orch show N` prints it with a diff stat, and `orch apply N` (or `orch run --apply`)
+  merges it into your current branch only if the run's final checks passed, unless
+  `--force`.
+
+`.orch/` and the installed skill are listed in `.git/info/exclude`, so `git status`
+stays clean.
+
+**Handoff.** Every worker ends its reply with one line,
+`RESULT: {"summary": "...", "interface": "...", "open_issues": ["..."]}`. A dependent
+task's prompt gets each dependency's summary, interface, open issues and the files git
+says it changed, plus a pointer to read the code, instead of its pasted output.
 
 ## Topology: solo or fanout
 
@@ -247,7 +289,7 @@ cost is unknown.
 
 - `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output,
   timestamps, `topology`, `base_commit` (the working directory's HEAD), `orch_commit` (orch's
-  own commit) and `bench_id` for bench runs.
+  own commit), `bench_id` for bench runs, `workspace` and `result_branch`.
 - `tasks`: per planned task, status, attempts, dependencies, output, timestamps, `type`,
   `difficulty`, `files`, `interface`, `depth`, `on_critical_path`, and
   `accepted_attempt_id`, the attempt whose result was accepted.
@@ -266,6 +308,8 @@ cost is unknown.
     `score_source` are migrated (a human score had overwritten the reviewer's, so those
     rows become human-only) and no longer written.
   - `cost_source`: `reported` or `estimated`
+  - worktree mode: `worktree`, `result_json` (the parsed `RESULT` block), `files_changed`
+    (from git) and `merge_status` (`merged`, `conflict`, or `skipped` when nothing changed)
 - `checks`: one row per check run, per attempt or for the run (`attempt_id` NULL).
 - `run_metrics`: one row per finished run, see [How it works](#how-it-works).
 - `task_outcomes` (view): one row per task with its profile, attempts, busy time, cost,
@@ -286,6 +330,8 @@ Query it directly with `sqlite3 ~/.orch/orch.db`.
 - `src/orch/bench.py`: benchmark suites, grading and the report
 - `src/orch/checks.py`: runs a check command with a timeout
 - `src/orch/gitutil.py`: read-only git helpers (base commit, changed paths, diff)
+- `src/orch/workspace.py`: worktrees, the integration branch, merges, apply
+- `src/orch/skills/`: orch's own skills, installed into the reviewer's checkout
 - `src/orch/prompts/`: every role's prompt as a Markdown file with `$placeholders`; each
   starts with a comment saying why each rule exists. A test keeps each under 40 lines and
   fails if two prompts share a sentence.

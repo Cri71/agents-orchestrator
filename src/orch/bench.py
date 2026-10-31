@@ -198,8 +198,10 @@ class Bench:
             sup = Supervisor(cfg, self.store, log=lambda line: self.log(f"  {line}"))
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
-            grade = await self.grade(case, clone, run_id)
             run = self.store.run(run_id)
+            if run["result_branch"]:  # worktree mode: the result is on a branch
+                gitutil.git(clone, "checkout", "-q", run["result_branch"])
+            grade = await self.grade(case, clone, run_id)
             score, passed = grade["score"], grade["passed"]
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}: score "
                      f"{'-' if score is None else f'{score:.2f}'}, "

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .config import BACKENDS
 from .prompt_files import body, render
@@ -25,6 +27,20 @@ class PlannedTask:
 
 
 TASK_TYPES = ("code", "fix", "refactor", "test", "docs", "config", "research")
+
+# files many tasks touch for unrelated reasons; sharing one is not a reason to serialize
+# or merge tasks (Part 2 of the roadmap)
+IGNORED_FILES = ("README*", "CHANGELOG*", "pyproject.toml", "package.json", "__init__.py",
+                 "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
+                 "Cargo.lock", "Gemfile.lock", "go.sum")
+
+
+def shared_files(a: list[str], b: list[str]) -> set[str]:
+    """Files both lists name, minus the ignore list (matched on the file name)."""
+    norm = lambda f: f.strip().lstrip("./")
+    common = {norm(f) for f in a} & {norm(f) for f in b}
+    return {f for f in common
+            if f and not any(fnmatch.fnmatch(Path(f).name, pat) for pat in IGNORED_FILES)}
 DIFFICULTIES = ("easy", "medium", "hard")
 
 
@@ -62,32 +78,90 @@ def planner_prompt(goal: str, max_tasks: int, agents: int, backends: list[str]) 
 
 
 def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
-                  dep_results: dict[str, str], previous_error: str | None,
-                  can_run_commands: bool = False) -> str:
+                  deps: dict[str, str], previous_error: str | None,
+                  can_run_commands: bool = False, base: str | None = None) -> str:
+    """`deps` maps each dependency to its handoff text (see handoff_text). `base` is the
+    run's base commit in worktree mode, None in a shared directory."""
     parts = [render("worker", agent_name=agent_name, goal=goal, key=task.key, title=task.title,
                     prompt=task.prompt).rstrip()]
-    if dep_results:
-        deps = "\n\n".join(f"--- {k} ---\n{_truncate(v, 4000)}" for k, v in dep_results.items())
-        parts.append(render("worker", "deps", deps=deps))
+    if deps:
+        text = "\n\n".join(f"--- {k} ---\n{v}" for k, v in deps.items())
+        parts.append(render("worker", "deps_worktree", deps=text, base=base[:12]) if base
+                     else render("worker", "deps_shared", deps=text))
     if previous_error:
         parts.append(render("worker", "retry", error=_truncate(previous_error, 2000)))
     parts.append(render("worker", "commands" if can_run_commands else "no_commands"))
+    if not base:
+        parts.append(render("worker", "shared"))
     parts.append(render("worker", "end"))
     return "\n\n".join(parts)
 
 
+def handoff_text(result: dict | None, output: str, files_changed: list[str] | None) -> str:
+    """What a dependent task learns about a dependency: its RESULT block and the files
+    git says it changed. Without a RESULT block, the start of its final text."""
+    if result:
+        lines = [f"summary: {result['summary'] or '-'}"]
+        if result["interface"]:
+            lines.append(f"interface: {result['interface']}")
+        if result["open_issues"]:
+            lines.append("open issues: " + "; ".join(result["open_issues"]))
+    else:
+        lines = [f"summary: {_truncate(output or '(no output)', 4000)}"]
+    if files_changed:
+        lines.append("files changed: " + ", ".join(files_changed))
+    return "\n".join(lines)
+
+
 def reviewer_prompt(goal: str, results: list[tuple[PlannedTask, str, str]],
-                    diff: str | None = None, checks: str | None = None) -> str:
+                    diff: str | None = None, checks: str | None = None,
+                    worktree: dict[str, str] | None = None) -> str:
+    """`worktree` ({branch, base, stat}) when the reviewer runs in a read-only checkout of
+    the integration branch; then `results` hold handoff texts rather than full output."""
     body_ = "\n\n".join(
         f"--- {t.key}: {t.title} [{status}] ---\n{_truncate(out or '(no output)', 6000)}"
         for t, status, out in results
     )
     extra = ""
-    if diff is not None:
+    if worktree:
+        extra += "\n" + render("reviewer", "worktree", branch=worktree["branch"],
+                                base=worktree["base"][:12],
+                                stat=worktree["stat"] or "(no changes)") + "\n"
+    elif diff is not None:
         extra += "\n" + render("reviewer", "diff", diff=diff or "(no changes)") + "\n"
     if checks:
         extra += "\n" + render("reviewer", "checks", checks=checks) + "\n"
     return render("reviewer", goal=goal, results=body_, extra=extra)
+
+
+RESULT_TAG = "RESULT:"
+
+
+def split_result(text: str) -> tuple[str, dict | None]:
+    """(text without the RESULT line, {summary, interface, open_issues}) from a worker's
+    reply; the dict is None when there is no usable RESULT line."""
+    idx = text.rfind(RESULT_TAG)
+    if idx == -1:
+        return text, None
+    payload = text[idx + len(RESULT_TAG):].strip()
+    fenced = payload.endswith("```")
+    payload = payload.removesuffix("```").strip()
+    try:
+        raw = json.loads(payload)
+    except json.JSONDecodeError:
+        return text, None
+    if not isinstance(raw, dict):
+        return text, None
+    issues = raw.get("open_issues") or []
+    if isinstance(issues, str):
+        issues = [issues]
+    result = {"summary": str(raw.get("summary") or ""),
+              "interface": str(raw.get("interface") or ""),
+              "open_issues": [str(i) for i in issues if str(i).strip()]}
+    before = text[:idx]
+    if fenced:
+        before = re.sub(r"```[\w-]*\s*$", "", before)
+    return before.rstrip(), result
 
 
 SCORES_TAG = "SCORES:"

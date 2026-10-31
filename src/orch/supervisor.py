@@ -7,7 +7,8 @@ import asyncio
 import json
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Callable
 
 from . import gitutil
@@ -15,11 +16,13 @@ from .agents import AgentResult, make_backend, run_agent
 from .checks import CheckResult, run_check
 from .config import Config
 from .metrics import finish_run_metrics
-from .planner import (PlannedTask, parse_plan, parse_tags, planner_prompt, reviewer_prompt,
-                      split_review, tagger_prompt, worker_prompt)
+from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
+                      reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
+                      worker_prompt)
 from .prices import estimate_cost
 from .profiles import AgentProfile
 from .store import Store
+from .workspace import Workspace, repo_root
 
 
 @dataclass
@@ -62,6 +65,8 @@ class TaskState:
     tried_agents: set[str] = field(default_factory=set)
     ok_attempt_id: int | None = None  # the attempt whose output was accepted
     ready_at: float | None = None  # when the next attempt could start
+    result: dict | None = None  # the accepted attempt's RESULT block
+    files_changed: list[str] | None = None  # from git, in worktree mode
 
     @property
     def key(self) -> str:
@@ -87,6 +92,7 @@ class Supervisor:
         self.special = SlotState("planner", cfg.planner)  # planner / reviewer activity
         self.base_commit: str | None = None  # HEAD of cwd at run start, if it is a git repo
         self.final_checks: list[CheckResult] = []
+        self.ws: Workspace | None = None  # set in worktree mode
 
     # logging
     def log(self, msg: str) -> None:
@@ -101,13 +107,17 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
+        workspace = self.workspace_mode(self.cfg)
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict, topology=self.cfg.topology,
             base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
-            bench_id=self.cfg.bench_id)
+            bench_id=self.cfg.bench_id, workspace=workspace)
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
-        self.log(f"run #{self.run_id} ({self.cfg.topology}) started in {self.cfg.cwd}: {lineup}")
+        self.log(f"run #{self.run_id} ({self.cfg.topology}, {workspace}) started in "
+                 f"{self.cfg.cwd}: {lineup}")
         try:
+            if workspace == "worktree":
+                self._setup_workspace()
             self._set_phase("planning")
             plan = await (self._tag_solo() if self.cfg.topology == "solo" else self._plan())
             for t in plan:
@@ -140,6 +150,9 @@ class Supervisor:
             self.log(f"run failed: {exc}")
             self._set_phase("failed")
         finally:
+            if self.ws:
+                self.log(f"result on branch {self.ws.branch}:\n{self.ws.diff_stat() or '(no changes)'}")
+                self.ws.cleanup()
             self.finished = time.time()
             self.store.update_run(self.run_id, status=self.phase,
                                   final_output=self.final_output, finished_at=self.finished)
@@ -173,6 +186,24 @@ class Supervisor:
         self.log("falling back to a single task with the whole goal")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal)]
 
+    @staticmethod
+    def workspace_mode(cfg: Config) -> str:
+        """`worktree` or `shared`, from cfg.workspace and whether cwd is in a git repo
+        with at least one commit."""
+        in_git = gitutil.head_commit(cfg.cwd) is not None and repo_root(cfg.cwd) is not None
+        if cfg.workspace == "worktree" and not in_git:
+            raise ValueError(f"--workspace worktree needs a git repository with a commit; "
+                             f"{cfg.cwd} is not one")
+        return "worktree" if cfg.workspace != "shared" and in_git else "shared"
+
+    def _setup_workspace(self) -> None:
+        self.ws = Workspace(self.cfg.cwd, self.run_id, self.base_commit, self.cfg.keep_worktrees)
+        self.ws.setup()
+        self.store.update_run(self.run_id, result_branch=self.ws.branch)
+        if gitutil.git(self.cfg.cwd, "status", "--porcelain", "--untracked-files=no").strip():
+            self.log("warning: uncommitted changes in the working directory are not visible to "
+                     f"agents; they start from {self.base_commit[:8]}")
+
     async def _tag_solo(self) -> list[PlannedTask]:
         """Solo: no split, one cheap call so the task gets a type and difficulty."""
         res = await self._attempt("planner", self.special, tagger_prompt(self.goal), None)
@@ -185,10 +216,15 @@ class Supervisor:
 
     # reviewer
     async def _review(self) -> str:
-        results = [(t.planned, t.status, t.output or t.last_error or "")
-                   for t in self.tasks.values()]
+        if self.ws:  # the reviewer reads the code itself; it gets the claims and pointers
+            results = [(t.planned, t.status,
+                        handoff_text(t.result, t.output, t.files_changed) if t.status == "done"
+                        else t.last_error or "") for t in self.tasks.values()]
+        else:
+            results = [(t.planned, t.status, t.output or t.last_error or "")
+                       for t in self.tasks.values()]
         diff = None
-        if self.cfg.topology == "solo" and self.base_commit:
+        if self.cfg.topology == "solo" and self.base_commit and not self.ws:
             try:
                 diff = gitutil.diff_text(self.cfg.cwd, self.base_commit)
             except RuntimeError as exc:
@@ -198,8 +234,15 @@ class Supervisor:
             + ("" if c.passed else f"\n  {c.output_tail[-500:].strip()}")
             for c in self.final_checks) or None
         self.special.name = "reviewer"
+        worktree, cwd = None, None
+        if self.ws:
+            worktree = {"branch": self.ws.branch, "base": self.base_commit,
+                        "stat": self.ws.diff_stat()}
+            self.ws.install_skills(self.ws.integration)
+            cwd = self.ws.cwd_in(self.ws.integration)
         res = await self._attempt("reviewer", self.special,
-                                  reviewer_prompt(self.goal, results, diff, checks), None)
+                                  reviewer_prompt(self.goal, results, diff, checks, worktree),
+                                  None, cwd=cwd, read_only=bool(self.ws))
         if res.ok:
             answer, scores, rework = split_review(res.text)
             for key, score in scores.items():
@@ -222,21 +265,24 @@ class Supervisor:
     # checks
     async def _final_checks(self) -> None:
         """Run-level checks on the final tree, before the reviewer; the authoritative ones."""
+        cwd = self.ws.cwd_in(self.ws.integration) if self.ws else self.cfg.cwd
         for cmd in self.cfg.checks:
-            r = await run_check(cmd, self.cfg.cwd, self.cfg.task_timeout)
+            r = await run_check(cmd, cwd, self.cfg.task_timeout)
             self.store.add_check(self.run_id, None, r)
             self.final_checks.append(r)
             self.log(f"final check `{cmd}`: {'passed' if r.passed else 'FAILED'}")
 
-    async def _attempt_checks(self, task: TaskState, slot: SlotState) -> None:
+    async def _attempt_checks(self, task: TaskState, slot: SlotState, cwd: Path) -> None:
         """Record-only checks after a successful attempt. In a shared directory another
-        agent may be mid-edit, so the number of other running attempts is stored too."""
+        agent may be mid-edit, so the number of other running attempts is stored too; in a
+        worktree nobody else can touch the files."""
         attempt_id = slot.attempt_id
         slot.status, slot.task_key, slot.started = "busy", f"{task.key} checks", time.time()
         try:
             for cmd in self.cfg.checks:
-                concurrent = sum(s.status == "busy" for s in self.slots if s is not slot)
-                r = await run_check(cmd, self.cfg.cwd, self.cfg.task_timeout)
+                concurrent = (0 if self.ws else
+                              sum(s.status == "busy" for s in self.slots if s is not slot))
+                r = await run_check(cmd, cwd, self.cfg.task_timeout)
                 self.store.add_check(self.run_id, attempt_id, r, concurrent)
                 if not r.passed:
                     self.log(f"{task.key}: check `{cmd}` failed (recorded only"
@@ -253,6 +299,8 @@ class Supervisor:
                 for task in self._ready():
                     if task.ready_at is None:
                         task.ready_at = time.time()
+                    if self._overlaps_running(task):
+                        continue
                     slot = self._free_slot(task)
                     if slot is None:
                         continue
@@ -294,6 +342,11 @@ class Supervisor:
                     self.log(f"{t.key} skipped: dependency {bad[0]} did not finish")
                     changed = True
 
+    def _overlaps_running(self, task: TaskState) -> bool:
+        """Tasks that own the same (non-ignored) file never run at the same time."""
+        return any(shared_files(task.planned.files, t.planned.files)
+                   for t in self.tasks.values() if t.status == "running" and t is not task)
+
     def _free_slot(self, task: TaskState) -> SlotState | None:
         """An idle slot this task has not failed on yet. While such a slot exists
         but is busy, wait for it; reuse a tried slot only once all were tried."""
@@ -311,20 +364,55 @@ class Supervisor:
         task.tried_agents.add(slot.name)
         if task.started is None:
             task.started = time.time()
-        if task.attempts > 1 and self.cfg.reset_on_retry and self.base_commit:
+        if task.attempts > 1 and self.cfg.reset_on_retry and self.base_commit and not self.ws:
             gitutil.reset_hard(self.cfg.cwd, self.base_commit)
             self.log(f"{task.key}: working tree reset to {self.base_commit[:8]} for the retry")
         self.store.update_task(task.id, status="running", attempts=task.attempts,
                                started_at=task.started)
-        deps = {d: self.tasks[d].output for d in task.planned.depends_on}
+        deps = {d: handoff_text(self.tasks[d].result, self.tasks[d].output,
+                                self.tasks[d].files_changed)
+                for d in task.planned.depends_on}
         prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error,
-                               can_run_commands=self.cfg.permissions == "commands")
+                               can_run_commands=self.cfg.permissions == "commands",
+                               base=self.base_commit if self.ws else None)
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
         self.log(f"{task.key} {verb} to {slot.name} [{slot.label}]: {task.planned.title}")
-        res = await self._attempt("worker", slot, prompt, task)
-        if res.ok and self.cfg.checks:
-            await self._attempt_checks(task, slot)
+        # a clean worktree for every attempt, from the integration branch
+        wt = self.ws.new_attempt(task.key, task.attempts) if self.ws else None
+        cwd = self.ws.cwd_in(wt) if wt else self.cfg.cwd
+        try:
+            res = await self._attempt("worker", slot, prompt, task, cwd=cwd, worktree=wt)
+            if res.ok:
+                _, result = split_result(res.text)
+                task.result = result
+                if result:
+                    self.store.update_attempt(slot.attempt_id, result_json=json.dumps(result))
+            if res.ok and self.cfg.checks:
+                await self._attempt_checks(task, slot, cwd)
+            if res.ok and wt:
+                res = self._merge(task, slot.attempt_id, wt, res)
+        finally:
+            if wt:
+                self.ws.release(wt)
         return res
+
+    def _merge(self, task: TaskState, attempt_id: int, wt: Path, res: AgentResult) -> AgentResult:
+        """Commit the attempt and merge it into the integration branch. Only a merged
+        attempt is accepted; a conflict becomes a failed try with the paths in its error."""
+        title = task.planned.title
+        files = self.ws.commit(wt, f"orch: {task.key} attempt {task.attempts}: {title}")
+        merged = self.ws.merge(task.key, f"orch: merge {task.key}: {title}")
+        self.store.update_attempt(attempt_id, files_changed=json.dumps(files),
+                                  merge_status=merged.status)
+        if merged.status != "conflict":
+            task.files_changed = files
+            return res
+        task.ok_attempt_id = None
+        self.store.update_attempt(attempt_id, retry_reason="merge_conflict")
+        error = (f"merge conflict in {', '.join(merged.conflicts)}: other tasks changed these "
+                 "files after your attempt started. Your retry starts from their changes.")
+        self.log(f"{task.key}: {error}")
+        return replace(res, status="merge_conflict", error=error)
 
     def _settle(self, task: TaskState, slot: SlotState, res: AgentResult) -> None:
         task.tokens += res.total_tokens
@@ -356,9 +444,12 @@ class Supervisor:
                                finished_at=task.finished)
 
     async def _attempt(self, role: str, slot: SlotState, prompt: str,
-                       task: TaskState | None) -> AgentResult:
+                       task: TaskState | None, cwd: Path | None = None,
+                       worktree: Path | None = None, read_only: bool = False) -> AgentResult:
         profile = slot.profile
         extra = {"attempt_no": task.attempts, "ready_at": task.ready_at} if task else {}
+        if worktree:
+            extra["worktree"] = str(worktree)
         attempt_id = self.store.start_attempt(self.run_id, task.id if task else None, role,
                                               slot.name, profile.backend, profile.model,
                                               profile.effort, slot.label, **extra)
@@ -375,8 +466,8 @@ class Supervisor:
         res = AgentResult(status="cancelled", error="cancelled")
         try:
             res = await run_agent(make_backend(profile.backend, self.cfg), profile, prompt,
-                                  self.cfg.cwd, self.cfg.task_timeout, self.cfg.stall_timeout,
-                                  on_event)
+                                  cwd or self.cfg.cwd, self.cfg.task_timeout,
+                                  self.cfg.stall_timeout, on_event, read_only=read_only)
             if res.model_resolved:
                 slot.model_resolved = res.model_resolved
             if res.ok and task:

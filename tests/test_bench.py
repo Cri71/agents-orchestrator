@@ -42,6 +42,7 @@ async def test_solo_run_is_one_tagged_task_on_one_slot(cfg, store, tmp_path, mon
     make_repo(tmp_path / "w")
     cfg.cwd = tmp_path / "w"
     cfg.topology = "solo"
+    cfg.workspace = "shared"  # the worktree reviewer is tested in test_isolation.py
     cfg.profiles = [CLAUDE, CODEX]
     monkeypatch.setenv("FAKE_WRITE", "new.txt=hi")
     monkeypatch.setenv("FAKE_TAGS", '{"type": "docs", "difficulty": "medium"}')
@@ -71,7 +72,7 @@ async def test_fanout_reviewer_gets_no_diff(cfg, store, tmp_path):
 async def test_solo_retry_resets_tree_only_when_asked(cfg, store, tmp_path, monkeypatch):
     work = tmp_path / "w"
     make_repo(work)
-    cfg.cwd, cfg.topology = work, "solo"
+    cfg.cwd, cfg.topology, cfg.workspace = work, "solo", "shared"
     monkeypatch.setenv("FAKE_FAIL_ONCE", "t1")
     monkeypatch.setenv("FAKE_JUNK", str(work / "junk.txt"))
     cfg.reset_on_retry = True

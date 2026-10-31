@@ -14,6 +14,9 @@ PERMISSIONS = ("edit", "commands")
 
 # solo: one agent does the whole goal; fanout: the planner splits it across agents
 TOPOLOGIES = ("solo", "fanout")
+# worktree: every attempt in its own git worktree; shared: everyone in the working
+# directory; auto: worktree when the working directory is in a git repository
+WORKSPACES = ("auto", "worktree", "shared")
 
 CODEX_PERMISSION_ARGS = {
     "edit": ["--full-auto"],
@@ -63,6 +66,8 @@ class Config:
     reset_on_retry: bool = False
     # shell commands run after each successful worker attempt and once at the end
     checks: list[str] = field(default_factory=list)
+    workspace: str = "auto"
+    keep_worktrees: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
@@ -73,6 +78,8 @@ class Config:
             raise ValueError("timeouts must be positive")
         if self.topology not in TOPOLOGIES:
             raise ValueError(f"topology must be one of {TOPOLOGIES}")
+        if self.workspace not in WORKSPACES:
+            raise ValueError(f"workspace must be one of {WORKSPACES}")
         if self.permissions not in PERMISSIONS:
             raise ValueError(f"permissions must be one of {PERMISSIONS}")
         unknown = [b for b in self.backends if b not in BACKENDS]
@@ -91,13 +98,18 @@ class Config:
             return self.profiles[:1]
         return [self.profiles[i % len(self.profiles)] for i in range(self.agents)]
 
-    def claude_permission_args(self) -> list[str]:
-        args = ["--permission-mode", "acceptEdits"]
+    def claude_permission_args(self, read_only: bool = False) -> list[str]:
+        if read_only:  # the reviewer: no file edits, refused rather than asked
+            args = ["--permission-mode", "default", "--disallowedTools=Edit,Write,NotebookEdit"]
+        else:
+            args = ["--permission-mode", "acceptEdits"]
         tools = self.allowed_tools or (["Bash"] if self.permissions == "commands" else [])
         if tools:
             # `=` form: the flag is variadic and would otherwise swallow later arguments
             args.append("--allowedTools=" + ",".join(tools))
         return args
 
-    def codex_permission_args(self) -> list[str]:
+    def codex_permission_args(self, read_only: bool = False) -> list[str]:
+        if read_only:
+            return ["--sandbox", "read-only", "--skip-git-repo-check"]
         return [*CODEX_PERMISSION_ARGS[self.permissions], "--skip-git-repo-check"]

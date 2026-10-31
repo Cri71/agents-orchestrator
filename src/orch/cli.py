@@ -1,5 +1,5 @@
 """Command line entry point: `orch`, `orch run`, `orch runs`, `orch show`, `orch stats`,
-`orch rate`, `orch rework`, `orch bench`."""
+`orch rate`, `orch rework`, `orch apply`, `orch bench`."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import BACKENDS, PERMISSIONS, TOPOLOGIES, Config, default_db_path
+from .config import BACKENDS, PERMISSIONS, TOPOLOGIES, WORKSPACES, Config, default_db_path
 from .profiles import parse_spec
 from .store import Store
 
@@ -43,6 +43,17 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--check", action="append", default=[], metavar="CMD",
                    help="shell command orch runs after each successful attempt and once at the "
                         "end, e.g. 'pytest -q'; results are recorded; repeatable")
+    p.add_argument("--workspace", choices=WORKSPACES, default="auto",
+                   help="worktree: each attempt in its own git worktree, results merged into "
+                        "a branch orch/run-N/integration. shared: all agents in the working "
+                        "directory. auto (default): worktree when in a git repository")
+    p.add_argument("--keep-worktrees", action="store_true",
+                   help="leave the worktrees under .orch/worktrees after the run")
+    p.add_argument("--apply", action="store_true",
+                   help="worktree mode: merge the result into the current branch when the "
+                        "final checks pass")
+    p.add_argument("--force", action="store_true",
+                   help="with --apply: apply even without checks configured")
     _add_agent_run_options(p)
 
 
@@ -89,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
     rate.add_argument("score", type=float)
     rate.add_argument("--note")
 
+    apply = sub.add_parser("apply", help="merge a worktree run's result branch into the "
+                                         "current branch")
+    apply.add_argument("run_id", type=int)
+    apply.add_argument("--force", action="store_true",
+                       help="apply even if the run had no final checks or they failed")
+
     rework = sub.add_parser("rework", help="mark an accepted attempt's result as needing rework")
     rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rework.add_argument("--note")
@@ -112,7 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = ("run", "runs", "show", "stats", "rate", "rework", "bench", "-h", "--help", "--db")
+    commands = ("run", "runs", "show", "stats", "rate", "rework", "apply", "bench", "-h",
+                "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
     for i, a in enumerate(argv[:-1]):  # `orch bench report SUITE`
@@ -134,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_rate(args, store)
         if args.cmd == "rework":
             return cmd_rework(args, store)
+        if args.cmd == "apply":
+            return cmd_apply(args, store)
         if args.cmd == "bench":
             return cmd_bench(args, store)
         if args.cmd == "bench-report":
@@ -171,7 +191,17 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             db_path=_db_path(store),
             topology=args.topology,
             checks=args.check,
+            workspace=args.workspace,
+            keep_worktrees=args.keep_worktrees,
         )
+        from .supervisor import Supervisor
+
+        workspace = Supervisor.workspace_mode(cfg)  # fails early for worktree outside git
+        if args.apply and workspace != "worktree":
+            raise ValueError("--apply needs worktree mode (a git repository)")
+        if args.apply and not cfg.checks and not args.force:
+            raise ValueError("--apply without --check needs --force: nothing would verify "
+                             "the result before it lands on your branch")
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
@@ -202,6 +232,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         if sup.final_output:
             console.rule(f"Run #{run_id}: {sup.phase}")
             console.print(Markdown(sup.final_output))
+        if args.apply and _apply(store, run_id, args.force) != 0:
+            return 1
         return 0 if sup.phase == "done" else 1
 
     from .tui import run_tui
@@ -209,7 +241,37 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     run_id = run_tui(cfg, store, prompt)
     if run_id is not None:
         _print_run_summary(store, run_id)
+        if args.apply:
+            return _apply(store, run_id, args.force)
     return 0
+
+
+def _apply(store: Store, run_id: int, force: bool) -> int:
+    from .gitutil import git
+    from .workspace import apply_result
+
+    run = store.run(run_id)
+    if not run or not run["result_branch"]:
+        console.print(f"[red]run #{run_id} has no result branch (not a worktree run)[/red]")
+        return 1
+    m = store.run_metrics(run_id)
+    passed = m["final_check_passed"] if m else None
+    if passed != 1 and not force:
+        why = "had no final checks" if passed is None else "failed its final checks"
+        console.print(f"[red]run #{run_id} {why}; not applying (use --force)[/red]")
+        return 1
+    try:
+        apply_result(Path(run["workdir"]), run["result_branch"], run_id)
+    except RuntimeError as exc:
+        console.print(f"[red]could not apply {run['result_branch']}: {exc}[/red]")
+        return 1
+    head = git(Path(run["workdir"]), "rev-parse", "--short", "HEAD").strip()
+    console.print(f"applied {run['result_branch']} to the current branch ({head})")
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace, store: Store) -> int:
+    return _apply(store, args.run_id, args.force)
 
 
 def _db_path(store: Store) -> Path:
@@ -257,6 +319,15 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
         return 1
     console.rule(f"Run #{run['id']} · {run['status']} · {_ts(run['created_at'])}")
     console.print(run["prompt"])
+    if run["result_branch"]:
+        from .gitutil import git
+
+        stat = git(Path(run["workdir"]), "diff", "--stat", run["base_commit"],
+                   run["result_branch"], check=False).strip()
+        console.print(f"Result branch: {run['result_branch']} (from {run['base_commit'][:8]}); "
+                      f"`orch apply {run['id']}` merges it into your current branch",
+                      markup=False, highlight=False)
+        console.print(stat or "(no changes)", markup=False, highlight=False)
 
     tasks = Table(title="Tasks")
     for col in ("Key", "Title", "Type", "Status", "Tries", "Depends on", "Depth", "Wall"):

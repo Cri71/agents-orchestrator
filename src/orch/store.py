@@ -195,10 +195,12 @@ class Store:
             "reviewer_score": "REAL", "reviewer_attempt_id": "INTEGER",
             "human_score": "REAL", "human_note": "TEXT", "human_rated_at": "REAL",
             "rework": "INTEGER DEFAULT 0", "rework_source": "TEXT", "rework_note": "TEXT",
+            "worktree": "TEXT", "result_json": "TEXT", "files_changed": "TEXT",
+            "merge_status": "TEXT",
         },
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
-            "bench_id": "INTEGER",
+            "bench_id": "INTEGER", "workspace": "TEXT", "result_branch": "TEXT",
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
@@ -328,6 +330,9 @@ class Store:
 
     def finish_attempt(self, attempt_id: int, **fields: Any) -> None:
         fields.setdefault("finished_at", time.time())
+        self._update("attempts", attempt_id, fields)
+
+    def update_attempt(self, attempt_id: int, **fields: Any) -> None:
         self._update("attempts", attempt_id, fields)
 
     def add_skills(self, attempt_id: int, skills: list[tuple[str, float]]) -> None:
