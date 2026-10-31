@@ -1,0 +1,1 @@
+- Don't create GitHub stacked PRs; stack by setting each PR's base to the branch below it.
