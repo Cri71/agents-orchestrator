@@ -171,16 +171,16 @@ async def test_shadow_predictions_are_stored(cfg, store, monkeypatch, capsys):
     workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
     assert json.loads(store.run(run_id)["predictions"])["source"] == "bundled"
     for a in workers:
-        # the bundled file encodes the hardcoded priors; no history yet
-        assert a["pred_ms"] == 6 * 60000 and a["pred_quality"] == 0.75
+        # the shipped priors for an untagged task at the CLI default effort; no history yet
+        assert a["pred_ms"] == 6 * 60000 and a["pred_quality"] == 0.8
         assert a["pred_source"] == "bundled"
         assert a["rank_ms"] is not None and a["slack_ms"] is not None
         sched = json.loads(a["sched_json"])
         assert sched["mode"] == "shadow" and sched["dispatched"] == a["agent"]
         assert sched["choice"] and sched["candidates"]
-    # two prior-length tasks on the chain, each expected with retries (prior success 0.85)
-    assert store.run_metrics(run_id)["pred_critical_path_ms"] == int(2 * 6 * 60000 / 0.85)
-    assert any("predicted critical path 14.1 min through t1 → t3" in line for line in sup.logs)
+    # two prior-length tasks on the chain, each expected with retries (prior success 0.9)
+    assert store.run_metrics(run_id)["pred_critical_path_ms"] == int(2 * 6 * 60000 / 0.9)
+    assert any("predicted critical path 13.3 min through t1 → t3" in line for line in sup.logs)
     # the next run predicts from this one
     run2 = await Supervisor(cfg, store).run("build it")
     w2 = [a for a in store.attempts(run2) if a["role"] == "worker"]

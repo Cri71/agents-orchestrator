@@ -73,6 +73,7 @@ has no entry here.
 | `pass_rate` | `accepted` over worker rows |
 | `rework_rate` | `rework` over accepted rows |
 | `quality` | `COALESCE(human_score, reviewer_score)` over accepted rows |
+| `quality_sd` | the same scores: how uncertain the bucket's `quality` is (see below) |
 
 **Never exported:** goals, task titles and prompts, plans, agent output, `RESULT`
 blocks, diffs, file paths and file names, working directories, repository and branch
@@ -137,6 +138,7 @@ load. Its `format_version` is `1`.
 | `tokens_cache_read`, `tokens_cache_write` `.p50` | no | median cache tokens | added to the token count and priced |
 | `pass_rate` | yes | share of worker attempts that were accepted | chance an attempt is accepted |
 | `quality` | no | mean `COALESCE(human_score, reviewer_score)` of accepted attempts | predicted quality (0.75 if absent) |
+| `quality_sd` | no | uncertainty (standard deviation) of `quality` for a profile with no local history | the quality target test, below (0 if absent) |
 | `rework_rate` | no | share of accepted attempts later marked for rework | not used yet |
 
 orch ignores fields it doesn't know inside a bucket, so the trainer can add fields
@@ -186,8 +188,42 @@ stored with `attempts.pred_source`:
 `runs.predictions` records the prior each run used: `{"source": "bundled", "path",
 "generated_at", "trainer_commit", "k"}` or `{"source": "hardcoded"}`.
 
-The `predictions.json` shipped today has `trainer_commit` set to "none: encodes orch's
-hardcoded priors". It has no `buckets`, only fallbacks keyed by `difficulty` and
-`effort`, and they reproduce the hardcoded priors exactly. Its `k` is 0. Tests check
-both, so until a trained file is committed, predictions are the same as before bundled
-predictions existed, with or without history.
+### The quality target
+
+A scheduler candidate meets a run mode's quality target when
+`quality + 1 × se ≥ target`. `se` is the predicted quality's standard error, blended like
+the means:
+
+- With no local history, it is the prior's `quality_sd`.
+- With local scores, it is their standard deviation over √(number of scores). With a
+  single score, the prior's `quality_sd` stands in for the standard deviation.
+
+So a trained bucket's `quality_sd` should say how far the true quality of a profile
+the user has never run could plausibly be from `quality`. Set it to 0 and the target
+compares against `quality` alone.
+
+### The file shipped today
+
+The shipped file's `trainer_commit` is "none: hand-set priors". It has no `buckets`,
+only fallbacks keyed by `difficulty` and `effort`, and its `k` is 0, so any local
+history replaces it. Durations are 2, 6 or 15 minutes by difficulty, times an effort
+factor. Every bucket has `quality_sd` 0.2.
+
+| Effort | Time factor | `pass_rate` | `quality` | Expected time with retries (factor / pass rate) |
+| --- | --- | --- | --- | --- |
+| minimal | 0.6 | 0.50 | 0.70 | 1.20 |
+| low | 0.8 | 0.65 | 0.75 | 1.23 |
+| medium, or CLI default | 1.0 | 0.90 | 0.80 | 1.11 |
+| high | 1.25 | 0.95 | 0.85 | 1.32 |
+| xhigh | 1.5 | 0.97 | 0.87 | 1.55 |
+| max | 1.8 | 0.98 | 0.88 | 1.84 |
+
+These numbers are judgment, not measurements. They are chosen so that:
+
+- with no history, every profile meets every mode's target;
+- the critical path goes to the profile fastest to an accepted result;
+- lower effort, cheaper per the `--max-cost` fallback costs, goes to slack.
+
+A trained file replaces them. The hardcoded priors in code, used without a usable file,
+are unchanged from #11: quality 0.75 with no uncertainty, success 0.85, and the old
+effort factors.

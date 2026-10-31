@@ -14,16 +14,18 @@ MODES = {
         "attempt_checks": False,  # checks after each attempt, or only at the end
         "require_checks": False,
         "hold_back": False,  # wait for a busy, better slot on the critical path
+        # chance a task with slack goes to a profile with no history for it (to learn it)
+        "explore": 0.1,
     },
     "medium": {
         "quality_target": 0.80, "lam": 1.0, "critical": "fastest", "max_attempts": 3,
         "reviewer": "planner", "attempt_checks": True, "require_checks": False,
-        "hold_back": True,
+        "hold_back": True, "explore": 0.1,
     },
     "high": {
         "quality_target": 0.90, "lam": 5.0, "critical": "best", "max_attempts": 3,
         "reviewer": "strongest", "attempt_checks": True, "require_checks": True,
-        "hold_back": True,
+        "hold_back": True, "explore": 0.05,
     },
 }
 DEFAULT_MODE = "medium"

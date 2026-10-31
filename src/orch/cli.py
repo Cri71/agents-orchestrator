@@ -59,6 +59,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--predictions", metavar="PATH|off",
                    help="predictions file used as the prior (default: the one bundled with "
                         "orch); 'off' uses the hardcoded priors")
+    p.add_argument("--explore", type=float, metavar="P",
+                   help="chance that a task with slack tries a profile with no history for "
+                        "it (default by mode: 0.1, high 0.05; 0 turns it off)")
     p.add_argument("--prior-k", type=float, metavar="K",
                    help="debugging: override the predictions file's k, the history weight "
                         "n / (n + K) against the prior")
@@ -235,6 +238,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             scheduler=args.scheduler,
             predictions=args.predictions,
             prior_k=args.prior_k,
+            explore=args.explore,
             profiles_explicit=bool(profiles),
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
         )

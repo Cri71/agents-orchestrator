@@ -186,6 +186,13 @@
           ],
           "minimum": 0,
           "maximum": 1
+        },
+        "quality_sd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
         }
       }
     },

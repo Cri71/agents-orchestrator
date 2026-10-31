@@ -7,7 +7,7 @@ import pytest
 
 from orch import predictions
 from orch.profiles import AgentProfile
-from orch.scheduler import EFFORT_FACTOR, Predictor
+from orch.scheduler import Predictor
 from orch.supervisor import Supervisor
 from test_scheduler import add_history
 
@@ -118,20 +118,6 @@ def test_bundled_prior_blends_with_local_history_by_count(store):
     assert p.ms == pytest.approx(6 / 8 * 20_000 + 2 / 8 * 200_000)
 
 
-@pytest.mark.parametrize("effort", [None, *EFFORT_FACTOR])
-@pytest.mark.parametrize("difficulty", [None, "easy", "medium", "hard", "unheard-of"])
-def test_shipped_file_encodes_the_hardcoded_priors(store, effort, difficulty):
-    shipped = bundle(predictions.SHIPPED)
-    # profiles reject unknown efforts, so every effort orch accepts is covered here
-    profile = (AgentProfile("codex", "gpt-5-codex", effort) if effort != "max"
-               else AgentProfile("claude", "opus", effort))
-    a = Predictor(store, bundle=shipped).predict(profile, "code", difficulty)
-    h = Predictor(store).predict(profile, "code", difficulty)
-    assert (a.source, h.source) == ("bundled", "hardcoded")
-    assert (a.ms, a.tokens, a.cost, a.success, a.quality) == pytest.approx(
-        (h.ms, h.tokens, h.cost, h.success, h.quality))
-
-
 def test_schema_agrees_with_jsonschema():
     jsonschema = pytest.importorskip("jsonschema")
     schema = json.loads(predictions.SCHEMA_PATHS[1].read_text())
@@ -216,6 +202,7 @@ def test_every_predicted_field_has_export_inputs():
         "tokens_cache_write": ["cache_write_tokens"], "pass_rate": ["accepted", "role"],
         "rework_rate": ["rework", "accepted"],
         "quality": ["human_score", "reviewer_score", "accepted"],
+        "quality_sd": ["human_score", "reviewer_score", "accepted"],
     }
     schema = json.loads(predictions.SCHEMA_PATHS[1].read_text())
     assert set(schema["$defs"]["stats"]["properties"]) == set(inputs)
