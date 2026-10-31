@@ -61,6 +61,8 @@ class Config:
     bench_id: int | None = None  # set for runs started by `orch bench`
     # bench only: a retry starts from the base commit (runs in throwaway clones)
     reset_on_retry: bool = False
+    # shell commands run after each successful worker attempt and once at the end
+    checks: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:

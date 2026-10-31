@@ -1,11 +1,12 @@
 """Command line entry point: `orch`, `orch run`, `orch runs`, `orch show`, `orch stats`,
-`orch rate`, `orch bench`."""
+`orch rate`, `orch rework`, `orch bench`."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import datetime as dt
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -39,6 +40,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--topology", choices=TOPOLOGIES, default="fanout",
                    help="fanout: the planner splits the goal across agents (default). solo: one "
                         "agent, the first profile, does the whole goal")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="shell command orch runs after each successful attempt and once at the "
+                        "end, e.g. 'pytest -q'; results are recorded; repeatable")
     _add_agent_run_options(p)
 
 
@@ -76,10 +80,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     stats = sub.add_parser("stats", help="tokens, time, success and score per model and agent")
     stats.add_argument("--run", type=int, help="limit to one run")
+    stats.add_argument("--by", choices=["profile", "type"], default="profile",
+                       help="profile: per model, effort and role (default). type: per task "
+                            "type and difficulty, with quality per dollar and per minute")
 
     rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
     rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rate.add_argument("score", type=float)
+    rate.add_argument("--note")
+
+    rework = sub.add_parser("rework", help="mark an accepted attempt's result as needing rework")
+    rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
+    rework.add_argument("--note")
 
     bench = sub.add_parser("bench", help="run a benchmark suite under one or more configs")
     bench.add_argument("suite", help="suite directory, or a name under ./bench/")
@@ -100,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = ("run", "runs", "show", "stats", "rate", "bench", "-h", "--help", "--db")
+    commands = ("run", "runs", "show", "stats", "rate", "rework", "bench", "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
     for i, a in enumerate(argv[:-1]):  # `orch bench report SUITE`
@@ -120,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_stats(args, store)
         if args.cmd == "rate":
             return cmd_rate(args, store)
+        if args.cmd == "rework":
+            return cmd_rework(args, store)
         if args.cmd == "bench":
             return cmd_bench(args, store)
         if args.cmd == "bench-report":
@@ -156,6 +170,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             allowed_tools=args.allow_tool,
             db_path=_db_path(store),
             topology=args.topology,
+            checks=args.check,
         )
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -244,30 +259,73 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
     console.print(run["prompt"])
 
     tasks = Table(title="Tasks")
-    for col in ("Key", "Title", "Status", "Tries", "Depends on", "Wall"):
+    for col in ("Key", "Title", "Type", "Status", "Tries", "Depends on", "Depth", "Wall"):
         tasks.add_column(col)
     for t in store.tasks(run["id"]):
         wall = (t["finished_at"] - t["started_at"]) if t["finished_at"] and t["started_at"] else None
-        tasks.add_row(t["key"], t["title"], t["status"], str(t["attempts"]), t["depends_on"],
-                      f"{wall:.1f}s" if wall is not None else "-")
+        kind = "/".join(x for x in (t["type"], t["difficulty"]) if x) or "-"
+        tasks.add_row(t["key"], t["title"], kind, t["status"], str(t["attempts"]), t["depends_on"],
+                      str(t["depth"] or "-"), f"{wall:.1f}s" if wall is not None else "-")
     console.print(tasks)
 
     attempts = Table(title="Agent attempts")
-    for col in ("#", "Role", "Task", "Agent", "Model", "Status", "Wall", "In tok", "Out tok",
-                "Cache rd", "Cost", "Score", "Denied", "Error"):
+    for col in ("#", "Role", "Task", "Try", "Agent", "Model", "Status", "Wall", "In tok",
+                "Out tok", "Cache rd", "Cost", "Reviewer", "Human", "Denied", "Error"):
         attempts.add_column(col)
     for a in store.attempts(run["id"]):
-        attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-", a["agent"],
-                         a["label"] or a["backend"],
+        cost = _cost(a["cost_usd"]) + ("~" if a["cost_source"] == "estimated" else "")
+        rework = " rework" if a["rework"] else ""
+        attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-",
+                         str(a["attempt_no"] or "-"), a["agent"], a["label"] or a["backend"],
                          a["status"], _secs(a["wall_ms"]), f"{a['input_tokens'] or 0:,}",
                          f"{a['output_tokens'] or 0:,}", f"{a['cache_read_tokens'] or 0:,}",
-                         _cost(a["cost_usd"]), _score(a["score"]), str(a["permission_denials"] or 0),
-                         (a["error"] or "")[:60])
+                         cost, _score(a["reviewer_score"]) + rework, _score(a["human_score"]),
+                         str(a["permission_denials"] or 0), (a["error"] or "")[:60])
     console.print(attempts)
+    checks = store.checks(run["id"])
+    if checks:
+        ct = Table(title="Checks")
+        for col in ("Attempt", "Kind", "Command", "Result", "Wall", "Others running"):
+            ct.add_column(col)
+        for c in checks:
+            ct.add_row(str(c["attempt_id"] or "final"), c["kind"], c["command"],
+                       "pass" if c["passed"] else f"fail ({c['exit_code']})", _secs(c["wall_ms"]),
+                       str(c["concurrent_attempts"]))
+        console.print(ct)
+    _print_schedule(store, run["id"])
     if run["final_output"]:
         console.rule("Final output")
         console.print(Markdown(run["final_output"]))
     return 0
+
+
+def _print_schedule(store: Store, run_id: int) -> None:
+    m = store.run_metrics(run_id)
+    if not m:
+        return
+    ratio = lambda x: f"{x:.2f}" if x is not None else "-"
+    bottleneck = "-"
+    if m["bottleneck_task_id"]:
+        t = store.conn.execute(
+            "SELECT t.key, a.label FROM tasks t LEFT JOIN attempts a ON a.id = t.accepted_attempt_id"
+            " WHERE t.id = ?", (m["bottleneck_task_id"],)).fetchone()
+        bottleneck = f"{t['key']} ({t['label'] or '?'})"
+    console.rule("Schedule")
+    console.print(
+        f"wall {_secs(m['wall_ms'])} · plan {_secs(m['plan_ms'])} · review {_secs(m['review_ms'])}"
+        f" · checks {_secs(m['check_ms'])}\n"
+        f"makespan {_secs(m['makespan_ms'])} · critical path {_secs(m['critical_path_ms'])} · "
+        f"schedule overhead {_secs(m['schedule_overhead_ms'])} · retries {m['retries']} "
+        f"({_secs(m['retry_ms'])})\n"
+        f"critical chain {' → '.join(json.loads(m['critical_chain'] or '[]')) or '-'} · "
+        f"bottleneck {bottleneck}\n"
+        f"slots {m['slots']} · utilization {ratio(m['utilization'])} · parallelism "
+        f"{ratio(m['parallelism'])} · max parallelism {ratio(m['max_parallelism'])}\n"
+        f"tasks {m['tasks_done']}/{m['tasks']} done · reworks {m['reworks']} · quality "
+        f"{_score(m['avg_quality'])} ({m['unscored']} unscored) · cost "
+        f"{_cost(m['total_cost'])}{' (partly estimated)' if m['cost_estimated'] else ''} · "
+        f"final checks {({1: 'passed', 0: 'FAILED', None: '-'})[m['final_check_passed']]}",
+        markup=False, highlight=False)
 
 
 def _score(s: float | None) -> str:
@@ -275,6 +333,8 @@ def _score(s: float | None) -> str:
 
 
 def cmd_stats(args: argparse.Namespace, store: Store) -> int:
+    if args.by == "type":
+        return _stats_by_type(store)
     table = Table(title="By model, effort and role" + (f" (run #{args.run})" if args.run else ""))
     for col in ("Profile", "Model id", "Effort", "Role", "Attempts", "Success", "Avg wall",
                 "In tok", "Out tok", "Cost", "Avg score"):
@@ -299,9 +359,45 @@ def cmd_stats(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+MIN_BUCKET = 5  # fewer tasks than this: shown dim, not trusted
+
+
+def _stats_by_type(store: Store) -> int:
+    table = Table(title="By task type, difficulty and profile (one row per task, retries included)")
+    for col in ("Type", "Difficulty", "Profile", "Effort", "Tasks", "Done", "Avg tries",
+                "Avg busy", "Cost", "Quality (n)", "Quality/$", "Quality/min"):
+        table.add_column(col)
+    for r in store.outcome_stats():
+        per_usd = (f"{r['costed_quality'] / r['scored_cost']:.1f}"
+                   if r["scored_cost"] and r["costed_quality"] is not None else "-")
+        per_min = (f"{r['sum_quality'] / (r['scored_ms'] / 60000):.2f}"
+                   if r["scored_ms"] and r["sum_quality"] is not None else "-")
+        cost = _cost(r["cost"]) + (f" (+{r['cost_unknown']} unknown)" if r["cost_unknown"] else "")
+        unscored = r["n"] - (r["n_scored"] or 0)
+        quality = (f"{r['avg_quality']:.2f} ({r['n_scored']})" if r["avg_quality"] is not None
+                   else "-") + (f", {unscored} unscored" if unscored else "")
+        table.add_row(r["type"] or "?", r["difficulty"] or "?",
+                      f"{r['backend'] or '-'} {r['model'] or 'default'}", r["effort"] or "default",
+                      str(r["n"]), f"{100 * (r['done_rate'] or 0):.0f}%",
+                      f"{r['avg_attempts']:.1f}", _secs(r["avg_busy_ms"]), cost, quality,
+                      per_usd, per_min, style="dim" if r["n"] < MIN_BUCKET else None)
+    console.print(table)
+    console.print(f"Rows with fewer than {MIN_BUCKET} tasks are dim. Quality is the human score "
+                  "if given, else the reviewer's; failed tasks count as 0.")
+    return 0
+
+
+def cmd_rework(args: argparse.Namespace, store: Store) -> int:
+    if not store.set_rework(args.attempt_id, "human", args.note):
+        console.print(f"[red]no attempt #{args.attempt_id}[/red]")
+        return 1
+    console.print(f"attempt #{args.attempt_id} marked for rework")
+    return 0
+
+
 def cmd_rate(args: argparse.Namespace, store: Store) -> int:
     try:
-        found = store.set_score(args.attempt_id, args.score, "human")
+        found = store.set_human_score(args.attempt_id, args.score, args.note)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2

@@ -41,7 +41,10 @@ orch run - --no-tui < goal.txt         # plain log output, prompt from stdin
 orch runs                              # recent runs with tokens and cost
 orch show 4                            # tasks, every agent attempt, final output
 orch stats --run 4                     # per model/effort/role and per agent metrics
-orch rate 17 0.6                       # record your own 0-1 score for attempt #17
+orch rate 17 0.6 --note "missed X"     # your own 0-1 score for attempt #17 (reviewer's is kept)
+orch rework 17 --note "redone in #9"   # mark an accepted result as needing rework
+orch "..." --check "pytest -q"         # run and record a check after each attempt and at the end
+orch stats --by type                   # quality, cost and time per task type, difficulty and model
 orch "..." --topology solo -a claude:opus   # one agent does the whole goal
 orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repeat 3
 orch bench report orch                 # pass rate, pass^k and flips of the latest bench
@@ -62,6 +65,7 @@ tasks disjoint files; use a git branch or a scratch copy for anything you care a
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
 | `--no-review` | | skip the final review pass |
+| `--check` | | shell command run after each successful attempt and once at the end; recorded only; repeatable |
 | `--topology` | fanout | `fanout` splits the goal across agents; `solo` gives the whole goal to one agent (the first profile) |
 | `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
 | `--allow-tool` | | Claude tool rule agents may use without approval, repeatable |
@@ -112,8 +116,22 @@ orch has no mode that turns permission checks off entirely.
    or stalled attempt is retried on a *different* agent slot (so with mixed profiles, often
    a different CLI or model), with the previous error in the prompt. After `--max-attempts` the task is
    failed and its dependents are skipped.
-4. **Review.** A reviewer call checks the results, writes the final answer, and scores each
-   task from 0 to 1. Each score is stored on the attempt that produced the accepted result.
+4. **Check.** With `--check`, orch runs each command itself after every successful worker
+   attempt and once more on the final tree. Results are recorded, not acted on. While
+   agents share one directory, an attempt's check can fail because of another agent's
+   half-done edit, so each check row stores how many other attempts were running
+   (`concurrent_attempts`); the final run-level check is the authoritative one.
+5. **Review.** A reviewer call checks the results (and sees the final check results),
+   writes the final answer, and scores each task from 0 to 1, optionally flagging a result
+   for rework. Each score is stored on the attempt that produced the accepted result.
+
+The planner tags each task with a `type` (`code`, `fix`, `refactor`, `test`, `docs`,
+`config`, `research`, else `other`), a `difficulty` (`easy`, `medium`, `hard`), the
+`files` it owns and the `interface` other tasks rely on. orch computes each task's
+dependency `depth`. When the run ends it stores per-run metrics (`run_metrics`): makespan,
+critical path and chain, bottleneck, schedule overhead, utilization, parallelism and
+max parallelism, retries, reworks, cost and quality. `orch show` prints them under
+"Schedule".
 
 ## Topology: solo or fanout
 
@@ -191,30 +209,67 @@ Every attempt stores its profile in separate columns, so you can compare models 
 SELECT backend, COALESCE(model_resolved, model) AS model, effort,
        COUNT(*) AS n, AVG(status = 'ok') AS success, AVG(wall_ms) / 1000.0 AS avg_s,
        AVG(input_tokens + output_tokens) AS avg_tokens, AVG(cost_usd) AS avg_cost,
-       AVG(score) AS avg_score
+       AVG(COALESCE(human_score, reviewer_score)) AS avg_quality
 FROM attempts WHERE role = 'worker'
-GROUP BY 1, 2, 3 ORDER BY avg_score DESC;
+GROUP BY 1, 2, 3 ORDER BY avg_quality DESC;
 ```
 
-`orch stats` shows the same numbers. Scores come from the reviewer (`score_source =
-'reviewer'`) or from you with `orch rate ATTEMPT_ID SCORE` (`'human'`, which replaces the
-reviewer's score).
+`orch stats` shows the same numbers. The reviewer's score goes in `reviewer_score` (with
+`reviewer_attempt_id`, so the reviewer's own profile is known). Yours, from `orch rate`,
+goes in `human_score` and never overwrites the reviewer's, so the two can be compared.
+Quality is `COALESCE(human_score, reviewer_score)`.
+
+`orch stats --by type` reads the `task_outcomes` view: one row per task, attributed to the
+profile of the accepted attempt, with the cost and time of every attempt including failed
+ones, so a profile that often needs a retry pays for it. Failed tasks count as quality 0;
+tasks with no score are left out of the quality average and counted. Buckets with fewer
+than 5 tasks are dim.
+
+### Cost of CLIs that don't report it
+
+Claude reports its cost. For Codex, orch estimates it from tokens with a price table
+(`src/orch/prices.toml`, extended or overridden by `~/.orch/prices.toml` or `ORCH_PRICES`):
+
+```toml
+["gpt-5-codex"]
+input = 1.25        # USD per million tokens
+output = 10.0
+cache_read = 0.125
+cache_write = 0.0
+```
+
+The estimate is stored in `cost_usd` with `cost_source = 'estimated'`. A model missing from
+the table leaves the cost NULL and reports say "unknown" rather than counting it as zero.
+The model is the one the CLI reported, else the one passed with `-a`; with neither, the
+cost is unknown.
 
 ## Metrics schema
 
 - `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output,
   timestamps, `topology`, `base_commit` (the working directory's HEAD), `orch_commit` (orch's
   own commit) and `bench_id` for bench runs.
-- `tasks`: per planned task, status, attempts, dependencies, output, timestamps, `type` and
-  `difficulty` (solo runs), and `accepted_attempt_id`, the attempt whose result was accepted.
+- `tasks`: per planned task, status, attempts, dependencies, output, timestamps, `type`,
+  `difficulty`, `files`, `interface`, `depth`, `on_critical_path`, and
+  `accepted_attempt_id`, the attempt whose result was accepted.
 - `attempts`: one row per CLI call (planner, worker or reviewer) with:
   - who: agent slot, `backend`, `model` (requested), `model_resolved` (reported by the CLI),
     `effort`, `label`
-  - outcome: `status`, `error`, `exit_code`, `score` (0 to 1) and `score_source`
+  - outcome: `status`, `error`, `exit_code`
   - cost: `wall_ms`, input/output/cache tokens, `cost_usd` (Claude only), `num_turns`,
     `permission_denials`, `session_id`
 
   Older databases gain the new columns automatically.
+  - retries: `attempt_no` (1 for the first try), `retry_reason` on a failed attempt,
+    `ready_at` (when the attempt could have started; queue wait is `started_at - ready_at`)
+  - scores: `reviewer_score`, `reviewer_attempt_id`, `human_score`, `human_note`,
+    `human_rated_at`, `rework`, `rework_source`, `rework_note`. The old `score` and
+    `score_source` are migrated (a human score had overwritten the reviewer's, so those
+    rows become human-only) and no longer written.
+  - `cost_source`: `reported` or `estimated`
+- `checks`: one row per check run, per attempt or for the run (`attempt_id` NULL).
+- `run_metrics`: one row per finished run, see [How it works](#how-it-works).
+- `task_outcomes` (view): one row per task with its profile, attempts, busy time, cost,
+  quality and whether it was scored.
 - `attempt_skills`: one row per skill an attempt loaded (Claude `Skill` calls and reads of
   `SKILL.md`, Codex commands that read a `SKILL.md`).
 - `benches` and `bench_results`: what each bench measured (suite, orch commit, prompt hash,
@@ -225,13 +280,17 @@ Query it directly with `sqlite3 ~/.orch/orch.db`.
 ## Code layout
 
 - `src/orch/agents.py`: CLI adapters (command line and JSONL parsing) and process control
-- `src/orch/planner.py`: planner, worker and reviewer prompts and plan validation
+- `src/orch/planner.py`: builds the prompts, parses and validates the plan and scores
 - `src/orch/supervisor.py`: scheduling, retries and reassignment, metrics recording
 - `src/orch/store.py`: SQLite schema and queries
 - `src/orch/bench.py`: benchmark suites, grading and the report
 - `src/orch/checks.py`: runs a check command with a timeout
 - `src/orch/gitutil.py`: read-only git helpers (base commit, changed paths, diff)
-- `src/orch/prompts/`: prompts kept as files (the grader)
+- `src/orch/prompts/`: every role's prompt as a Markdown file with `$placeholders`; each
+  starts with a comment saying why each rule exists. A test keeps each under 40 lines and
+  fails if two prompts share a sentence.
+- `src/orch/metrics.py`: per-run metrics
+- `src/orch/prices.py`, `prices.toml`: cost estimates from tokens
 - `src/orch/tui.py`: Textual dashboard
 - `src/orch/cli.py`: command line entry point
 

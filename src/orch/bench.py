@@ -8,9 +8,7 @@ code can check, then one grader call for the rubric and the prose rules."""
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import json
-import re
 import shutil
 import statistics
 import sys
@@ -18,7 +16,6 @@ import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from string import Template
 from typing import Callable
 
 from . import gitutil
@@ -26,6 +23,7 @@ from .agents import make_backend, run_agent
 from .checks import run_check
 from .config import TOPOLOGIES, Config
 from .profiles import AgentProfile, parse_spec
+from .prompt_files import prompts_hash, render
 from .store import Store
 from .supervisor import Supervisor
 
@@ -34,7 +32,6 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
-PROMPTS_DIR = Path(__file__).parent / "prompts"
 # a case passes when every hidden check passes, no must_not rule is broken and at least
 # this fraction of the rubric lines pass
 PASS_THRESHOLD = 0.8
@@ -109,22 +106,10 @@ def parse_config(text: str) -> BenchConfig:
     return BenchConfig(text, topology, profiles)
 
 
-def prompts_hash() -> str:
-    h = hashlib.sha256()
-    for p in sorted(PROMPTS_DIR.glob("*")):
-        h.update(p.name.encode() + b"\0" + p.read_bytes())
-    return h.hexdigest()[:16]
-
-
-def load_prompt(name: str) -> Template:
-    text = (PROMPTS_DIR / f"{name}.md").read_text()
-    return Template(re.sub(r"\A<!--.*?-->\s*", "", text, flags=re.S))
-
-
 def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
     lines = lambda prefix, items: "\n".join(f"{prefix}{i}: {t}" for i, t in enumerate(items, 1))
-    return load_prompt("grader").substitute(
-        goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
+    return render(
+        "grader", goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
         diff=diff or "(no changes)")
 
 

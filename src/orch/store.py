@@ -59,8 +59,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     error              TEXT,
     permission_denials INTEGER DEFAULT 0,    -- tool calls refused for lack of approval
     num_turns          INTEGER,                -- agent turns, when the CLI reports them
-    score              REAL,                   -- quality 0..1, see set_score()
-    score_source       TEXT                    -- reviewer | human | ...
+    score              REAL,                   -- legacy, no longer written: see reviewer_score, human_score
+    score_source       TEXT                    -- legacy, no longer written
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
@@ -97,7 +97,80 @@ CREATE TABLE IF NOT EXISTS bench_results (
     cost_usd    REAL,
     created_at  REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checks (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id              INTEGER NOT NULL REFERENCES runs(id),
+    attempt_id          INTEGER REFERENCES attempts(id),  -- NULL for the run-level check
+    kind                TEXT NOT NULL,                     -- test | build | lint | custom
+    command             TEXT NOT NULL,
+    exit_code           INTEGER,
+    passed              INTEGER NOT NULL,
+    wall_ms             INTEGER,
+    concurrent_attempts INTEGER NOT NULL DEFAULT 0,        -- other workers running at the time
+    output_tail         TEXT,
+    created_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checks_attempt ON checks(attempt_id);
+CREATE TABLE IF NOT EXISTS run_metrics (
+    run_id                INTEGER PRIMARY KEY REFERENCES runs(id),
+    slots                 INTEGER,
+    wall_ms               INTEGER,
+    plan_ms               INTEGER,
+    review_ms             INTEGER,
+    check_ms              INTEGER,
+    makespan_ms           INTEGER,
+    critical_path_ms      INTEGER,
+    pred_critical_path_ms INTEGER,
+    schedule_overhead_ms  INTEGER,
+    retry_ms              INTEGER,
+    critical_chain        TEXT,      -- JSON list of task keys
+    bottleneck_task_id    INTEGER REFERENCES tasks(id),
+    utilization           REAL,
+    parallelism           REAL,
+    max_parallelism       REAL,
+    tasks                 INTEGER,
+    tasks_done            INTEGER,
+    retries               INTEGER,
+    reworks               INTEGER,
+    total_cost            REAL,
+    total_tokens          INTEGER,
+    cost_estimated        INTEGER,
+    avg_quality           REAL,
+    unscored              INTEGER,
+    final_check_passed    INTEGER
+);
 """
+
+# one definition of "how good is this profile at this kind of task", read by `orch stats`
+# and later by the scheduler. Recreated on every start (see _migrate).
+TASK_OUTCOMES_VIEW = """
+CREATE VIEW task_outcomes AS
+SELECT t.id AS task_id, t.run_id, r.topology, t.type, t.difficulty, t.depth,
+       acc.backend, COALESCE(acc.model_resolved, acc.model) AS model, acc.effort,
+       t.status = 'done' AS done,
+       COUNT(a.id) AS attempts,
+       SUM(a.wall_ms) AS busy_ms,
+       SUM(a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens) AS tokens,
+       SUM(a.cost_usd) AS cost,
+       SUM(a.cost_usd IS NULL) AS cost_unknown_attempts,
+       CASE WHEN t.status = 'done'
+            THEN COALESCE(acc.human_score, acc.reviewer_score)
+            ELSE 0 END AS quality,
+       t.status != 'done' OR COALESCE(acc.human_score, acc.reviewer_score) IS NOT NULL AS scored,
+       acc.rework
+FROM tasks t
+JOIN runs r ON r.id = t.run_id
+LEFT JOIN attempts a ON a.task_id = t.id AND a.role = 'worker'
+LEFT JOIN attempts acc ON acc.id = COALESCE(
+    t.accepted_attempt_id,
+    (SELECT id FROM attempts WHERE task_id = t.id AND role = 'worker' ORDER BY id DESC LIMIT 1))
+GROUP BY t.id
+"""
+
+
+def _check_score(score: float) -> None:
+    if not 0 <= score <= 1:
+        raise ValueError("score must be between 0 and 1")
 
 
 class Store:
@@ -117,6 +190,11 @@ class Store:
             "permission_denials": "INTEGER DEFAULT 0",
             "model": "TEXT", "model_resolved": "TEXT", "effort": "TEXT", "label": "TEXT",
             "num_turns": "INTEGER", "score": "REAL", "score_source": "TEXT",
+            "attempt_no": "INTEGER", "retry_reason": "TEXT", "ready_at": "REAL",
+            "cost_source": "TEXT",
+            "reviewer_score": "REAL", "reviewer_attempt_id": "INTEGER",
+            "human_score": "REAL", "human_note": "TEXT", "human_rated_at": "REAL",
+            "rework": "INTEGER DEFAULT 0", "rework_source": "TEXT", "rework_note": "TEXT",
         },
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
@@ -124,18 +202,31 @@ class Store:
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
+            "files": "TEXT DEFAULT '[]'", "interface": "TEXT", "depth": "INTEGER",
+            "on_critical_path": "INTEGER",
         },
     }
 
     def _migrate(self) -> None:
+        added_now: set[str] = set()
         for table, added in self._ADDED_COLUMNS.items():
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             for name, decl in added.items():
                 if name not in cols:
                     self._exec(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                    added_now.add(f"{table}.{name}")
+        if "attempts.reviewer_score" in added_now:
+            # scores used to share one column; a human score overwrote the reviewer's,
+            # so those rows can only become human-only
+            self._exec("UPDATE attempts SET reviewer_score = score WHERE score_source = 'reviewer'")
+            self._exec("UPDATE attempts SET human_score = score WHERE score_source = 'human'")
         # indexes on added columns go here, after the ALTERs (see the roadmap's schema notes)
         self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
                    "ON attempts(backend, model_resolved, effort)")
+        self._exec("CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(type, difficulty)")
+        with self.conn:
+            self.conn.execute("DROP VIEW IF EXISTS task_outcomes")
+            self.conn.execute(TASK_OUTCOMES_VIEW)
 
     def close(self) -> None:
         self.conn.close()
@@ -168,21 +259,72 @@ class Store:
     # attempts
     def start_attempt(self, run_id: int, task_id: int | None, role: str, agent: str,
                       backend: str, model: str | None = None, effort: str | None = None,
-                      label: str | None = None) -> int:
-        cur = self._exec(
-            "INSERT INTO attempts (run_id, task_id, role, agent, backend, model, effort, label,"
-            " status, started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (run_id, task_id, role, agent, backend, model, effort, label, "running", time.time()),
-        )
-        return cur.lastrowid
+                      label: str | None = None, **extra: Any) -> int:
+        """`extra` sets further columns, e.g. attempt_no or ready_at."""
+        return self._insert("attempts", {
+            "run_id": run_id, "task_id": task_id, "role": role, "agent": agent,
+            "backend": backend, "model": model, "effort": effort, "label": label,
+            "status": "running", "started_at": time.time(), **extra})
 
-    def set_score(self, attempt_id: int, score: float, source: str) -> bool:
-        """Record a 0..1 quality score for an attempt. Returns False if no such attempt."""
-        if not 0 <= score <= 1:
-            raise ValueError("score must be between 0 and 1")
-        cur = self._exec("UPDATE attempts SET score = ?, score_source = ? WHERE id = ?",
-                         (score, source, attempt_id))
+    def set_reviewer_score(self, attempt_id: int, score: float,
+                           reviewer_attempt_id: int | None) -> bool:
+        _check_score(score)
+        cur = self._exec("UPDATE attempts SET reviewer_score = ?, reviewer_attempt_id = ? "
+                         "WHERE id = ?", (score, reviewer_attempt_id, attempt_id))
         return cur.rowcount == 1
+
+    def set_human_score(self, attempt_id: int, score: float, note: str | None = None) -> bool:
+        """Your own 0..1 score; the reviewer's score is kept. False if no such attempt."""
+        _check_score(score)
+        cur = self._exec("UPDATE attempts SET human_score = ?, human_note = ?, human_rated_at = ?"
+                         " WHERE id = ?", (score, note, time.time(), attempt_id))
+        return cur.rowcount == 1
+
+    def set_rework(self, attempt_id: int, source: str, note: str | None = None) -> bool:
+        cur = self._exec("UPDATE attempts SET rework = 1, rework_source = ?, rework_note = ? "
+                         "WHERE id = ?", (source, note, attempt_id))
+        return cur.rowcount == 1
+
+    def add_check(self, run_id: int, attempt_id: int | None, result, concurrent: int = 0) -> int:
+        return self._insert("checks", {
+            "run_id": run_id, "attempt_id": attempt_id, "kind": result.kind,
+            "command": result.command, "exit_code": result.exit_code,
+            "passed": int(result.passed), "wall_ms": result.wall_ms,
+            "concurrent_attempts": concurrent, "output_tail": result.output_tail,
+            "created_at": time.time()})
+
+    def checks(self, run_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM checks WHERE run_id = ? ORDER BY id",
+                                 (run_id,)).fetchall()
+
+    def save_run_metrics(self, run_id: int, metrics: dict[str, Any]) -> None:
+        fields = {"run_id": run_id, **metrics}
+        cols = ", ".join(fields)
+        marks = ", ".join("?" * len(fields))
+        self._exec(f"INSERT OR REPLACE INTO run_metrics ({cols}) VALUES ({marks})",
+                   tuple(fields.values()))
+
+    def run_metrics(self, run_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM run_metrics WHERE run_id = ?",
+                                 (run_id,)).fetchone()
+
+    def outcome_stats(self) -> list[sqlite3.Row]:
+        """Per task type, difficulty and profile, from the task_outcomes view."""
+        return self.conn.execute(
+            """SELECT type, difficulty, backend, model, effort, COUNT(*) AS n,
+                      AVG(done) AS done_rate, AVG(attempts) AS avg_attempts,
+                      AVG(busy_ms) AS avg_busy_ms, SUM(cost) AS cost,
+                      SUM(cost_unknown_attempts) AS cost_unknown,
+                      AVG(CASE WHEN scored THEN quality END) AS avg_quality,
+                      SUM(scored) AS n_scored,
+                      SUM(CASE WHEN scored THEN quality END) AS sum_quality,
+                      SUM(CASE WHEN scored AND cost_unknown_attempts = 0 THEN cost END) AS scored_cost,
+                      SUM(CASE WHEN scored AND cost_unknown_attempts = 0 THEN quality END)
+                          AS costed_quality,
+                      SUM(CASE WHEN scored THEN busy_ms END) AS scored_ms
+               FROM task_outcomes
+               GROUP BY type, difficulty, backend, model, effort
+               ORDER BY type, difficulty, avg_quality DESC""").fetchall()
 
     def finish_attempt(self, attempt_id: int, **fields: Any) -> None:
         fields.setdefault("finished_at", time.time())
@@ -276,7 +418,8 @@ class Store:
                        SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
                        SUM(output_tokens) AS out_tok,
                        SUM(cost_usd) AS cost,
-                       AVG(score) AS avg_score, COUNT(score) AS n_scored
+                       AVG(COALESCE(human_score, reviewer_score)) AS avg_score,
+                       COUNT(COALESCE(human_score, reviewer_score)) AS n_scored
                 FROM attempts {where}
                 GROUP BY backend, COALESCE(model_resolved, model), effort, role
                 ORDER BY role DESC, backend, model, effort""",
@@ -289,7 +432,7 @@ class Store:
                       SUM(wall_ms) AS busy_ms,
                       SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
                       SUM(output_tokens) AS out_tok, SUM(cost_usd) AS cost,
-                      AVG(score) AS avg_score
+                      AVG(COALESCE(human_score, reviewer_score)) AS avg_score
                FROM attempts WHERE run_id = ? GROUP BY agent ORDER BY agent""",
             (run_id,),
         ).fetchall()

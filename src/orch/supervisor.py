@@ -4,6 +4,7 @@ reassigns failed tasks, and records every attempt in the store."""
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -11,9 +12,12 @@ from typing import Callable
 
 from . import gitutil
 from .agents import AgentResult, make_backend, run_agent
+from .checks import CheckResult, run_check
 from .config import Config
+from .metrics import finish_run_metrics
 from .planner import (PlannedTask, parse_plan, parse_tags, planner_prompt, reviewer_prompt,
-                      split_scores, tagger_prompt, worker_prompt)
+                      split_review, tagger_prompt, worker_prompt)
+from .prices import estimate_cost
 from .profiles import AgentProfile
 from .store import Store
 
@@ -31,6 +35,7 @@ class SlotState:
     cost: float = 0.0
     completed: int = 0
     failed: int = 0
+    attempt_id: int | None = None  # the attempt running, or the last one
 
     @property
     def backend(self) -> str:
@@ -56,6 +61,7 @@ class TaskState:
     last_error: str | None = None
     tried_agents: set[str] = field(default_factory=set)
     ok_attempt_id: int | None = None  # the attempt whose output was accepted
+    ready_at: float | None = None  # when the next attempt could start
 
     @property
     def key(self) -> str:
@@ -80,6 +86,7 @@ class Supervisor:
         self.cost = 0.0
         self.special = SlotState("planner", cfg.planner)  # planner / reviewer activity
         self.base_commit: str | None = None  # HEAD of cwd at run start, if it is a git repo
+        self.final_checks: list[CheckResult] = []
 
     # logging
     def log(self, msg: str) -> None:
@@ -106,11 +113,15 @@ class Supervisor:
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
-                                             difficulty=t.difficulty)
+                                             difficulty=t.difficulty, files=json.dumps(t.files),
+                                             interface=t.interface, depth=t.depth)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
             self.log(f"plan ready: {len(plan)} task(s)")
             self._set_phase("running")
             await self._execute()
+            if self.cfg.checks:
+                self._set_phase("checking")
+                await self._final_checks()
             if self.cfg.review and any(t.status == "done" for t in self.tasks.values()):
                 self._set_phase("reviewing")
                 self.final_output = await self._review()
@@ -132,6 +143,10 @@ class Supervisor:
             self.finished = time.time()
             self.store.update_run(self.run_id, status=self.phase,
                                   final_output=self.final_output, finished_at=self.finished)
+            try:
+                finish_run_metrics(self.store, self.run_id, len(self.slots))
+            except Exception as exc:  # noqa: BLE001 - metrics must never fail a run
+                self.log(f"could not compute run metrics: {exc}")
         return self.run_id
 
     def _set_phase(self, phase: str) -> None:
@@ -178,20 +193,56 @@ class Supervisor:
                 diff = gitutil.diff_text(self.cfg.cwd, self.base_commit)
             except RuntimeError as exc:
                 self.log(f"could not diff for the reviewer: {exc}")
+        checks = "\n".join(
+            f"- `{c.command}`: {'passed' if c.passed else f'FAILED (exit {c.exit_code})'}"
+            + ("" if c.passed else f"\n  {c.output_tail[-500:].strip()}")
+            for c in self.final_checks) or None
         self.special.name = "reviewer"
         res = await self._attempt("reviewer", self.special,
-                                  reviewer_prompt(self.goal, results, diff), None)
+                                  reviewer_prompt(self.goal, results, diff, checks), None)
         if res.ok:
-            answer, scores = split_scores(res.text)
+            answer, scores, rework = split_review(res.text)
             for key, score in scores.items():
                 task = self.tasks.get(key)
                 if task and task.ok_attempt_id:
-                    self.store.set_score(task.ok_attempt_id, score, "reviewer")
+                    self.store.set_reviewer_score(task.ok_attempt_id, score,
+                                                  self.special.attempt_id)
+            for key in rework:
+                task = self.tasks.get(key)
+                if task and task.ok_attempt_id:
+                    self.store.set_rework(task.ok_attempt_id, "reviewer")
             if scores:
                 self.log("reviewer scores: " + ", ".join(f"{k} {v:.2f}" for k, v in scores.items()))
+            if rework:
+                self.log("reviewer flagged for rework: " + ", ".join(sorted(rework)))
             return answer
         self.log(f"reviewer failed: {res.error}")
         return "\n\n".join(f"## {t.key}: {t.title} [{s}]\n{o}" for t, s, o in results)
+
+    # checks
+    async def _final_checks(self) -> None:
+        """Run-level checks on the final tree, before the reviewer; the authoritative ones."""
+        for cmd in self.cfg.checks:
+            r = await run_check(cmd, self.cfg.cwd, self.cfg.task_timeout)
+            self.store.add_check(self.run_id, None, r)
+            self.final_checks.append(r)
+            self.log(f"final check `{cmd}`: {'passed' if r.passed else 'FAILED'}")
+
+    async def _attempt_checks(self, task: TaskState, slot: SlotState) -> None:
+        """Record-only checks after a successful attempt. In a shared directory another
+        agent may be mid-edit, so the number of other running attempts is stored too."""
+        attempt_id = slot.attempt_id
+        slot.status, slot.task_key, slot.started = "busy", f"{task.key} checks", time.time()
+        try:
+            for cmd in self.cfg.checks:
+                concurrent = sum(s.status == "busy" for s in self.slots if s is not slot)
+                r = await run_check(cmd, self.cfg.cwd, self.cfg.task_timeout)
+                self.store.add_check(self.run_id, attempt_id, r, concurrent)
+                if not r.passed:
+                    self.log(f"{task.key}: check `{cmd}` failed (recorded only"
+                             f"{f', {concurrent} other agent(s) running' if concurrent else ''})")
+        finally:
+            slot.status, slot.task_key, slot.started = "idle", None, None
 
     # scheduling
     async def _execute(self) -> None:
@@ -200,6 +251,8 @@ class Supervisor:
             while True:
                 self._skip_blocked()
                 for task in self._ready():
+                    if task.ready_at is None:
+                        task.ready_at = time.time()
                     slot = self._free_slot(task)
                     if slot is None:
                         continue
@@ -268,7 +321,10 @@ class Supervisor:
                                can_run_commands=self.cfg.permissions == "commands")
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
         self.log(f"{task.key} {verb} to {slot.name} [{slot.label}]: {task.planned.title}")
-        return await self._attempt("worker", slot, prompt, task)
+        res = await self._attempt("worker", slot, prompt, task)
+        if res.ok and self.cfg.checks:
+            await self._attempt_checks(task, slot)
+        return res
 
     def _settle(self, task: TaskState, slot: SlotState, res: AgentResult) -> None:
         task.tokens += res.total_tokens
@@ -282,6 +338,7 @@ class Supervisor:
             return
         slot.failed += 1
         task.last_error = res.error or res.status
+        task.ready_at = time.time()  # a retry could start now
         if task.attempts < self.cfg.max_attempts:
             task.status = "pending"
             self.store.update_task(task.id, status="pending")
@@ -301,9 +358,11 @@ class Supervisor:
     async def _attempt(self, role: str, slot: SlotState, prompt: str,
                        task: TaskState | None) -> AgentResult:
         profile = slot.profile
+        extra = {"attempt_no": task.attempts, "ready_at": task.ready_at} if task else {}
         attempt_id = self.store.start_attempt(self.run_id, task.id if task else None, role,
                                               slot.name, profile.backend, profile.model,
-                                              profile.effort, slot.label)
+                                              profile.effort, slot.label, **extra)
+        slot.attempt_id = attempt_id
         slot.status, slot.started = "busy", time.time()
         slot.task_key = task.key if task else role
         slot.live_tokens = 0
@@ -328,7 +387,15 @@ class Supervisor:
                 self.log(f"{slot.name} was refused {len(res.denied_tools)} tool call(s): "
                          f"{', '.join(sorted(set(res.denied_tools)))}{hint}")
         finally:
-            self.store.finish_attempt(attempt_id, label=slot.label, **res.metrics())
+            cost_source = "reported" if res.cost_usd is not None else None
+            if res.cost_usd is None:
+                res.cost_usd = estimate_cost(
+                    profile.backend, res.model_resolved or profile.model, res.input_tokens,
+                    res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
+                cost_source = "estimated" if res.cost_usd is not None else None
+            self.store.finish_attempt(attempt_id, label=slot.label, cost_source=cost_source,
+                                      retry_reason=None if res.ok else res.status,
+                                      **res.metrics())
             self.store.add_skills(attempt_id, res.skills)
             slot.tokens += res.total_tokens
             slot.cost += res.cost_usd or 0.0
