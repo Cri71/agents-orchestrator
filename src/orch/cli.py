@@ -92,9 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     stats = sub.add_parser("stats", help="tokens, time, success and score per model and agent")
     stats.add_argument("--run", type=int, help="limit to one run")
-    stats.add_argument("--by", choices=["profile", "type"], default="profile",
+    stats.add_argument("--by", choices=["profile", "type", "prediction"], default="profile",
                        help="profile: per model, effort and role (default). type: per task "
-                            "type and difficulty, with quality per dollar and per minute")
+                            "type and difficulty, with quality per dollar and per minute. "
+                            "prediction: predicted vs actual time and tokens")
 
     rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
     rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
@@ -407,6 +408,8 @@ def _score(s: float | None) -> str:
 def cmd_stats(args: argparse.Namespace, store: Store) -> int:
     if args.by == "type":
         return _stats_by_type(store)
+    if args.by == "prediction":
+        return _stats_predictions(store)
     table = Table(title="By model, effort and role" + (f" (run #{args.run})" if args.run else ""))
     for col in ("Profile", "Model id", "Effort", "Role", "Attempts", "Success", "Avg wall",
                 "In tok", "Out tok", "Cost", "Avg score"):
@@ -456,6 +459,32 @@ def _stats_by_type(store: Store) -> int:
     console.print(table)
     console.print(f"Rows with fewer than {MIN_BUCKET} tasks are dim. Quality is the human score "
                   "if given, else the reviewer's; failed tasks count as 0.")
+    return 0
+
+
+def _stats_predictions(store: Store) -> int:
+    """Median abs(log(actual / predicted)) per profile and task type: 0 is perfect,
+    0.69 means off by a factor of 2."""
+    import statistics
+
+    from .scheduler import log_error
+
+    groups: dict[tuple, list] = {}
+    for r in store.prediction_rows():
+        groups.setdefault((r["backend"], r["model"], r["effort"], r["type"]), []).append(r)
+    table = Table(title="Predicted vs actual (median |log(actual / predicted)|; 0.69 = off by 2x)")
+    for col in ("Profile", "Effort", "Type", "Attempts", "Time error", "Token error",
+                "Scheduler agreed"):
+        table.add_column(col)
+    for (backend, model, effort, kind), rows in sorted(groups.items(), key=str):
+        med = lambda xs: f"{statistics.median(xs):.2f}" if xs else "-"
+        t_err = [e for r in rows if (e := log_error(r["wall_ms"], r["pred_ms"])) is not None]
+        k_err = [e for r in rows if (e := log_error(r["tokens"], r["pred_tokens"])) is not None]
+        agreed = sum(r["would_pick"] == r["agent"] for r in rows)
+        table.add_row(f"{backend} {model or 'default'}", effort or "default", kind or "?",
+                      str(len(rows)), med(t_err), med(k_err), f"{agreed}/{len(rows)}",
+                      style="dim" if len(rows) < MIN_BUCKET else None)
+    console.print(table)
     return 0
 
 

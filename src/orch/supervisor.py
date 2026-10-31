@@ -16,10 +16,12 @@ from .agents import AgentResult, make_backend, run_agent
 from .checks import CheckResult, run_check
 from .config import Config
 from .metrics import finish_run_metrics
+from .modes import DEFAULT_MODE, MODES
 from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
                       worker_prompt)
 from .prices import estimate_cost
+from .scheduler import Predictor, Scheduler, SlotView, TaskView
 from .profiles import AgentProfile
 from .store import Store
 from .topology import decide
@@ -40,6 +42,7 @@ class SlotState:
     completed: int = 0
     failed: int = 0
     attempt_id: int | None = None  # the attempt running, or the last one
+    pred_ms: float | None = None  # predicted duration of the running attempt
 
     @property
     def backend(self) -> str:
@@ -68,6 +71,8 @@ class TaskState:
     ready_at: float | None = None  # when the next attempt could start
     result: dict | None = None  # the accepted attempt's RESULT block
     files_changed: list[str] | None = None  # from git, in worktree mode
+    attempt_started: float | None = None  # start of the running attempt
+    sched: dict | None = None  # prediction and scheduler decision for the next attempt
 
     @property
     def key(self) -> str:
@@ -95,6 +100,8 @@ class Supervisor:
         self.final_checks: list[CheckResult] = []
         self.ws: Workspace | None = None  # set in worktree mode
         self.topology = cfg.topology  # auto resolves to solo or fanout after planning
+        self.sched: Scheduler | None = None
+        self.pred_critical_path_ms: int | None = None
 
     # logging
     def log(self, msg: str) -> None:
@@ -139,6 +146,7 @@ class Supervisor:
                                              if t.merged_from else None)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
             self.log(f"plan ready: {len(plan)} task(s)")
+            self._start_scheduler()
             self._set_phase("running")
             await self._execute()
             if self.cfg.checks:
@@ -169,7 +177,8 @@ class Supervisor:
             self.store.update_run(self.run_id, status=self.phase,
                                   final_output=self.final_output, finished_at=self.finished)
             try:
-                finish_run_metrics(self.store, self.run_id, len(self.slots))
+                finish_run_metrics(self.store, self.run_id, len(self.slots),
+                                   self.pred_critical_path_ms)
             except Exception as exc:  # noqa: BLE001 - metrics must never fail a run
                 self.log(f"could not compute run metrics: {exc}")
         return self.run_id
@@ -197,6 +206,52 @@ class Supervisor:
                 self.log(f"planner failed: {res.error}")
         self.log("falling back to a single task with the whole goal")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal)]
+
+    # predictions (shadow: computed and stored, dispatch stays first fit)
+    def _start_scheduler(self) -> None:
+        try:
+            self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id),
+                                   MODES[DEFAULT_MODE], [s.profile for s in self.slots])
+            cp, chain = self.sched.critical_path(self._task_views(), time.time())
+            self.pred_critical_path_ms = int(cp)
+            self.log(f"predicted critical path {cp / 60000:.1f} min through {' → '.join(chain)}")
+        except Exception as exc:  # noqa: BLE001 - predictions must never fail a run
+            self.sched = None
+            self.log(f"predictions unavailable: {exc}")
+
+    def _task_views(self) -> dict[str, TaskView]:
+        slots = {s.name: s for s in self.slots}
+        return {k: TaskView(k, t.planned.depends_on, t.planned.type, t.planned.difficulty,
+                            t.status, t.planned.agent,
+                            slots[t.agent].profile if t.status == "running" and t.agent in slots
+                            else None, t.attempt_started)
+                for k, t in self.tasks.items()}
+
+    def _slot_views(self) -> list[SlotView]:
+        return [SlotView(s.name, s.profile, s.status == "idle",
+                         (s.started + s.pred_ms / 1000) if s.started and s.pred_ms else None)
+                for s in self.slots]
+
+    def _shadow(self, task: TaskState, slot: SlotState) -> None:
+        """Record what the scheduler predicts for the chosen slot and what it would pick."""
+        if not self.sched:
+            return
+        try:
+            now = time.time()
+            views = self._task_views()
+            choice = self.sched.choose(views[task.key], self._slot_views(), task.tried_agents,
+                                       views, now)
+            p = self.sched.predict(views[task.key], slot.profile)
+            task.sched = {
+                "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
+                "pred_cost": p.cost, "pred_quality": p.quality, "rank_ms": choice.rank_ms,
+                "slack_ms": choice.slack_ms,
+                "sched_json": json.dumps({"mode": "shadow", "dispatched": slot.name,
+                                          **choice.sched_json()})}
+            slot.pred_ms = p.ms
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"prediction failed for {task.key}: {exc}")
+            task.sched = None
 
     @staticmethod
     def workspace_mode(cfg: Config) -> str:
@@ -316,6 +371,7 @@ class Supervisor:
                     slot = self._free_slot(task)
                     if slot is None:
                         continue
+                    self._shadow(task, slot)
                     slot.status = "busy"  # reserve now; the coroutine starts later
                     task.status = "running"
                     running[asyncio.create_task(self._work(task, slot))] = (task, slot)
@@ -374,6 +430,7 @@ class Supervisor:
         task.attempts += 1
         task.status, task.agent, task.backend = "running", slot.name, slot.backend
         task.tried_agents.add(slot.name)
+        task.attempt_started = time.time()
         if task.started is None:
             task.started = time.time()
         if (task.attempts > 1 and self.cfg.reset_on_retry and self.topology == "solo"
@@ -461,6 +518,9 @@ class Supervisor:
                        worktree: Path | None = None, read_only: bool = False) -> AgentResult:
         profile = slot.profile
         extra = {"attempt_no": task.attempts, "ready_at": task.ready_at} if task else {}
+        if task and task.sched:
+            extra.update(task.sched)
+            task.sched = None
         if worktree:
             extra["worktree"] = str(worktree)
         attempt_id = self.store.start_attempt(self.run_id, task.id if task else None, role,
@@ -506,4 +566,5 @@ class Supervisor:
             self.tokens += res.total_tokens
             self.cost += res.cost_usd or 0.0
             slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
+            slot.pred_ms = None
         return res

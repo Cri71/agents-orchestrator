@@ -197,6 +197,9 @@ class Store:
             "rework": "INTEGER DEFAULT 0", "rework_source": "TEXT", "rework_note": "TEXT",
             "worktree": "TEXT", "result_json": "TEXT", "files_changed": "TEXT",
             "merge_status": "TEXT",
+            "pred_ms": "INTEGER", "pred_tokens": "INTEGER", "pred_cost": "REAL",
+            "pred_quality": "REAL", "rank_ms": "INTEGER", "slack_ms": "INTEGER",
+            "sched_json": "TEXT",
         },
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
@@ -310,6 +313,18 @@ class Store:
     def run_metrics(self, run_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM run_metrics WHERE run_id = ?",
                                  (run_id,)).fetchone()
+
+    def prediction_rows(self) -> list[sqlite3.Row]:
+        """Worker attempts that stored a prediction, for predicted-vs-actual reports."""
+        return self.conn.execute(
+            """SELECT a.backend, COALESCE(a.model_resolved, a.model) AS model, a.effort,
+                      t.type, a.wall_ms, a.pred_ms,
+                      a.input_tokens + a.output_tokens + a.cache_read_tokens
+                          + a.cache_write_tokens AS tokens, a.pred_tokens,
+                      json_extract(a.sched_json, '$.choice') AS would_pick, a.agent
+               FROM attempts a JOIN tasks t ON t.id = a.task_id
+               WHERE a.role = 'worker' AND a.pred_ms IS NOT NULL
+                 AND a.status NOT IN ('running', 'cancelled')""").fetchall()
 
     def outcome_stats(self) -> list[sqlite3.Row]:
         """Per task type, difficulty and profile, from the task_outcomes view."""

@@ -9,7 +9,8 @@ from typing import Any
 from .store import Store
 
 
-def compute_run_metrics(store: Store, run_id: int, slots: int) -> dict[str, Any]:
+def compute_run_metrics(store: Store, run_id: int, slots: int,
+                        pred_critical_path_ms: int | None = None) -> dict[str, Any]:
     run = store.run(run_id)
     tasks = {t["key"]: t for t in store.tasks(run_id)}
     attempts = store.attempts(run_id)
@@ -65,7 +66,7 @@ def compute_run_metrics(store: Store, run_id: int, slots: int) -> dict[str, Any]
         "check_ms": sum(c["wall_ms"] or 0 for c in checks),
         "makespan_ms": makespan,
         "critical_path_ms": critical_path,
-        "pred_critical_path_ms": None,  # filled once predictions exist (phase 4)
+        "pred_critical_path_ms": pred_critical_path_ms,  # predicted at plan time
         "schedule_overhead_ms": makespan - critical_path if makespan is not None else None,
         "retry_ms": sum(a["wall_ms"] or 0 for a in workers if a["id"] not in accepted),
         "critical_chain": json.dumps(chain),
@@ -88,9 +89,10 @@ def compute_run_metrics(store: Store, run_id: int, slots: int) -> dict[str, Any]
     }
 
 
-def finish_run_metrics(store: Store, run_id: int, slots: int) -> dict[str, Any]:
+def finish_run_metrics(store: Store, run_id: int, slots: int,
+                       pred_critical_path_ms: int | None = None) -> dict[str, Any]:
     """Compute, store, and mark the tasks on the critical chain."""
-    m = compute_run_metrics(store, run_id, slots)
+    m = compute_run_metrics(store, run_id, slots, pred_critical_path_ms)
     chain = set(json.loads(m["critical_chain"]))
     for t in store.tasks(run_id):
         store.update_task(t["id"], on_critical_path=int(t["key"] in chain))

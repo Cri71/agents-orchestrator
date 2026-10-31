@@ -46,6 +46,7 @@ orch apply 4                           # merge run #4's result branch into your 
 orch rework 17 --note "redone in #9"   # mark an accepted result as needing rework
 orch "..." --check "pytest -q"         # run and record a check after each attempt and at the end
 orch stats --by type                   # quality, cost and time per task type, difficulty and model
+orch stats --by prediction             # how far predicted time and tokens were from actual
 orch "..." --topology solo -a claude:opus   # one agent does the whole goal
 orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repeat 3
 orch bench report orch                 # pass rate, pass^k and flips of the latest bench
@@ -282,6 +283,25 @@ profile of the accepted attempt, with the cost and time of every attempt includi
 ones, so a profile that often needs a retry pays for it. Failed tasks count as quality 0;
 tasks with no score are left out of the quality average and counted. Buckets with fewer
 than 5 tasks are dim.
+
+### Predictions
+
+At plan time orch predicts, for every task and slot profile, the time, tokens, cost,
+chance of acceptance and quality of an attempt (`src/orch/scheduler.py`). It uses past
+worker attempts bucketed by profile (backend, model, effort), task type and difficulty:
+medians for time, tokens and cost, means for success and quality. A bucket with fewer
+than 5 tasks is blended with the profile's numbers at that difficulty, weighted by count.
+With no history it falls back to priors (2, 6 or 15 minutes by difficulty, scaled by
+effort, quality 0.75).
+
+For now the scheduler runs **in shadow**: dispatch is still first fit, but each worker
+attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`, `pred_cost`,
+`pred_quality`), its rank and slack, and in `sched_json` the slot the scheduler would
+have picked and why. `run_metrics.pred_critical_path_ms` holds the predicted critical
+path, which is also logged at the start of the run. `orch stats --by prediction` shows
+the median `|log(actual / predicted)|` per profile and type (0.69 means off by 2x) and
+how often the scheduler agreed with first fit. Once that error is small enough, the
+scheduler can be switched on.
 
 ### Cost of CLIs that don't report it
 
