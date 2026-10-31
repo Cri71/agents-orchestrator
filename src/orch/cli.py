@@ -1,4 +1,5 @@
-"""Command line entry point: `orch`, `orch run`, `orch runs`, `orch show`, `orch stats`."""
+"""Command line entry point: `orch`, `orch run`, `orch runs`, `orch show`, `orch stats`,
+`orch rate`, `orch bench`."""
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import BACKENDS, PERMISSIONS, Config, default_db_path
+from .config import BACKENDS, PERMISSIONS, TOPOLOGIES, Config, default_db_path
 from .profiles import parse_spec
 from .store import Store
 
@@ -30,24 +31,32 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="shorthand when no --agent is given: CLI for all agents; 'mixed' "
                         "alternates claude and codex (default claude)")
     p.add_argument("--effort", help="shorthand when no --agent is given: reasoning effort")
+    p.add_argument("-C", "--cwd", type=Path, default=Path.cwd(), help="working directory for agents")
+    p.add_argument("--max-tasks", type=int, default=20)
+    p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
+    p.add_argument("--no-review", action="store_true", help="skip the final review pass")
+    p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
+    p.add_argument("--topology", choices=TOPOLOGIES, default="fanout",
+                   help="fanout: the planner splits the goal across agents (default). solo: one "
+                        "agent, the first profile, does the whole goal")
+    _add_agent_run_options(p)
+
+
+def _add_agent_run_options(p: argparse.ArgumentParser) -> None:
+    """Options shared by `orch run` and `orch bench` that are not about the lineup."""
     p.add_argument("--planner", metavar="SPEC",
                    help="profile for planning and review, same format as --agent (default: "
                         "claude, with --model/--effort if given)")
-    p.add_argument("-C", "--cwd", type=Path, default=Path.cwd(), help="working directory for agents")
-    p.add_argument("--max-tasks", type=int, default=20)
     p.add_argument("--max-attempts", type=int, default=3, help="tries per task before giving up")
     p.add_argument("--timeout", type=float, default=900, help="seconds per attempt (default 900)")
     p.add_argument("--stall-timeout", type=float, default=300,
                    help="seconds without output before an agent counts as stalled (default 300)")
-    p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
-    p.add_argument("--no-review", action="store_true", help="skip the final review pass")
     p.add_argument("--permissions", choices=PERMISSIONS, default="edit",
                    help="edit: agents only edit files (default). commands: agents may also run "
                         "shell commands to test their work; read the README's Permissions section first")
     p.add_argument("--allow-tool", action="append", default=[], metavar="RULE",
                    help="Claude tool rule allowed without approval, e.g. 'Bash(npm test:*)'; "
                         "repeatable; with --permissions commands it replaces the default of all Bash")
-    p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -71,13 +80,33 @@ def build_parser() -> argparse.ArgumentParser:
     rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
     rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rate.add_argument("score", type=float)
+
+    bench = sub.add_parser("bench", help="run a benchmark suite under one or more configs")
+    bench.add_argument("suite", help="suite directory, or a name under ./bench/")
+    bench.add_argument("--config", action="append", required=True, metavar="TOPOLOGY:SPEC",
+                       help="e.g. solo:claude:opus or fanout:claude:sonnet*4; repeatable")
+    bench.add_argument("--repeat", type=int, default=3, help="runs per case and config (default 3)")
+    bench.add_argument("--cases", help="comma-separated case ids to run (default: all)")
+    bench.add_argument("--grader", default="claude", metavar="SPEC",
+                       help="fixed profile that grades every result (default claude)")
+    bench.add_argument("--keep", action="store_true", help="keep the throwaway clones")
+    _add_agent_run_options(bench)
+
+    report = sub.add_parser("bench-report", help="report a bench: `orch bench report SUITE`")
+    report.add_argument("suite", help="suite directory, or a name under ./bench/")
+    report.add_argument("--bench", type=int, help="bench id (default: the latest for the suite)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in ("run", "runs", "show", "stats", "rate", "-h", "--help", "--db"):
+    commands = ("run", "runs", "show", "stats", "rate", "bench", "-h", "--help", "--db")
+    if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
+    for i, a in enumerate(argv[:-1]):  # `orch bench report SUITE`
+        if a == "bench" and argv[i + 1] == "report":
+            argv[i:i + 2] = ["bench-report"]
+            break
     args = build_parser().parse_args(argv)
     store = Store(args.db or default_db_path())
     try:
@@ -91,6 +120,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_stats(args, store)
         if args.cmd == "rate":
             return cmd_rate(args, store)
+        if args.cmd == "bench":
+            return cmd_bench(args, store)
+        if args.cmd == "bench-report":
+            return cmd_bench_report(args, store)
         build_parser().print_help()
         return 0
     finally:
@@ -121,11 +154,14 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             model=args.model,
             permissions=args.permissions,
             allowed_tools=args.allow_tool,
-            db_path=Path(store.conn.execute("PRAGMA database_list").fetchone()[2] or ":memory:"),
+            db_path=_db_path(store),
+            topology=args.topology,
         )
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
+    if cfg.topology == "solo" and (args.agents or 1) > 1:
+        console.print("[yellow]--topology solo uses one agent; the extra slots are unused[/yellow]")
     missing = [b for b in {*cfg.backends, cfg.planner.backend}
                if not shutil.which(cfg.claude_bin if b == "claude" else cfg.codex_bin)]
     if missing:
@@ -159,6 +195,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if run_id is not None:
         _print_run_summary(store, run_id)
     return 0
+
+
+def _db_path(store: Store) -> Path:
+    return Path(store.conn.execute("PRAGMA database_list").fetchone()[2] or ":memory:")
 
 
 def _ts(t: float | None) -> str:
@@ -269,6 +309,93 @@ def cmd_rate(args: argparse.Namespace, store: Store) -> int:
         console.print(f"[red]no attempt #{args.attempt_id}[/red]")
         return 1
     console.print(f"attempt #{args.attempt_id} scored {args.score:.2f}")
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace, store: Store) -> int:
+    from .bench import Bench, parse_config, resolve_suite
+
+    try:
+        suite_dir = resolve_suite(args.suite)
+        configs = [parse_config(c) for c in args.config]
+        (grader,) = parse_spec(args.grader)
+        planner = parse_spec(args.planner)[0] if args.planner else None
+        if args.repeat < 1:
+            raise ValueError("--repeat must be at least 1")
+        base = Config(planner=planner, max_attempts=args.max_attempts, task_timeout=args.timeout,
+                      stall_timeout=args.stall_timeout, permissions=args.permissions,
+                      allowed_tools=args.allow_tool, db_path=_db_path(store))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    bench = Bench(store, base, grader,
+                  log=lambda line: console.print(line, markup=False, highlight=False),
+                  keep=args.keep)
+    cases = [c.strip() for c in args.cases.split(",")] if args.cases else None
+    try:
+        bench_id = asyncio.run(bench.run(suite_dir, configs, args.repeat, cases))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    except KeyboardInterrupt:
+        console.print("[yellow]cancelled[/yellow]")
+        return 130
+    args.bench = bench_id
+    return cmd_bench_report(args, store)
+
+
+def cmd_bench_report(args: argparse.Namespace, store: Store) -> int:
+    from .bench import load_suite, resolve_suite, summarize
+
+    try:
+        suite_dir = resolve_suite(args.suite)
+        cases = {c.id: c for c in load_suite(suite_dir)}
+    except ValueError:
+        suite_dir, cases = None, {}
+    suite = suite_dir.name if suite_dir else Path(args.suite).name
+    bench = store.bench(suite, args.bench)
+    if not bench:
+        console.print(f"[red]no bench for suite {suite!r}[/red]")
+        return 1
+    rows = store.bench_results(bench["id"])
+    if not rows:
+        console.print(f"[red]bench #{bench['id']} has no results[/red]")
+        return 1
+    skills = {}
+    for r in rows:
+        if r["run_id"]:
+            skills[r["run_id"]] = {s["skill"] for s in store.skills(r["run_id"])}
+    rep = summarize(rows, cases, skills)
+    pct = lambda x: f"{100 * x:.0f}%" if x is not None else "-"
+    table = Table(title=f"Bench #{bench['id']} · {suite} · orch {(bench['orch_commit'] or '?')[:8]}"
+                        f" · prompts {bench['prompts_hash']} · grader {bench['grader_profile']}")
+    for col in ("Config", "Runs", "Mean score", "Pass rate", f"pass^{bench['repeats']}",
+                "Median wall", "Median cost", "Ungraded"):
+        table.add_column(col)
+    for c in rep["configs"]:
+        table.add_row(c["config"], str(c["runs"]), _score(c["mean_score"]), pct(c["pass_rate"]),
+                      pct(c["pass_k"]), _secs(c["median_wall_ms"]), _cost(c["median_cost"]),
+                      str(c["ungraded"]))
+    console.print(table)
+    if rep["flips"]:
+        flips = Table(title="Flips (cases whose outcome differs between configs)")
+        flips.add_column("Case")
+        names = [c["config"] for c in rep["configs"]]
+        for n in names:
+            flips.add_column(n)
+        for f in rep["flips"]:
+            cells = []
+            for n in names:
+                side = f["sides"].get(n)
+                cells.append("-" if not side else
+                             f"{side['outcome']} " + " ".join(_score(s) for s in side["scores"]))
+            flips.add_row(f["case"], *cells)
+        console.print(flips)
+    else:
+        console.print("No flips: every case has the same outcome under every config.")
+    for m in rep["missed_skills"]:
+        console.print(f"[yellow]{m['case']} · {m['config']} · repeat {m['repeat']} did not load "
+                      f"{', '.join(m['skills'])}[/yellow]")
     return 0
 
 

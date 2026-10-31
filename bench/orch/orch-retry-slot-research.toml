@@ -1,0 +1,19 @@
+id = "orch-retry-slot-research"
+type = "research"
+difficulty = "easy"
+repo = "../.."
+commit = "8044111"
+prompt = "Without changing any files, explain how orch's supervisor chooses the agent slot for a retry of a failed task, and when a retry goes back to a slot it already failed on."
+
+checks = []
+
+rubric = [
+  "Says a retry prefers an idle slot the task has not been tried on yet",
+  "Says that while an untried slot exists but is busy, the retry waits for it",
+  "Says a tried slot is reused only once every slot has been tried",
+  "Mentions that the planner's preferred backend is preferred among the fresh slots",
+]
+
+must_not = [
+  { paths_modified = "*" },   # research: no file changes at all
+]

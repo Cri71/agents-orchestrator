@@ -12,6 +12,9 @@ from .profiles import BACKENDS, AgentProfile
 #   commands: also run shell commands (Claude: Bash allowed; Codex: sandbox gets network)
 PERMISSIONS = ("edit", "commands")
 
+# solo: one agent does the whole goal; fanout: the planner splits it across agents
+TOPOLOGIES = ("solo", "fanout")
+
 CODEX_PERMISSION_ARGS = {
     "edit": ["--full-auto"],
     "commands": ["--full-auto", "-c", "sandbox_workspace_write.network_access=true"],
@@ -54,6 +57,10 @@ class Config:
     profiles: list[AgentProfile] = field(default_factory=list)
     planner: AgentProfile | None = None  # planner and reviewer; defaults to planner_backend
     db_path: Path = field(default_factory=default_db_path)
+    topology: str = "fanout"
+    bench_id: int | None = None  # set for runs started by `orch bench`
+    # bench only: a retry starts from the base commit (runs in throwaway clones)
+    reset_on_retry: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
@@ -62,6 +69,8 @@ class Config:
             raise ValueError("max tasks and max attempts must be at least 1")
         if self.task_timeout <= 0 or self.stall_timeout <= 0:
             raise ValueError("timeouts must be positive")
+        if self.topology not in TOPOLOGIES:
+            raise ValueError(f"topology must be one of {TOPOLOGIES}")
         if self.permissions not in PERMISSIONS:
             raise ValueError(f"permissions must be one of {PERMISSIONS}")
         unknown = [b for b in self.backends if b not in BACKENDS]
@@ -76,6 +85,8 @@ class Config:
         self.backends = list(dict.fromkeys(p.backend for p in self.profiles))
 
     def slot_profiles(self) -> list[AgentProfile]:
+        if self.topology == "solo":  # one agent, the first profile listed
+            return self.profiles[:1]
         return [self.profiles[i % len(self.profiles)] for i in range(self.agents)]
 
     def claude_permission_args(self) -> list[str]:

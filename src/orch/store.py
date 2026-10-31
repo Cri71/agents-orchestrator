@@ -64,6 +64,39 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
+CREATE TABLE IF NOT EXISTS attempt_skills (
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    skill      TEXT NOT NULL,
+    at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempt_skills ON attempt_skills(attempt_id);
+CREATE TABLE IF NOT EXISTS benches (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    suite          TEXT NOT NULL,
+    orch_commit    TEXT,           -- orch's own git commit
+    prompts_hash   TEXT,           -- hash of src/orch/prompts/*
+    grader_profile TEXT,
+    configs_json   TEXT,           -- the configs compared
+    repeats        INTEGER,
+    created_at     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bench_results (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bench_id    INTEGER NOT NULL REFERENCES benches(id),
+    suite       TEXT NOT NULL,
+    case_id     TEXT NOT NULL,
+    config      TEXT NOT NULL,
+    repeat_no   INTEGER NOT NULL,
+    run_id      INTEGER REFERENCES runs(id),
+    checks_json TEXT,      -- per hidden check: command, passed, exit code
+    rubric_json TEXT,      -- per line: pass, reason
+    rules_json  TEXT,      -- per must_not rule: pass, reason
+    score       REAL,      -- NULL when the grader failed
+    passed      INTEGER,
+    wall_ms     INTEGER,
+    cost_usd    REAL,
+    created_at  REAL NOT NULL
+);
 """
 
 
@@ -80,16 +113,27 @@ class Store:
 
     # columns added after the first release, so older databases get them too
     _ADDED_COLUMNS = {
-        "permission_denials": "INTEGER DEFAULT 0",
-        "model": "TEXT", "model_resolved": "TEXT", "effort": "TEXT", "label": "TEXT",
-        "num_turns": "INTEGER", "score": "REAL", "score_source": "TEXT",
+        "attempts": {
+            "permission_denials": "INTEGER DEFAULT 0",
+            "model": "TEXT", "model_resolved": "TEXT", "effort": "TEXT", "label": "TEXT",
+            "num_turns": "INTEGER", "score": "REAL", "score_source": "TEXT",
+        },
+        "runs": {
+            "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
+            "bench_id": "INTEGER",
+        },
+        "tasks": {
+            "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
+        },
     }
 
     def _migrate(self) -> None:
-        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(attempts)")}
-        for name, decl in self._ADDED_COLUMNS.items():
-            if name not in cols:
-                self._exec(f"ALTER TABLE attempts ADD COLUMN {name} {decl}")
+        for table, added in self._ADDED_COLUMNS.items():
+            cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in added.items():
+                if name not in cols:
+                    self._exec(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        # indexes on added columns go here, after the ALTERs (see the roadmap's schema notes)
         self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
                    "ON attempts(backend, model_resolved, effort)")
 
@@ -101,25 +145,22 @@ class Store:
             return self.conn.execute(sql, params)
 
     # runs
-    def create_run(self, prompt: str, workdir: str, config: dict[str, Any]) -> int:
-        cur = self._exec(
-            "INSERT INTO runs (prompt, status, workdir, config_json, created_at) VALUES (?,?,?,?,?)",
-            (prompt, "planning", workdir, json.dumps(config, default=str), time.time()),
-        )
-        return cur.lastrowid
+    def create_run(self, prompt: str, workdir: str, config: dict[str, Any], **extra: Any) -> int:
+        """`extra` sets further run columns, e.g. topology or base_commit."""
+        fields = {"prompt": prompt, "status": "planning", "workdir": workdir,
+                  "config_json": json.dumps(config, default=str), "created_at": time.time(),
+                  **extra}
+        return self._insert("runs", fields)
 
     def update_run(self, run_id: int, **fields: Any) -> None:
         self._update("runs", run_id, fields)
 
     # tasks
     def create_task(self, run_id: int, key: str, title: str, prompt: str,
-                    depends_on: list[str], preferred: str | None) -> int:
-        cur = self._exec(
-            "INSERT INTO tasks (run_id, key, title, prompt, depends_on, preferred, status) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (run_id, key, title, prompt, json.dumps(depends_on), preferred, "pending"),
-        )
-        return cur.lastrowid
+                    depends_on: list[str], preferred: str | None, **extra: Any) -> int:
+        return self._insert("tasks", {"run_id": run_id, "key": key, "title": title,
+                                      "prompt": prompt, "depends_on": json.dumps(depends_on),
+                                      "preferred": preferred, "status": "pending", **extra})
 
     def update_task(self, task_id: int, **fields: Any) -> None:
         self._update("tasks", task_id, fields)
@@ -146,6 +187,49 @@ class Store:
     def finish_attempt(self, attempt_id: int, **fields: Any) -> None:
         fields.setdefault("finished_at", time.time())
         self._update("attempts", attempt_id, fields)
+
+    def add_skills(self, attempt_id: int, skills: list[tuple[str, float]]) -> None:
+        if skills:
+            with self.conn:
+                self.conn.executemany(
+                    "INSERT INTO attempt_skills (attempt_id, skill, at) VALUES (?,?,?)",
+                    [(attempt_id, name, at) for name, at in skills])
+
+    def skills(self, run_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            """SELECT s.* FROM attempt_skills s JOIN attempts a ON a.id = s.attempt_id
+               WHERE a.run_id = ? ORDER BY s.at""", (run_id,)).fetchall()
+
+    # benches
+    def create_bench(self, **fields: Any) -> int:
+        return self._insert("benches", {"created_at": time.time(), **fields})
+
+    def add_bench_result(self, **fields: Any) -> int:
+        return self._insert("bench_results", {"created_at": time.time(), **fields})
+
+    def bench(self, suite: str, bench_id: int | None = None) -> sqlite3.Row | None:
+        if bench_id is not None:
+            return self.conn.execute("SELECT * FROM benches WHERE id = ? AND suite = ?",
+                                     (bench_id, suite)).fetchone()
+        return self.conn.execute("SELECT * FROM benches WHERE suite = ? ORDER BY id DESC LIMIT 1",
+                                 (suite,)).fetchone()
+
+    def bench_results(self, bench_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM bench_results WHERE bench_id = ? ORDER BY case_id, config, repeat_no",
+            (bench_id,)).fetchall()
+
+    def run_cost(self, run_id: int, exclude_roles: tuple[str, ...] = ()) -> float | None:
+        marks = ",".join("?" * len(exclude_roles)) or "''"
+        return self.conn.execute(
+            f"SELECT SUM(cost_usd) FROM attempts WHERE run_id = ? AND role NOT IN ({marks})",
+            (run_id, *exclude_roles)).fetchone()[0]
+
+    def _insert(self, table: str, fields: dict[str, Any]) -> int:
+        cols = ", ".join(fields)
+        marks = ", ".join("?" * len(fields))
+        return self._exec(f"INSERT INTO {table} ({cols}) VALUES ({marks})",
+                          tuple(fields.values())).lastrowid
 
     def _update(self, table: str, row_id: int, fields: dict[str, Any]) -> None:
         if not fields:

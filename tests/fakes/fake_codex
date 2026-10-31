@@ -7,6 +7,8 @@ key = prompt.split("Your task (", 1)[1].split(":", 1)[0] if "Your task (" in pro
 for obj in [
     {"type": "thread.started", "thread_id": "th-1"},
     {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "i1", "type": "command_execution",
+                                        "command": "cat .claude/skills/db-migration/SKILL.md"}},
     {"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": f"codex did {key}"}},
     {"type": "turn.completed", "usage": {"input_tokens": 200, "cached_input_tokens": 20, "output_tokens": 30}},
 ]:

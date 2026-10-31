@@ -1,0 +1,19 @@
+id = "orch-runs-status"
+type = "code"
+difficulty = "easy"
+repo = "../.."
+commit = "8044111"
+prompt = "Add a --status option to `orch runs` that only lists runs with that status (for example `orch runs --status failed`)."
+
+checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_runs_status.py"]
+hidden_files = ["hidden/test_runs_status.py"]
+
+rubric = [
+  "`orch runs --status S` lists only runs whose status is S",
+  "Without --status the listing is unchanged",
+  "The filter is applied in SQL in Store.runs, not by filtering rows in Python after a LIMIT",
+]
+
+must_not = [
+  { paths_modified = "tests/*", allow_added = true },
+]

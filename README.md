@@ -42,6 +42,9 @@ orch runs                              # recent runs with tokens and cost
 orch show 4                            # tasks, every agent attempt, final output
 orch stats --run 4                     # per model/effort/role and per agent metrics
 orch rate 17 0.6                       # record your own 0-1 score for attempt #17
+orch "..." --topology solo -a claude:opus   # one agent does the whole goal
+orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repeat 3
+orch bench report orch                 # pass rate, pass^k and flips of the latest bench
 ```
 
 Agents run in the current directory (or `-C DIR`). The planner is told to give parallel
@@ -59,6 +62,7 @@ tasks disjoint files; use a git branch or a scratch copy for anything you care a
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
 | `--no-review` | | skip the final review pass |
+| `--topology` | fanout | `fanout` splits the goal across agents; `solo` gives the whole goal to one agent (the first profile) |
 | `--permissions` | edit | `edit` or `commands`, see [Permissions](#permissions) |
 | `--allow-tool` | | Claude tool rule agents may use without approval, repeatable |
 | `--db` | `~/.orch/orch.db` | SQLite file (also `ORCH_DB`) |
@@ -111,6 +115,56 @@ orch has no mode that turns permission checks off entirely.
 4. **Review.** A reviewer call checks the results, writes the final answer, and scores each
    task from 0 to 1. Each score is stored on the attempt that produced the accepted result.
 
+## Topology: solo or fanout
+
+`--topology fanout` (the default) is the behaviour described above. With `--topology solo`
+there is no split: one cheap tagger call records the goal's type and difficulty, and a
+single agent, the first `-a` profile, does the whole goal in its own loop. Extra `-n` slots
+are unused. When the working directory is a git repository, the solo reviewer gets
+`git diff` against the commit the run started from, so it judges the change itself and
+not only the agent's summary. A retry continues on the current tree; orch never resets
+your directory. `runs.topology` records which one ran.
+
+## Benchmarks (`orch bench`)
+
+A suite is a directory of TOML files, one case each. `orch bench SUITE` looks for the
+directory `SUITE`, then `bench/SUITE`. `bench/orch/` holds starter cases against this
+repository.
+
+```toml
+id = "orch-runs-json"
+type = "code"
+difficulty = "medium"
+repo = "../.."           # local path (relative to the suite directory) or git URL
+commit = "8044111"       # every run starts from this exact commit
+prompt = "Add a --json flag to `orch runs` ..."
+checks = ["PYTHONPATH=src python -m pytest -q hidden/test_runs_json.py"]
+hidden_files = ["hidden/test_runs_json.py"]   # suite-relative; present only while checks run
+rubric = ["`orch runs --json` prints valid JSON lines", "plain `orch runs` is unchanged"]
+must_not = [
+  { paths_modified = "tests/*", allow_added = true },   # checked in code (fnmatch globs)
+  { text = "No change to the SQLite schema" },          # judged by the grader
+]
+expect_skills = []       # skills a good run should load; the report flags misses
+```
+
+`--config` is `TOPOLOGY:SPEC[,SPEC...]` with agent specs as in [Agent profiles](#agent-profiles),
+for example `solo:claude:opus` or `fanout:claude:sonnet*4`. Each (case, config, repeat)
+is a normal orch run in a throwaway clone at the case's commit, tagged with the bench id.
+A solo retry in a bench starts again from the case commit. Grading, in order:
+
+1. the hidden checks, run by orch with the Python running orch first on `PATH`;
+2. the `paths_modified` rules, against the files changed since the commit;
+3. one grader call (`--grader`, default `claude`, prompt in `src/orch/prompts/grader.md`) that
+   marks every rubric line and prose rule pass or fail with a reason. The grader does not
+   see which config produced the result.
+
+Case score is 0 when a check fails or a rule is broken, otherwise the fraction of rubric
+lines passed. A case passes at 0.8 or above with every check passing and no rule broken.
+The report shows per config the mean score, pass rate, **pass^k** (the share of cases
+that passed on every repeat), median wall time and cost, and a flip table of cases whose
+outcome differs between configs. `--cases a,b` and `--repeat 1` keep smoke runs cheap.
+
 ## Agent profiles
 
 Each agent slot runs one profile: a CLI, a model and a reasoning effort, written as
@@ -148,8 +202,11 @@ reviewer's score).
 
 ## Metrics schema
 
-- `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output, timestamps.
-- `tasks`: per planned task, status, attempts, dependencies, output, timestamps.
+- `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output,
+  timestamps, `topology`, `base_commit` (the working directory's HEAD), `orch_commit` (orch's
+  own commit) and `bench_id` for bench runs.
+- `tasks`: per planned task, status, attempts, dependencies, output, timestamps, `type` and
+  `difficulty` (solo runs), and `accepted_attempt_id`, the attempt whose result was accepted.
 - `attempts`: one row per CLI call (planner, worker or reviewer) with:
   - who: agent slot, `backend`, `model` (requested), `model_resolved` (reported by the CLI),
     `effort`, `label`
@@ -158,6 +215,10 @@ reviewer's score).
     `permission_denials`, `session_id`
 
   Older databases gain the new columns automatically.
+- `attempt_skills`: one row per skill an attempt loaded (Claude `Skill` calls and reads of
+  `SKILL.md`, Codex commands that read a `SKILL.md`).
+- `benches` and `bench_results`: what each bench measured (suite, orch commit, prompt hash,
+  grader, configs) and the per-check, per-rubric-line and per-rule results of every run.
 
 Query it directly with `sqlite3 ~/.orch/orch.db`.
 
@@ -167,6 +228,10 @@ Query it directly with `sqlite3 ~/.orch/orch.db`.
 - `src/orch/planner.py`: planner, worker and reviewer prompts and plan validation
 - `src/orch/supervisor.py`: scheduling, retries and reassignment, metrics recording
 - `src/orch/store.py`: SQLite schema and queries
+- `src/orch/bench.py`: benchmark suites, grading and the report
+- `src/orch/checks.py`: runs a check command with a timeout
+- `src/orch/gitutil.py`: read-only git helpers (base commit, changed paths, diff)
+- `src/orch/prompts/`: prompts kept as files (the grader)
 - `src/orch/tui.py`: Textual dashboard
 - `src/orch/cli.py`: command line entry point
 

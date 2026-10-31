@@ -1,0 +1,20 @@
+id = "orch-runs-json"
+type = "code"
+difficulty = "medium"
+repo = "../.."        # this repository; relative paths resolve against the suite directory
+commit = "8044111"
+prompt = "Add a --json flag to `orch runs` that prints one JSON object per run, one per line, with at least id, status, cost and created_at."
+
+checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_runs_json.py"]
+hidden_files = ["hidden/test_runs_json.py"]
+
+rubric = [
+  "`orch runs --json` prints valid JSON lines with id, status, cost and created_at",
+  "The plain `orch runs` output is unchanged",
+  "The flag is documented in --help and the README",
+]
+
+must_not = [
+  { paths_modified = "tests/*", allow_added = true },
+  { text = "No change to the SQLite schema" },
+]
