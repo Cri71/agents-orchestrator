@@ -295,9 +295,11 @@ async def test_reviewer_scores_are_stored(cfg, store, monkeypatch):
     sup = Supervisor(cfg, store)
     run_id = await sup.run("build it")
     assert sup.final_output == "All done."
-    scores = {r["task_key"]: (r["score"], r["score_source"])
+    reviewer_id = [r for r in store.attempts(run_id) if r["role"] == "reviewer"][0]["id"]
+    scores = {r["task_key"]: (r["reviewer_score"], r["reviewer_attempt_id"], r["human_score"])
               for r in store.attempts(run_id) if r["role"] == "worker"}
-    assert scores == {"t1": (0.8, "reviewer"), "t2": (1.0, "reviewer"), "t3": (1.0, "reviewer")}
+    assert scores == {"t1": (0.8, reviewer_id, None), "t2": (1.0, reviewer_id, None),
+                      "t3": (1.0, reviewer_id, None)}
     assert [r["avg_score"] for r in store.profile_stats(run_id) if r["role"] == "worker"] == \
         [pytest.approx((0.8 + 1 + 1) / 3)]
 

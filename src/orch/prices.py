@@ -1,0 +1,46 @@
+"""Estimate cost from tokens with a price table, for CLIs that don't report cost."""
+
+from __future__ import annotations
+
+import os
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+SHIPPED = Path(__file__).parent / "prices.toml"
+
+
+def user_prices_path() -> Path:
+    if env := os.environ.get("ORCH_PRICES"):
+        return Path(env).expanduser()
+    return Path.home() / ".orch" / "prices.toml"
+
+
+@lru_cache(maxsize=None)
+def load_prices(user_path: Path | None = None) -> dict[str, dict[str, float]]:
+    table = tomllib.loads(SHIPPED.read_text())
+    path = user_path or user_prices_path()
+    if path.is_file():
+        table.update(tomllib.loads(path.read_text()))
+    return table
+
+
+def estimate_cost(backend: str, model: str | None, input_tokens: int, output_tokens: int,
+                  cache_read: int, cache_write: int,
+                  prices: dict[str, dict[str, float]] | None = None) -> float | None:
+    """USD for one call, or None when the model is not in the table.
+
+    Codex reports cached input as part of input_tokens, so it is subtracted there."""
+    price = (prices if prices is not None else load_prices()).get(model or "")
+    if not price:
+        return None
+    fresh_input = input_tokens - cache_read if backend == "codex" else input_tokens
+    return (max(fresh_input, 0) * price.get("input", 0)
+            + output_tokens * price.get("output", 0)
+            + cache_read * price.get("cache_read", 0)
+            + cache_write * price.get("cache_write", 0)) / 1e6

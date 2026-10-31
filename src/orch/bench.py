@@ -8,9 +8,7 @@ code can check, then one grader call for the rubric and the prose rules."""
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import json
-import re
 import shutil
 import statistics
 import sys
@@ -18,14 +16,15 @@ import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from string import Template
 from typing import Callable
 
 from . import gitutil
 from .agents import make_backend, run_agent
 from .checks import run_check
 from .config import TOPOLOGIES, Config
+from .modes import MODES
 from .profiles import AgentProfile, parse_spec
+from .prompt_files import prompts_hash, render
 from .store import Store
 from .supervisor import Supervisor
 
@@ -34,7 +33,6 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
-PROMPTS_DIR = Path(__file__).parent / "prompts"
 # a case passes when every hidden check passes, no must_not rule is broken and at least
 # this fraction of the rubric lines pass
 PASS_THRESHOLD = 0.8
@@ -96,35 +94,28 @@ class BenchConfig:
     name: str
     topology: str
     profiles: list[AgentProfile]
+    mode: str | None = None  # None: the bench's base mode
 
 
 def parse_config(text: str) -> BenchConfig:
-    """`topology:spec[,spec...]`, e.g. `solo:claude:opus` or `fanout:claude:sonnet*4`."""
-    topology, _, specs = text.partition(":")
+    """`topology[@mode]:spec[,spec...]`, e.g. `solo:claude:opus`, `fanout:claude:sonnet*4`
+    or `fanout@low:claude*3`."""
+    head, _, specs = text.partition(":")
+    topology, _, mode = head.partition("@")
     if topology not in TOPOLOGIES:
         raise ValueError(f"config {text!r} must start with one of {TOPOLOGIES}")
+    if mode and mode not in MODES:
+        raise ValueError(f"config {text!r}: mode must be one of {tuple(MODES)}")
     profiles = [p for spec in (specs or "claude").split(",") for p in parse_spec(spec)]
-    if topology == "fanout" and len(profiles) > 10:
+    if topology != "solo" and len(profiles) > 10:
         raise ValueError(f"config {text!r} has more than 10 agents")
-    return BenchConfig(text, topology, profiles)
-
-
-def prompts_hash() -> str:
-    h = hashlib.sha256()
-    for p in sorted(PROMPTS_DIR.glob("*")):
-        h.update(p.name.encode() + b"\0" + p.read_bytes())
-    return h.hexdigest()[:16]
-
-
-def load_prompt(name: str) -> Template:
-    text = (PROMPTS_DIR / f"{name}.md").read_text()
-    return Template(re.sub(r"\A<!--.*?-->\s*", "", text, flags=re.S))
+    return BenchConfig(text, topology, profiles, mode or None)
 
 
 def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
     lines = lambda prefix, items: "\n".join(f"{prefix}{i}: {t}" for i, t in enumerate(items, 1))
-    return load_prompt("grader").substitute(
-        goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
+    return render(
+        "grader", goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
         diff=diff or "(no changes)")
 
 
@@ -207,14 +198,17 @@ class Bench:
             gitutil.git(tmp, "clone", "--quiet", case.repo_source(), str(clone))
             gitutil.git(clone, "checkout", "--quiet", case.commit)
             cfg = replace(self.base, profiles=list(conf.profiles), topology=conf.topology,
+                          mode=conf.mode or self.base.mode, profiles_explicit=True,
                           agents=1 if conf.topology == "solo" else len(conf.profiles),
                           cwd=clone, bench_id=bench_id,
-                          reset_on_retry=conf.topology == "solo")
+                          reset_on_retry=True)  # applied only to solo runs in a shared tree
             sup = Supervisor(cfg, self.store, log=lambda line: self.log(f"  {line}"))
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
-            grade = await self.grade(case, clone, run_id)
             run = self.store.run(run_id)
+            if run["result_branch"]:  # worktree mode: the result is on a branch
+                gitutil.git(clone, "checkout", "-q", run["result_branch"])
+            grade = await self.grade(case, clone, run_id)
             score, passed = grade["score"], grade["passed"]
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}: score "
                      f"{'-' if score is None else f'{score:.2f}'}, "
