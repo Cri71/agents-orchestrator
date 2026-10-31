@@ -173,7 +173,9 @@ def test_permission_flags_default_to_edit_only():
     assert ClaudeBackend(cfg).command("p", CLAUDE)[-2:] == ["--permission-mode", "acceptEdits"]
     assert not any("allowedTools" in a for a in ClaudeBackend(cfg).command("p", CLAUDE))
     codex = CodexBackend(cfg).command("p", CODEX)
-    assert "--full-auto" in codex and not any("network_access" in a for a in codex)
+    assert codex[codex.index("--sandbox") + 1] == "workspace-write"
+    assert "--full-auto" not in codex  # rejected by codex-cli 0.162+
+    assert not any("network_access" in a for a in codex)
     assert not any("dangerously" in a for a in ClaudeBackend(cfg).command("p", CLAUDE) + codex)
 
 

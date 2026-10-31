@@ -16,8 +16,11 @@ PERMISSIONS = ("edit", "commands")
 TOPOLOGIES = ("solo", "fanout")
 
 CODEX_PERMISSION_ARGS = {
-    "edit": ["--full-auto"],
-    "commands": ["--full-auto", "-c", "sandbox_workspace_write.network_access=true"],
+    # workspace-write: Codex edits the working directory, commands run sandboxed.
+    # codex-cli 0.162 rejects `--full-auto`, the old alias for this sandbox.
+    "edit": ["--sandbox", "workspace-write"],
+    "commands": ["--sandbox", "workspace-write",
+                 "-c", "sandbox_workspace_write.network_access=true"],
 }
 
 

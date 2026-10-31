@@ -77,7 +77,7 @@ would ask about is refused instead. `--permissions` decides what agents may do u
 
 | Mode | Claude Code | Codex |
 | --- | --- | --- |
-| `edit` (default) | `--permission-mode acceptEdits`: edits files in the working directory; shell commands are refused | `--full-auto`: workspace-write sandbox, no network |
+| `edit` (default) | `--permission-mode acceptEdits`: edits files in the working directory; shell commands are refused | `--sandbox workspace-write`: edits in the working directory, commands sandboxed, no network |
 | `commands` | adds `--allowedTools=Bash`: may run any shell command | adds `sandbox_workspace_write.network_access=true`: commands in the sandbox may use the network |
 
 In `edit` mode agents can't run `node`, `python`, test runners or a headless browser, so
