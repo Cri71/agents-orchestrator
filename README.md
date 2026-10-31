@@ -47,6 +47,8 @@ orch rework 17 --note "redone in #9"   # mark an accepted result as needing rewo
 orch "..." --check "pytest -q"         # run and record a check after each attempt and at the end
 orch stats --by type                   # quality, cost and time per task type, difficulty and model
 orch stats --by prediction             # how far predicted time and tokens were from actual
+orch stats --by mode                   # runs compared by --mode
+orch "..." --mode low --max-cost 2     # cheap models where there is slack, stay under $2
 orch "..." --topology solo -a claude:opus   # one agent does the whole goal
 orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repeat 3
 orch bench report orch                 # pass rate, pass^k and flips of the latest bench
@@ -64,7 +66,11 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `-b, --backend` | claude | without `--agent`: `claude`, `codex` or `mixed` for all workers |
 | `--model`, `--effort` | CLI default | without `--agent`: model and reasoning effort for all agents |
 | `--planner` | claude | profile used for planning and review |
-| `--max-attempts` | 3 | tries per task before it is marked failed |
+| `--max-attempts` | by mode (2 low, 3 otherwise) | tries per task before it is marked failed |
+| `--mode` | medium | `low`, `medium` or `high`: how the run trades cost against time and quality, see [Run modes](#run-modes) |
+| `--require-checks` | on in high mode | a failed `--check` after an attempt fails the attempt, which is retried with the check output |
+| `--max-cost` | | USD budget; when the predicted total would exceed it, tasks get the cheapest slot |
+| `--scheduler` | live | `live`: the critical-path scheduler dispatches fanout runs; `shadow`: first fit, the scheduler's choice only recorded |
 | `--timeout` | 900 | seconds per attempt |
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
@@ -225,7 +231,7 @@ must_not = [
 expect_skills = []       # skills a good run should load; the report flags misses
 ```
 
-`--config` is `TOPOLOGY:SPEC[,SPEC...]` with agent specs as in [Agent profiles](#agent-profiles),
+`--config` is `TOPOLOGY[@MODE]:SPEC[,SPEC...]` with agent specs as in [Agent profiles](#agent-profiles),
 for example `solo:claude:opus` or `fanout:claude:sonnet*4`. Each (case, config, repeat)
 is a normal orch run in a throwaway clone at the case's commit, tagged with the bench id.
 A solo retry in a bench starts again from the case commit. Grading, in order:
@@ -294,14 +300,32 @@ than 5 tasks is blended with the profile's numbers at that difficulty, weighted 
 With no history it falls back to priors (2, 6 or 15 minutes by difficulty, scaled by
 effort, quality 0.75).
 
-For now the scheduler runs **in shadow**: dispatch is still first fit, but each worker
-attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`, `pred_cost`,
-`pred_quality`), its rank and slack, and in `sched_json` the slot the scheduler would
-have picked and why. `run_metrics.pred_critical_path_ms` holds the predicted critical
-path, which is also logged at the start of the run. `orch stats --by prediction` shows
-the median `|log(actual / predicted)|` per profile and type (0.69 means off by 2x) and
-how often the scheduler agreed with first fit. Once that error is small enough, the
-scheduler can be switched on.
+Each worker attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`,
+`pred_cost`, `pred_quality`), its rank and slack, and in `sched_json` the scheduler's
+choice, the runner-up and why. `run_metrics.pred_critical_path_ms` holds the predicted
+critical path, also logged at the start of the run. `orch stats --by prediction` shows
+the median `|log(actual / predicted)|` per profile and type (0.69 means off by 2x) and how
+often the scheduler agreed with the slot that was used.
+
+### Scheduling
+
+For fanout runs the scheduler (`--scheduler live`, the default) decides who runs what.
+Every time a slot frees up or a task becomes ready it:
+
+1. ranks unfinished tasks by their best expected duration (including retries) plus the
+   largest rank among the tasks that depend on them, so tasks on or near the critical
+   path come first;
+2. gives each task its slack: how much later it could finish without making the run longer;
+3. scores each idle slot the task has not failed on, among those whose predicted quality
+   meets the mode's target, as `expected cost + λ × minutes added to the critical path`
+   (zero when the slack absorbs it). Fast profiles land on the critical path and cheap ones
+   on tasks with slack. The planner's `agent` hint is a 5% bonus;
+4. may hold a critical-path task back for a busy, better slot that frees up sooner than
+   the time the task would lose on an idle one (not in `low` mode);
+5. with `--max-cost`, gives a task the cheapest slot when the predicted total would exceed
+   the budget, and logs the downgrade.
+
+`--scheduler shadow` keeps first-fit dispatch and only records the choice.
 
 ### Cost of CLIs that don't report it
 
@@ -320,6 +344,29 @@ The estimate is stored in `cost_usd` with `cost_source = 'estimated'`. A model m
 the table leaves the cost NULL and reports say "unknown" rather than counting it as zero.
 The model is the one the CLI reported, else the one passed with `-a`; with neither, the
 cost is unknown.
+
+## Run modes
+
+`--mode` is a named budget (`src/orch/modes.py`). It changes how orch spends, not what is
+asked. Explicit flags win, and `runs.config_json` stores the resolved values.
+
+| | `low` | `medium` (default) | `high` |
+| --- | --- | --- | --- |
+| Quality target (predicted) | 0.70 | 0.80 | 0.90 |
+| λ, dollars per minute of critical path | 0.2 | 1 | 5 |
+| Max attempts | 2 | 3 | 3 |
+| Reviewer | cheapest profile | the planner profile | strongest profile |
+| Checks after each attempt | final only | yes | yes, `--require-checks` |
+| Hold back for a better busy slot | no | yes | yes |
+
+Without `-a`, a solo run's profile is the mode's pick of the lineup: `low` the cheapest
+that meets the target, `medium` the best predicted quality per dollar, `high` the best
+predicted quality. With `--planner`, that profile also reviews. The `auto` collapse rule
+uses the predictions, not the priors, once there is history.
+
+`orch stats --by mode` compares everyday runs by mode. Different prompts make that a
+rough view, so compare modes on a bench: `orch bench orch --config fanout@low:claude*3
+--config fanout@high:claude*3`.
 
 ## Metrics schema
 

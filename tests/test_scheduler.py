@@ -146,6 +146,7 @@ def test_log_error():
 
 
 async def test_shadow_predictions_are_stored(cfg, store, monkeypatch, capsys):
+    cfg.scheduler = "shadow"
     sup = Supervisor(cfg, store)
     run_id = await sup.run("build it")
     workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
@@ -171,3 +172,141 @@ async def test_shadow_predictions_are_stored(cfg, store, monkeypatch, capsys):
     monkeypatch.setattr(orch.cli, "console", Console(width=300))
     assert main(["--db", str(cfg.db_path), "stats", "--by", "prediction"]) == 0
     assert "Predicted vs actual" in capsys.readouterr().out
+
+
+# phase 4b: modes and live scheduling
+def plan(*tasks):
+    return json.dumps({"tasks": [{"id": k, "title": k, "prompt": f"do {k}", "depends_on": d}
+                                 for k, d in tasks]})
+
+
+@pytest.fixture
+def history(store):
+    """Untagged tasks, as the fake planner makes them: fast is pricey, cheap is slow."""
+    add_history(store, FAST, None, None, 5, 60_000, 1.0, quality=0.95)
+    add_history(store, CHEAP, None, None, 5, 600_000, 0.1, quality=0.9)
+
+
+async def test_live_scheduler_puts_fast_on_the_critical_path(cfg, store, history, monkeypatch):
+    chain = [("c1", [])] + [(f"c{i}", [f"c{i - 1}"]) for i in range(2, 13)]
+    monkeypatch.setenv("FAKE_PLAN", plan(("side", []), *chain))
+    cfg.profiles, cfg.agents = [CHEAP, FAST], 2  # first fit would give c1 the cheap agent-1
+    run_id = await Supervisor(cfg, store).run("x")
+    by_task = {a["task_key"]: a for a in store.attempts(run_id) if a["role"] == "worker"}
+    assert by_task["c1"]["model"] == "fast" and by_task["side"]["model"] == "cheap"
+    sched = json.loads(by_task["c1"]["sched_json"])
+    assert sched["mode"] == "live" and "critical path" in sched["reason"]
+    assert by_task["side"]["slack_ms"] > 0 and by_task["c1"]["slack_ms"] == 0
+    run = store.run(run_id)
+    assert run["mode"] == "medium"
+    assert json.loads(run["config_json"])["resolved"]["max_attempts"] == 3
+
+
+@pytest.mark.parametrize("mode, model", [("low", "cheap"), ("medium", "cheap"), ("high", "fast")])
+async def test_mode_picks_the_solo_profile(cfg, store, history, mode, model, monkeypatch):
+    monkeypatch.setenv("FAKE_TAGS", "{}")  # untagged, like the history
+    cfg.topology, cfg.mode, cfg.profiles = "solo", mode, [FAST, CHEAP]
+    run_id = await Supervisor(cfg, store).run("x")
+    (w,) = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert w["model"] == model
+
+
+async def test_explicit_lineup_is_not_overridden(cfg, store, history):
+    cfg.topology, cfg.mode, cfg.profiles, cfg.profiles_explicit = "solo", "low", [FAST, CHEAP], True
+    run_id = await Supervisor(cfg, store).run("x")
+    assert [a["model"] for a in store.attempts(run_id) if a["role"] == "worker"] == ["fast"]
+
+
+@pytest.mark.parametrize("mode, model", [("low", "cheap"), ("medium", None), ("high", "fast")])
+async def test_mode_picks_the_reviewer(cfg, store, history, mode, model):
+    cfg.mode, cfg.profiles, cfg.agents = mode, [FAST, CHEAP], 2
+    run_id = await Supervisor(cfg, store).run("x")
+    (r,) = [a for a in store.attempts(run_id) if a["role"] == "reviewer"]
+    assert r["model"] == model  # medium keeps the planner profile (default model)
+    cfg.reviewer = AgentProfile("claude", "picked")
+    run_id = await Supervisor(cfg, store).run("x")
+    assert [a["model"] for a in store.attempts(run_id) if a["role"] == "reviewer"] == ["picked"]
+
+
+async def test_require_checks_fails_and_retries_the_attempt(cfg, store, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAN", plan(("t1", [])))
+    marker = tmp_path / "second-time"
+    cfg.checks = [f"test -e {marker} || (touch {marker}; echo first run fails; exit 3)"]
+    cfg.require_checks = True
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("x")
+    assert sup.phase == "done"
+    rows = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert [(a["status"], a["retry_reason"]) for a in rows] == [("check_failed", "check_failed"),
+                                                               ("ok", None)]
+    assert store.tasks(run_id)[0]["accepted_attempt_id"] == rows[1]["id"]
+    retry_prompt = (tmp_path / "prompt-t1.txt").read_text()
+    assert "check `test -e" in retry_prompt and "first run fails" in retry_prompt
+
+
+async def test_require_checks_ignores_failures_while_others_run(cfg, store, tmp_path):
+    cfg.checks, cfg.require_checks = ["exit 1"], True  # shared dir, t1 and t2 run together
+    run_id = await Supervisor(cfg, store).run("x")
+    statuses = {a["task_key"]: a["status"] for a in store.attempts(run_id)
+                if a["role"] == "worker" and a["task_key"] in ("t1", "t2")}
+    concurrent = {c["attempt_id"]: c["concurrent_attempts"] for c in store.checks(run_id)}
+    for a in store.attempts(run_id):
+        if a["task_key"] in ("t1", "t2") and concurrent.get(a["id"]):
+            assert a["status"] == "ok"
+    assert "ok" in statuses.values()
+
+
+async def test_low_mode_defaults(cfg, store, monkeypatch):
+    cfg.mode, cfg.checks = "low", ["true"]
+    monkeypatch.setenv("FAKE_FAIL_ALWAYS", "t1")
+    run_id = await Supervisor(cfg, store).run("x")
+    assert len([a for a in store.attempts(run_id) if a["task_key"] == "t1"]) == 2
+    assert all(c["attempt_id"] is None for c in store.checks(run_id))  # final checks only
+    assert Supervisor(cfg, store).cfg.resolved()["require_checks"] is False
+    cfg.mode = "high"
+    assert cfg.resolved()["require_checks"] is True and cfg.attempts_limit() == 3
+    cfg.max_attempts = 5
+    assert cfg.attempts_limit() == 5
+
+
+async def test_budget_downgrade_is_logged(cfg, store, history, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAN", plan(("a", []), ("b", ["a"])))
+    cfg.profiles, cfg.agents, cfg.mode, cfg.max_cost = [FAST, CHEAP], 2, "high", 0.5
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("x")
+    assert any("budget: predicted total" in line for line in sup.logs)
+    assert {a["model"] for a in store.attempts(run_id) if a["role"] == "worker"} == {"cheap"}
+
+
+def test_collapse_rule_uses_predicted_minutes():
+    from orch.planner import PlannedTask
+    from orch.topology import decide
+
+    tasks = [PlannedTask(k, k, k, difficulty="medium") for k in ("a", "b")]
+    assert decide("g", tasks)[0] == "fanout"  # priors: 6 + 6 over 6
+    lopsided = {"a": 30.0, "b": 1.0}
+    topology, reason, _ = decide("g", tasks, lambda t: lopsided[t.key])
+    assert topology == "solo" and "max parallelism 1.03" in reason
+
+
+def test_bench_config_mode_and_stats_by_mode(cfg, tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+
+    import orch.cli
+    from orch.bench import parse_config
+    from orch.cli import main
+
+    c = parse_config("fanout@high:claude*2")
+    assert (c.topology, c.mode, len(c.profiles)) == ("fanout", "high", 2)
+    assert parse_config("solo:claude").mode is None
+    with pytest.raises(ValueError, match="mode"):
+        parse_config("solo@turbo:claude")
+    monkeypatch.setattr(orch.cli, "console", Console(width=300))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    db = str(tmp_path / "m.db")
+    for mode in ("low", "high"):
+        assert main(["--db", db, "run", "x", "--no-tui", "-C", str(tmp_path), "-n", "2",
+                     "--mode", mode]) == 0
+    assert main(["--db", db, "stats", "--by", "mode"]) == 0
+    out = capsys.readouterr().out
+    assert "By run mode" in out and "low" in out and "high" in out

@@ -16,7 +16,6 @@ from .agents import AgentResult, make_backend, run_agent
 from .checks import CheckResult, run_check
 from .config import Config
 from .metrics import finish_run_metrics
-from .modes import DEFAULT_MODE, MODES
 from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
                       worker_prompt)
@@ -24,7 +23,7 @@ from .prices import estimate_cost
 from .scheduler import Predictor, Scheduler, SlotView, TaskView
 from .profiles import AgentProfile
 from .store import Store
-from .topology import decide
+from .topology import decide, prior_minutes
 from .workspace import Workspace, repo_root
 
 
@@ -102,6 +101,8 @@ class Supervisor:
         self.topology = cfg.topology  # auto resolves to solo or fanout after planning
         self.sched: Scheduler | None = None
         self.pred_critical_path_ms: int | None = None
+        self._held: set[str] = set()  # tasks whose hold-back was logged
+        self._downgraded: set[str] = set()  # tasks the budget forced to a cheaper slot
 
     # logging
     def log(self, msg: str) -> None:
@@ -115,6 +116,7 @@ class Supervisor:
         self.goal = goal
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
+        cfg_dict["resolved"] = self.cfg.resolved()
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
         self.run_id = self.store.create_run(
@@ -122,7 +124,7 @@ class Supervisor:
             topology=None if self.topology == "auto" else self.topology,
             topology_reason=None if self.topology == "auto" else "explicit",
             base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
-            bench_id=self.cfg.bench_id, workspace=workspace)
+            bench_id=self.cfg.bench_id, workspace=workspace, mode=self.cfg.mode)
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
         self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
                  f"{self.cfg.cwd}: {lineup}")
@@ -131,12 +133,13 @@ class Supervisor:
                 self._setup_workspace()
             self._set_phase("planning")
             plan = await (self._tag_solo() if self.topology == "solo" else self._plan())
+            self._start_scheduler()
             if self.topology == "auto":
-                self.topology, reason, plan = decide(self.goal, plan)
-                if self.topology == "solo":
-                    self.slots = self.slots[:1]  # one agent, the first profile
+                self.topology, reason, plan = decide(self.goal, plan, self._predicted_minutes)
                 self.store.update_run(self.run_id, topology=self.topology, topology_reason=reason)
                 self.log(f"topology {reason}")
+            if self.topology == "solo":
+                self._solo_slot(plan[0])
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
@@ -146,7 +149,7 @@ class Supervisor:
                                              if t.merged_from else None)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
             self.log(f"plan ready: {len(plan)} task(s)")
-            self._start_scheduler()
+            self._log_critical_path()
             self._set_phase("running")
             await self._execute()
             if self.cfg.checks:
@@ -207,17 +210,55 @@ class Supervisor:
         self.log("falling back to a single task with the whole goal")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal)]
 
-    # predictions (shadow: computed and stored, dispatch stays first fit)
+    # predictions and scheduling
+    @property
+    def live(self) -> bool:
+        """The scheduler dispatches only fanout runs; solo has one task."""
+        return self.sched is not None and self.cfg.scheduler == "live" and self.topology == "fanout"
+
     def _start_scheduler(self) -> None:
         try:
             self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id),
-                                   MODES[DEFAULT_MODE], [s.profile for s in self.slots])
-            cp, chain = self.sched.critical_path(self._task_views(), time.time())
-            self.pred_critical_path_ms = int(cp)
-            self.log(f"predicted critical path {cp / 60000:.1f} min through {' → '.join(chain)}")
+                                   self.cfg.params, [s.profile for s in self.slots])
         except Exception as exc:  # noqa: BLE001 - predictions must never fail a run
             self.sched = None
             self.log(f"predictions unavailable: {exc}")
+
+    def _log_critical_path(self) -> None:
+        if not self.sched:
+            return
+        cp, chain = self.sched.critical_path(self._task_views(), time.time())
+        self.pred_critical_path_ms = int(cp)
+        self.log(f"predicted critical path {cp / 60000:.1f} min through {' → '.join(chain)}")
+
+    def _predicted_minutes(self, t: PlannedTask) -> float:
+        view = TaskView(t.key, t.depends_on, t.type, t.difficulty, "pending")
+        return self.sched.best_ms(view) / 60000 if self.sched else prior_minutes(t)
+
+    def _solo_slot(self, task: PlannedTask) -> None:
+        """One agent: the first -a profile, or without -a the mode's pick of the lineup."""
+        profile = self.slots[0].profile
+        if not self.cfg.profiles_explicit and self.sched and len(set(self.cfg.profiles)) > 1:
+            view = TaskView(task.key, [], task.type, task.difficulty, "pending")
+            profile = self.sched.pick_solo(view, self.cfg.profiles)
+            self.log(f"{self.cfg.mode} mode picked {profile.label()} for the solo run")
+        self.slots = [SlotState("agent-1", profile)]
+        if self.sched:
+            self.sched.profiles = [profile]
+
+    def _reviewer_profile(self) -> AgentProfile:
+        """--planner (or an explicit reviewer) wins; otherwise the mode's tier among the
+        lineup and the planner, judged from each profile's history."""
+        tier = self.cfg.params["reviewer"]
+        if self.cfg.reviewer or tier == "planner" or not self.sched:
+            return self.cfg.reviewer or self.cfg.planner
+        pool = list(dict.fromkeys([self.cfg.planner, *self.cfg.profiles]))
+        known = [(p, *self.sched.pred.profile_summary(p)) for p in pool]
+        if tier == "cheapest":
+            costed = [k for k in known if k[1] is not None]
+            return min(costed, key=lambda k: k[1])[0] if costed else self.cfg.planner
+        rated = [k for k in known if k[2] is not None]
+        return max(rated, key=lambda k: k[2])[0] if rated else self.cfg.planner
 
     def _task_views(self) -> dict[str, TaskView]:
         slots = {s.name: s for s in self.slots}
@@ -232,26 +273,43 @@ class Supervisor:
                          (s.started + s.pred_ms / 1000) if s.started and s.pred_ms else None)
                 for s in self.slots]
 
-    def _shadow(self, task: TaskState, slot: SlotState) -> None:
-        """Record what the scheduler predicts for the chosen slot and what it would pick."""
+    def _pick_slot(self, task: TaskState) -> SlotState | None:
+        """Live: the scheduler's choice (None = wait). Otherwise first fit, with the
+        scheduler's choice recorded next to it (shadow)."""
         if not self.sched:
-            return
+            return self._free_slot(task)
         try:
             now = time.time()
             views = self._task_views()
             choice = self.sched.choose(views[task.key], self._slot_views(), task.tried_agents,
-                                       views, now)
-            p = self.sched.predict(views[task.key], slot.profile)
-            task.sched = {
-                "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
-                "pred_cost": p.cost, "pred_quality": p.quality, "rank_ms": choice.rank_ms,
-                "slack_ms": choice.slack_ms,
-                "sched_json": json.dumps({"mode": "shadow", "dispatched": slot.name,
-                                          **choice.sched_json()})}
-            slot.pred_ms = p.ms
-        except Exception as exc:  # noqa: BLE001
-            self.log(f"prediction failed for {task.key}: {exc}")
-            task.sched = None
+                                       views, now, spent=self.cost, max_cost=self.cfg.max_cost)
+        except Exception as exc:  # noqa: BLE001 - fall back to first fit
+            self.log(f"scheduler failed for {task.key}: {exc}; first fit")
+            return self._free_slot(task)
+        by_name = {s.name: s for s in self.slots}
+        if self.live:
+            if choice.slot is None:
+                if choice.reason.startswith("hold back") and task.key not in self._held:
+                    self._held.add(task.key)
+                    self.log(f"{task.key}: {choice.reason}")
+                return None
+            slot = by_name[choice.slot]
+            if choice.reason.startswith("budget") and task.key not in self._downgraded:
+                self._downgraded.add(task.key)
+                self.log(f"{task.key}: {choice.reason}")
+        else:
+            slot = self._free_slot(task)
+            if slot is None:
+                return None
+        p = self.sched.predict(views[task.key], slot.profile)
+        task.sched = {
+            "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
+            "pred_cost": p.cost, "pred_quality": p.quality, "rank_ms": choice.rank_ms,
+            "slack_ms": choice.slack_ms,
+            "sched_json": json.dumps({"mode": "live" if self.live else "shadow",
+                                      "dispatched": slot.name, **choice.sched_json()})}
+        slot.pred_ms = p.ms
+        return slot
 
     @staticmethod
     def workspace_mode(cfg: Config) -> str:
@@ -301,6 +359,10 @@ class Supervisor:
             + ("" if c.passed else f"\n  {c.output_tail[-500:].strip()}")
             for c in self.final_checks) or None
         self.special.name = "reviewer"
+        reviewer = self._reviewer_profile()
+        if reviewer != self.special.profile:
+            self.special.profile, self.special.model_resolved = reviewer, None
+            self.log(f"reviewer: {reviewer.label()} ({self.cfg.mode} mode)")
         worktree, cwd = None, None
         if self.ws:
             worktree = {"branch": self.ws.branch, "base": self.base_commit,
@@ -339,10 +401,13 @@ class Supervisor:
             self.final_checks.append(r)
             self.log(f"final check `{cmd}`: {'passed' if r.passed else 'FAILED'}")
 
-    async def _attempt_checks(self, task: TaskState, slot: SlotState, cwd: Path) -> None:
-        """Record-only checks after a successful attempt. In a shared directory another
-        agent may be mid-edit, so the number of other running attempts is stored too; in a
-        worktree nobody else can touch the files."""
+    async def _attempt_checks(self, task: TaskState, slot: SlotState,
+                              cwd: Path) -> CheckResult | None:
+        """Checks after a successful attempt. In a shared directory another agent may be
+        mid-edit, so the number of other running attempts is stored too; in a worktree
+        nobody else can touch the files. With --require-checks, returns the first failed
+        check that can only be this attempt's (worktree, or nobody else running)."""
+        failed = None
         attempt_id = slot.attempt_id
         slot.status, slot.task_key, slot.started = "busy", f"{task.key} checks", time.time()
         try:
@@ -351,11 +416,26 @@ class Supervisor:
                               sum(s.status == "busy" for s in self.slots if s is not slot))
                 r = await run_check(cmd, cwd, self.cfg.task_timeout)
                 self.store.add_check(self.run_id, attempt_id, r, concurrent)
-                if not r.passed:
+                if r.passed:
+                    continue
+                if self.cfg.checks_required() and concurrent == 0 and failed is None:
+                    failed = r
+                else:
                     self.log(f"{task.key}: check `{cmd}` failed (recorded only"
                              f"{f', {concurrent} other agent(s) running' if concurrent else ''})")
         finally:
             slot.status, slot.task_key, slot.started = "idle", None, None
+        return failed
+
+    def _check_failed(self, task: TaskState, attempt_id: int, res: AgentResult,
+                      check: CheckResult) -> AgentResult:
+        """--require-checks: the attempt fails and the retry gets the check output."""
+        task.ok_attempt_id = None
+        self.store.update_attempt(attempt_id, status="check_failed", retry_reason="check_failed")
+        error = (f"check `{check.command}` failed (exit {check.exit_code}):\n"
+                 f"{check.output_tail[-1500:].strip()}")
+        self.log(f"{task.key}: check `{check.command}` failed; the attempt counts as failed")
+        return replace(res, status="check_failed", error=error)
 
     # scheduling
     async def _execute(self) -> None:
@@ -363,20 +443,25 @@ class Supervisor:
         try:
             while True:
                 self._skip_blocked()
-                for task in self._ready():
+                ready = self._ready()
+                for task in ready:
                     if task.ready_at is None:
                         task.ready_at = time.time()
+                if self.live:  # highest rank (most work behind it) first
+                    ranks = self.sched.ranks(self._task_views(), time.time())
+                    ready.sort(key=lambda t: -ranks.get(t.key, 0.0))
+                for task in ready:
                     if self._overlaps_running(task):
                         continue
-                    slot = self._free_slot(task)
+                    slot = self._pick_slot(task)
                     if slot is None:
                         continue
-                    self._shadow(task, slot)
                     slot.status = "busy"  # reserve now; the coroutine starts later
                     task.status = "running"
                     running[asyncio.create_task(self._work(task, slot))] = (task, slot)
                 if not running:
                     break
+                # a held-back task is reconsidered when something finishes
                 done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
                 for fut in done:
                     task, slot = running.pop(fut)
@@ -457,8 +542,10 @@ class Supervisor:
                 task.result = result
                 if result:
                     self.store.update_attempt(slot.attempt_id, result_json=json.dumps(result))
-            if res.ok and self.cfg.checks:
-                await self._attempt_checks(task, slot, cwd)
+            if res.ok and self.cfg.checks and self.cfg.checks_per_attempt():
+                failed = await self._attempt_checks(task, slot, cwd)
+                if failed is not None:
+                    res = self._check_failed(task, slot.attempt_id, res, failed)
             if res.ok and wt:
                 res = self._merge(task, slot.attempt_id, wt, res)
         finally:
@@ -497,7 +584,7 @@ class Supervisor:
         slot.failed += 1
         task.last_error = res.error or res.status
         task.ready_at = time.time()  # a retry could start now
-        if task.attempts < self.cfg.max_attempts:
+        if task.attempts < self.cfg.attempts_limit():
             task.status = "pending"
             self.store.update_task(task.id, status="pending")
             self.log(f"{task.key} {res.status} on {slot.name}: {task.last_error}; will retry")

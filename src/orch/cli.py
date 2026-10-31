@@ -15,7 +15,9 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import BACKENDS, PERMISSIONS, TOPOLOGIES, WORKSPACES, Config, default_db_path
+from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
+                     default_db_path)
+from .modes import DEFAULT_MODE, MODES
 from .profiles import parse_spec
 from .store import Store
 
@@ -41,6 +43,17 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="fanout: the planner splits the goal across agents (default). solo: one "
                         "agent, the first profile, does the whole goal. auto: plan, then merge "
                         "coupled tasks and fall back to solo when splitting would not pay")
+    p.add_argument("--mode", choices=list(MODES), default=DEFAULT_MODE,
+                   help="low: cheapest, time matters least. medium: balance (default). high: "
+                        "fastest and best, cost matters least. Explicit flags win")
+    p.add_argument("--require-checks", action="store_true", default=None,
+                   help="a failed --check after an attempt fails that attempt (default in high mode)")
+    p.add_argument("--max-cost", type=float, metavar="USD",
+                   help="budget: when the predicted total would exceed it, tasks get the "
+                        "cheapest slot")
+    p.add_argument("--scheduler", choices=SCHEDULERS, default="live",
+                   help="live: the critical-path scheduler dispatches (default). shadow: first "
+                        "fit, the scheduler's choice only recorded")
     p.add_argument("--check", action="append", default=[], metavar="CMD",
                    help="shell command orch runs after each successful attempt and once at the "
                         "end, e.g. 'pytest -q'; results are recorded; repeatable")
@@ -63,7 +76,8 @@ def _add_agent_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--planner", metavar="SPEC",
                    help="profile for planning and review, same format as --agent (default: "
                         "claude, with --model/--effort if given)")
-    p.add_argument("--max-attempts", type=int, default=3, help="tries per task before giving up")
+    p.add_argument("--max-attempts", type=int, default=None,
+                   help="tries per task before giving up (default: 2 in low mode, else 3)")
     p.add_argument("--timeout", type=float, default=900, help="seconds per attempt (default 900)")
     p.add_argument("--stall-timeout", type=float, default=300,
                    help="seconds without output before an agent counts as stalled (default 300)")
@@ -92,10 +106,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     stats = sub.add_parser("stats", help="tokens, time, success and score per model and agent")
     stats.add_argument("--run", type=int, help="limit to one run")
-    stats.add_argument("--by", choices=["profile", "type", "prediction"], default="profile",
+    stats.add_argument("--by", choices=["profile", "type", "prediction", "mode"], default="profile",
                        help="profile: per model, effort and role (default). type: per task "
                             "type and difficulty, with quality per dollar and per minute. "
-                            "prediction: predicted vs actual time and tokens")
+                            "prediction: predicted vs actual time and tokens. mode: runs "
+                            "compared by --mode")
 
     rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
     rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
@@ -114,8 +129,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     bench = sub.add_parser("bench", help="run a benchmark suite under one or more configs")
     bench.add_argument("suite", help="suite directory, or a name under ./bench/")
-    bench.add_argument("--config", action="append", required=True, metavar="TOPOLOGY:SPEC",
-                       help="e.g. solo:claude:opus or fanout:claude:sonnet*4; repeatable")
+    bench.add_argument("--config", action="append", required=True,
+                       metavar="TOPOLOGY[@MODE]:SPEC",
+                       help="e.g. solo:claude:opus, fanout:claude:sonnet*4 or "
+                            "fanout@high:claude*3; repeatable")
     bench.add_argument("--repeat", type=int, default=3, help="runs per case and config (default 3)")
     bench.add_argument("--cases", help="comma-separated case ids to run (default: all)")
     bench.add_argument("--grader", default="claude", metavar="SPEC",
@@ -195,6 +212,12 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             checks=args.check,
             workspace=args.workspace,
             keep_worktrees=args.keep_worktrees,
+            mode=args.mode,
+            require_checks=args.require_checks,
+            max_cost=args.max_cost,
+            scheduler=args.scheduler,
+            profiles_explicit=bool(profiles),
+            reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
         )
         from .supervisor import Supervisor
 
@@ -410,6 +433,8 @@ def cmd_stats(args: argparse.Namespace, store: Store) -> int:
         return _stats_by_type(store)
     if args.by == "prediction":
         return _stats_predictions(store)
+    if args.by == "mode":
+        return _stats_by_mode(store)
     table = Table(title="By model, effort and role" + (f" (run #{args.run})" if args.run else ""))
     for col in ("Profile", "Model id", "Effort", "Role", "Attempts", "Success", "Avg wall",
                 "In tok", "Out tok", "Cost", "Avg score"):
@@ -459,6 +484,31 @@ def _stats_by_type(store: Store) -> int:
     console.print(table)
     console.print(f"Rows with fewer than {MIN_BUCKET} tasks are dim. Quality is the human score "
                   "if given, else the reviewer's; failed tasks count as 0.")
+    return 0
+
+
+def _stats_by_mode(store: Store) -> int:
+    import statistics
+
+    groups: dict[str, list] = {}
+    for r in store.mode_rows():
+        groups.setdefault(r["mode"] or "(before modes)", []).append(r)
+    table = Table(title="By run mode (everyday runs; compare modes on a bench for a fair test)")
+    for col in ("Mode", "Runs", "Median wall", "Median makespan", "Median cost", "Mean quality",
+                "Check pass rate", "Mean utilization"):
+        table.add_column(col)
+    med = lambda xs: statistics.median(xs) if xs else None
+    mean = lambda xs: statistics.mean(xs) if xs else None
+    for mode, rows in groups.items():
+        col = lambda k: [r[k] for r in rows if r[k] is not None]
+        checks = col("final_check_passed")
+        table.add_row(mode, str(len(rows)), _secs(med(col("wall_ms"))),
+                      _secs(med(col("makespan_ms"))), _cost(med(col("total_cost"))),
+                      _score(mean(col("avg_quality"))),
+                      f"{100 * sum(checks) / len(checks):.0f}%" if checks else "-",
+                      _score(mean(col("utilization"))),
+                      style="dim" if len(rows) < MIN_BUCKET else None)
+    console.print(table)
     return 0
 
 

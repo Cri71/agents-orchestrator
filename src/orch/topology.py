@@ -7,12 +7,13 @@
    below AUTO_RULES["min_max_parallelism"], or every task is research.
 4. Otherwise fan out with the resulting plan.
 
-Durations for max parallelism come from per-difficulty priors; it is a ratio, so only
-their relative size matters."""
+Durations for max parallelism come from predictions (per-difficulty priors until there
+is history); it is a ratio, so only their relative size matters."""
 
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Callable
 
 from .planner import DIFFICULTIES, PlannedTask, set_depths, shared_files
 
@@ -136,10 +137,15 @@ def width(tasks: list[PlannedTask]) -> int:
     return len(keys) - matched
 
 
-def max_parallelism(tasks: list[PlannedTask]) -> float:
-    """Total predicted task time over the longest dependency chain, from the priors."""
-    minutes = {t.key: PRIOR_MINUTES.get(t.difficulty or "medium", PRIOR_MINUTES["medium"])
-               for t in tasks}
+def prior_minutes(task: PlannedTask) -> float:
+    return PRIOR_MINUTES.get(task.difficulty or "medium", PRIOR_MINUTES["medium"])
+
+
+def max_parallelism(tasks: list[PlannedTask],
+                    minutes_of: Callable[[PlannedTask], float] = prior_minutes) -> float:
+    """Total predicted task time over the longest dependency chain. `minutes_of` gives a
+    task's predicted time: the priors, or predictions from history once there are some."""
+    minutes = {t.key: minutes_of(t) for t in tasks}
     deps = {t.key: t.depends_on for t in tasks}
     memo: dict[str, float] = {}
 
@@ -162,7 +168,9 @@ def solo_task(goal: str, tasks: list[PlannedTask]) -> PlannedTask:
         merged_from=[k for t in tasks for k in (t.merged_from or [t.key])])
 
 
-def decide(goal: str, plan: list[PlannedTask]) -> tuple[str, str, list[PlannedTask]]:
+def decide(goal: str, plan: list[PlannedTask],
+           minutes_of: Callable[[PlannedTask], float] = prior_minutes,
+           ) -> tuple[str, str, list[PlannedTask]]:
     """(topology, reason, tasks) for an `auto` run."""
     tasks, notes = merge_coupled(plan)
     tasks, order_notes = order_shared(tasks)
@@ -173,7 +181,7 @@ def decide(goal: str, plan: list[PlannedTask]) -> tuple[str, str, list[PlannedTa
         reason = f"one task{after}"
     elif (w := width(tasks)) == 1:
         reason = f"width 1{after}"
-    elif (mp := max_parallelism(tasks)) < AUTO_RULES["min_max_parallelism"]:
+    elif (mp := max_parallelism(tasks, minutes_of)) < AUTO_RULES["min_max_parallelism"]:
         reason = (f"max parallelism {mp:.2f} < {AUTO_RULES['min_max_parallelism']}"
                   f" (width {w}){after}")
     elif all(t.type == "research" for t in tasks):
@@ -182,4 +190,4 @@ def decide(goal: str, plan: list[PlannedTask]) -> tuple[str, str, list[PlannedTa
         return "solo", f"collapsed: {reason}", [solo_task(goal, plan)]
     set_depths(tasks)
     return "fanout", (f"fanout: {len(tasks)} tasks, width {width(tasks)}, max parallelism "
-                      f"{max_parallelism(tasks):.2f}{after}"), tasks
+                      f"{max_parallelism(tasks, minutes_of):.2f}{after}"), tasks

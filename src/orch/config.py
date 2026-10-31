@@ -5,6 +5,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .modes import DEFAULT_MODE, MODES
 from .profiles import BACKENDS, AgentProfile
 
 # What agents may do without a human to approve it. See "Permissions" in the README.
@@ -18,6 +19,9 @@ TOPOLOGIES = ("solo", "fanout", "auto")
 # worktree: every attempt in its own git worktree; shared: everyone in the working
 # directory; auto: worktree when the working directory is in a git repository
 WORKSPACES = ("auto", "worktree", "shared")
+# live: the critical-path scheduler dispatches fanout runs; shadow: first fit, with the
+# scheduler's choice only recorded
+SCHEDULERS = ("live", "shadow")
 
 CODEX_PERMISSION_ARGS = {
     "edit": ["--full-auto"],
@@ -38,7 +42,7 @@ class Config:
     planner_backend: str = "claude"
     cwd: Path = field(default_factory=Path.cwd)
     max_tasks: int = 20
-    max_attempts: int = 3
+    max_attempts: int | None = None  # None: the mode's default
     task_timeout: float = 900.0
     stall_timeout: float = 300.0
     review: bool = True
@@ -69,12 +73,24 @@ class Config:
     checks: list[str] = field(default_factory=list)
     workspace: str = "auto"
     keep_worktrees: bool = False
+    mode: str = DEFAULT_MODE  # see modes.py; explicit flags override its defaults
+    require_checks: bool | None = None  # a failed attempt check fails the attempt
+    max_cost: float | None = None  # USD budget for the run's worker attempts
+    reviewer: AgentProfile | None = None  # None: picked by the mode (default: the planner)
+    profiles_explicit: bool = False  # the lineup came from -a, so the mode may not pick
+    scheduler: str = "live"
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
             raise ValueError("agents must be between 1 and 10")
-        if self.max_tasks < 1 or self.max_attempts < 1:
+        if self.max_tasks < 1 or (self.max_attempts is not None and self.max_attempts < 1):
             raise ValueError("max tasks and max attempts must be at least 1")
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {tuple(MODES)}")
+        if self.scheduler not in SCHEDULERS:
+            raise ValueError(f"scheduler must be one of {SCHEDULERS}")
+        if self.max_cost is not None and self.max_cost <= 0:
+            raise ValueError("max cost must be positive")
         if self.task_timeout <= 0 or self.stall_timeout <= 0:
             raise ValueError("timeouts must be positive")
         if self.topology not in TOPOLOGIES:
@@ -93,6 +109,27 @@ class Config:
         if self.planner is None:
             self.planner = AgentProfile(self.planner_backend, self.model, self.effort)
         self.backends = list(dict.fromkeys(p.backend for p in self.profiles))
+
+    @property
+    def params(self) -> dict:
+        return MODES[self.mode]
+
+    def attempts_limit(self) -> int:
+        return self.max_attempts or self.params["max_attempts"]
+
+    def checks_required(self) -> bool:
+        return self.params["require_checks"] if self.require_checks is None else self.require_checks
+
+    def checks_per_attempt(self) -> bool:
+        return self.params["attempt_checks"] or self.checks_required()
+
+    def resolved(self) -> dict:
+        """The mode's defaults after explicit flags, as stored in runs.config_json."""
+        return {"mode": self.mode, "max_attempts": self.attempts_limit(),
+                "require_checks": self.checks_required(),
+                "attempt_checks": self.checks_per_attempt(),
+                "quality_target": self.params["quality_target"], "lam": self.params["lam"],
+                "max_cost": self.max_cost, "scheduler": self.scheduler}
 
     def slot_profiles(self) -> list[AgentProfile]:
         if self.topology == "solo":  # one agent, the first profile listed

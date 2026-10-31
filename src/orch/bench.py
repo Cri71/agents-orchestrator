@@ -22,6 +22,7 @@ from . import gitutil
 from .agents import make_backend, run_agent
 from .checks import run_check
 from .config import TOPOLOGIES, Config
+from .modes import MODES
 from .profiles import AgentProfile, parse_spec
 from .prompt_files import prompts_hash, render
 from .store import Store
@@ -93,17 +94,22 @@ class BenchConfig:
     name: str
     topology: str
     profiles: list[AgentProfile]
+    mode: str | None = None  # None: the bench's base mode
 
 
 def parse_config(text: str) -> BenchConfig:
-    """`topology:spec[,spec...]`, e.g. `solo:claude:opus` or `fanout:claude:sonnet*4`."""
-    topology, _, specs = text.partition(":")
+    """`topology[@mode]:spec[,spec...]`, e.g. `solo:claude:opus`, `fanout:claude:sonnet*4`
+    or `fanout@low:claude*3`."""
+    head, _, specs = text.partition(":")
+    topology, _, mode = head.partition("@")
     if topology not in TOPOLOGIES:
         raise ValueError(f"config {text!r} must start with one of {TOPOLOGIES}")
+    if mode and mode not in MODES:
+        raise ValueError(f"config {text!r}: mode must be one of {tuple(MODES)}")
     profiles = [p for spec in (specs or "claude").split(",") for p in parse_spec(spec)]
     if topology != "solo" and len(profiles) > 10:
         raise ValueError(f"config {text!r} has more than 10 agents")
-    return BenchConfig(text, topology, profiles)
+    return BenchConfig(text, topology, profiles, mode or None)
 
 
 def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
@@ -192,6 +198,7 @@ class Bench:
             gitutil.git(tmp, "clone", "--quiet", case.repo_source(), str(clone))
             gitutil.git(clone, "checkout", "--quiet", case.commit)
             cfg = replace(self.base, profiles=list(conf.profiles), topology=conf.topology,
+                          mode=conf.mode or self.base.mode, profiles_explicit=True,
                           agents=1 if conf.topology == "solo" else len(conf.profiles),
                           cwd=clone, bench_id=bench_id,
                           reset_on_retry=True)  # applied only to solo runs in a shared tree

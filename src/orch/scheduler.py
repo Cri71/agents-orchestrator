@@ -97,6 +97,11 @@ class Predictor:
                  AND a.run_id IS NOT ?""", (exclude_run,)).fetchall()
         self._cache: dict[tuple, Prediction] = {}
 
+    def profile_summary(self, profile: AgentProfile) -> tuple[float | None, float | None]:
+        """(median cost per attempt, mean quality of accepted attempts) over all types."""
+        b = _bucket([r for r in self.rows if _matches(r, profile)])
+        return b.cost, b.quality
+
     def predict(self, profile: AgentProfile, kind: str | None, difficulty: str | None) -> Prediction:
         key = (profile, kind, difficulty)
         if key not in self._cache:
@@ -178,6 +183,22 @@ class Scheduler:
 
     def best_ms(self, task: TaskView) -> float:
         return min(self.predict(task, p).exp_ms for p in self.profiles)
+
+    def pick_solo(self, task: TaskView, candidates: list[AgentProfile]) -> AgentProfile:
+        """The mode's choice for a solo run (Part 2): low the cheapest profile meeting the
+        quality target, medium the best predicted quality per dollar, high the best
+        predicted quality. Unknown costs never win on price."""
+        preds = [(p, self.predict(task, p)) for p in dict.fromkeys(candidates)]
+        target = self.params["quality_target"]
+        inf = float("inf")
+        if self.params["critical"] == "best":
+            return max(preds, key=lambda x: x[1].quality)[0]
+        if self.params["critical"] == "cheapest":
+            good = [x for x in preds if x[1].quality >= target] or preds
+            return min(good, key=lambda x: (x[1].exp_cost if x[1].exp_cost is not None else inf,
+                                            -x[1].quality))[0]
+        return max(preds, key=lambda x: (x[1].quality / x[1].exp_cost if x[1].exp_cost
+                                         else 0.0, x[1].quality))[0]
 
     def ranks(self, tasks: dict[str, TaskView], now: float) -> dict[str, float]:
         """rank = own predicted duration + the largest rank among dependents, for every

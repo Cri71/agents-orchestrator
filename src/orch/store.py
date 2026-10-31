@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS run_metrics (
 # and later by the scheduler. Recreated on every start (see _migrate).
 TASK_OUTCOMES_VIEW = """
 CREATE VIEW task_outcomes AS
-SELECT t.id AS task_id, t.run_id, r.topology, t.type, t.difficulty, t.depth,
+SELECT t.id AS task_id, t.run_id, r.mode, r.topology, t.type, t.difficulty, t.depth,
        acc.backend, COALESCE(acc.model_resolved, acc.model) AS model, acc.effort,
        t.status = 'done' AS done,
        COUNT(a.id) AS attempts,
@@ -204,7 +204,7 @@ class Store:
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
             "bench_id": "INTEGER", "workspace": "TEXT", "result_branch": "TEXT",
-            "topology_reason": "TEXT",
+            "topology_reason": "TEXT", "mode": "TEXT",
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
@@ -325,6 +325,11 @@ class Store:
                FROM attempts a JOIN tasks t ON t.id = a.task_id
                WHERE a.role = 'worker' AND a.pred_ms IS NOT NULL
                  AND a.status NOT IN ('running', 'cancelled')""").fetchall()
+
+    def mode_rows(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            """SELECT r.mode, m.* FROM run_metrics m JOIN runs r ON r.id = m.run_id
+               ORDER BY r.mode""").fetchall()
 
     def outcome_stats(self) -> list[sqlite3.Row]:
         """Per task type, difficulty and profile, from the task_outcomes view."""
