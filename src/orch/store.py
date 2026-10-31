@@ -199,12 +199,14 @@ class Store:
             "merge_status": "TEXT",
             "pred_ms": "INTEGER", "pred_tokens": "INTEGER", "pred_cost": "REAL",
             "pred_quality": "REAL", "rank_ms": "INTEGER", "slack_ms": "INTEGER",
-            "sched_json": "TEXT",
+            "sched_json": "TEXT", "pred_source": "TEXT",
         },
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
             "bench_id": "INTEGER", "workspace": "TEXT", "result_branch": "TEXT",
             "topology_reason": "TEXT", "mode": "TEXT",
+            "orch_version": "TEXT", "cli_versions": "TEXT", "prompts_hash": "TEXT",
+            "predictions": "TEXT",  # JSON: which predictions file was the prior
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
@@ -321,7 +323,8 @@ class Store:
                       t.type, a.wall_ms, a.pred_ms,
                       a.input_tokens + a.output_tokens + a.cache_read_tokens
                           + a.cache_write_tokens AS tokens, a.pred_tokens,
-                      json_extract(a.sched_json, '$.choice') AS would_pick, a.agent
+                      json_extract(a.sched_json, '$.choice') AS would_pick, a.agent,
+                      a.pred_source
                FROM attempts a JOIN tasks t ON t.id = a.task_id
                WHERE a.role = 'worker' AND a.pred_ms IS NOT NULL
                  AND a.status NOT IN ('running', 'cancelled')""").fetchall()

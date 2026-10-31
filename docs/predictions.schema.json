@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Cri71/agents-orchestrator/docs/predictions.schema.json",
+  "title": "orch bundled predictions, format_version 1",
+  "description": "Produced by orch_trainer, read by orch. See docs/trainer-contract.md.",
+  "type": "object",
+  "required": [
+    "format_version",
+    "generated_at",
+    "trainer_commit",
+    "min_orch_version",
+    "k",
+    "features",
+    "buckets",
+    "fallbacks"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "trainer_commit": {
+      "type": "string"
+    },
+    "min_orch_version": {
+      "type": "string"
+    },
+    "k": {
+      "type": "number",
+      "minimum": 0
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "cli",
+          "model",
+          "effort",
+          "task_type",
+          "difficulty"
+        ]
+      }
+    },
+    "buckets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/bucket"
+      }
+    },
+    "fallbacks": {
+      "type": "object",
+      "required": [
+        "default"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "buckets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bucket"
+          }
+        },
+        "default": {
+          "$ref": "#/$defs/stats"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "value": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cli": {
+          "$ref": "#/$defs/value"
+        },
+        "model": {
+          "$ref": "#/$defs/value"
+        },
+        "effort": {
+          "$ref": "#/$defs/value"
+        },
+        "task_type": {
+          "$ref": "#/$defs/value"
+        },
+        "difficulty": {
+          "$ref": "#/$defs/value"
+        }
+      }
+    },
+    "p50": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "p50"
+      ],
+      "properties": {
+        "p50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p90": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "duration": {
+      "type": "object",
+      "required": [
+        "p50"
+      ],
+      "properties": {
+        "p50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p90": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "required": [
+        "n",
+        "duration_s",
+        "pass_rate"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/key"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "k": {
+          "type": "number",
+          "minimum": 0
+        },
+        "duration_s": {
+          "$ref": "#/$defs/duration"
+        },
+        "tokens_in": {
+          "$ref": "#/$defs/p50"
+        },
+        "tokens_out": {
+          "$ref": "#/$defs/p50"
+        },
+        "tokens_cache_read": {
+          "$ref": "#/$defs/p50"
+        },
+        "tokens_cache_write": {
+          "$ref": "#/$defs/p50"
+        },
+        "pass_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "rework_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "quality": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "bucket": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/stats"
+        }
+      ],
+      "required": [
+        "key"
+      ]
+    }
+  }
+}

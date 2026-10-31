@@ -11,13 +11,17 @@ requires-python = ">=3.10"
 dependencies = ["textual>=0.80", "rich>=13", "tomli>=2; python_version < '3.11'"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "jsonschema>=4.18"]
 
 [project.scripts]
 orch = "orch.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/orch"]
+packages = ["src/orch"]  # includes src/orch/data/predictions.json and prices.toml
+
+[tool.hatch.build.targets.wheel.force-include]
+# the predictions schema lives in docs/; the loader validates against this copy
+"docs/predictions.schema.json" = "orch/data/predictions.schema.json"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

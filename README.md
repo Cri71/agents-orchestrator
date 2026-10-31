@@ -48,6 +48,7 @@ orch "..." --check "pytest -q"         # run and record a check after each attem
 orch stats --by type                   # quality, cost and time per task type, difficulty and model
 orch stats --by prediction             # how far predicted time and tokens were from actual
 orch stats --by mode                   # runs compared by --mode
+orch export --anonymized -o a.jsonl    # features and outcomes only, for orch_trainer
 orch "..." --mode low --max-cost 2     # cheap models where there is slack, stay under $2
 orch "..." --topology solo -a claude:opus   # one agent does the whole goal
 orch bench orch --config solo:claude:opus --config fanout:claude:sonnet*4 --repeat 3
@@ -70,7 +71,9 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `--mode` | medium | `low`, `medium` or `high`: how the run trades cost against time and quality, see [Run modes](#run-modes) |
 | `--require-checks` | on in high mode | a failed `--check` after an attempt fails the attempt, which is retried with the check output |
 | `--max-cost` | | USD budget; when the predicted total would exceed it, tasks get the cheapest slot |
-| `--scheduler` | live | `live`: the critical-path scheduler dispatches fanout runs; `shadow`: first fit, the scheduler's choice only recorded |
+| `--scheduler` | shadow | `shadow`: first fit, the scheduler's choice only recorded; `live`: the critical-path scheduler dispatches fanout runs |
+| `--predictions` | bundled file | predictions file used as the prior, or `off` for the hardcoded priors; see [Predictions](#predictions) |
+| `--prior-k` | from the file | debugging: override the predictions file's `k` (history weighs `n / (n + k)`) |
 | `--timeout` | 900 | seconds per attempt |
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
@@ -297,19 +300,36 @@ chance of acceptance and quality of an attempt (`src/orch/scheduler.py`). It use
 worker attempts bucketed by profile (backend, model, effort), task type and difficulty:
 medians for time, tokens and cost, means for success and quality. A bucket with fewer
 than 5 tasks is blended with the profile's numbers at that difficulty, weighted by count.
-With no history it falls back to priors (2, 6 or 15 minutes by difficulty, scaled by
-effort, quality 0.75).
+That local estimate is blended with a prior, `w × local + (1 − w) × prior` with
+`w = n / (n + k)`, where `k` comes from the predictions file (per bucket or top level;
+`--prior-k` overrides it for debugging). The shipped file and the hardcoded priors use
+`k = 0`: any history replaces the prior.
+
+The prior comes from `src/orch/data/predictions.json`, a file trained outside orch by
+`orch_trainer` from `orch export --anonymized` data; `--predictions PATH` uses another
+file. Lookup takes the most specific matching bucket and falls back to coarser ones and
+a global default, so new model names and untagged tasks still get a prior. Dollars are
+always computed from the local price table and the predicted tokens, never read from the
+file. If the file is missing, fails [its schema](docs/predictions.schema.json), has
+another `format_version` or needs a newer orch, orch logs one warning and uses the
+hardcoded priors (2, 6 or 15 minutes by difficulty, scaled by effort, success 0.85,
+quality 0.75); so does `--predictions off`. The shipped file encodes exactly those
+hardcoded priors until a trained one is committed. Both formats are specified in
+[docs/trainer-contract.md](docs/trainer-contract.md), the only interface with the trainer.
 
 Each worker attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`,
-`pred_cost`, `pred_quality`), its rank and slack, and in `sched_json` the scheduler's
-choice, the runner-up and why. `run_metrics.pred_critical_path_ms` holds the predicted
-critical path, also logged at the start of the run. `orch stats --by prediction` shows
-the median `|log(actual / predicted)|` per profile and type (0.69 means off by 2x) and how
-often the scheduler agreed with the slot that was used.
+`pred_cost`, `pred_quality`), where it came from (`pred_source`: `bundled` or
+`hardcoded` with no local history, `blended`, or `local` when `k = 0`), its rank
+and slack, and in `sched_json` the scheduler's choice, the runner-up and why.
+`runs.predictions` records which prior the run used. `run_metrics.pred_critical_path_ms`
+holds the predicted critical path, also logged at the start of the run.
+`orch stats --by prediction` shows the median `|log(actual / predicted)|` per profile,
+type and source (0.69 means off by 2x) and how often the scheduler agreed with the slot
+that was used.
 
 ### Scheduling
 
-For fanout runs the scheduler (`--scheduler live`, the default) decides who runs what.
+With `--scheduler live`, the scheduler decides who runs what in fanout runs.
 Every time a slot frees up or a task becomes ready it:
 
 1. ranks unfinished tasks by their best expected duration (including retries) plus the
@@ -325,7 +345,8 @@ Every time a slot frees up or a task becomes ready it:
 5. with `--max-cost`, gives a task the cheapest slot when the predicted total would exceed
    the budget, and logs the downgrade.
 
-`--scheduler shadow` keeps first-fit dispatch and only records the choice.
+`--scheduler shadow`, the default, keeps first-fit dispatch and only records the choice,
+so predictions can be compared with what happened before they steer anything.
 
 ### Cost of CLIs that don't report it
 
@@ -372,7 +393,8 @@ rough view, so compare modes on a bench: `orch bench orch --config fanout@low:cl
 
 - `runs`: prompt, status (`done`, `partial`, `failed`, `cancelled`), config, final output,
   timestamps, `topology`, `base_commit` (the working directory's HEAD), `orch_commit` (orch's
-  own commit), `bench_id` for bench runs, `workspace` and `result_branch`.
+  own commit), `bench_id` for bench runs, `workspace` and `result_branch`, `orch_version`,
+  `cli_versions` (JSON, from `<cli> --version`), `prompts_hash` and `predictions` (the prior used).
 - `tasks`: per planned task, status, attempts, dependencies, output, timestamps, `type`,
   `difficulty`, `files`, `interface`, `depth`, `on_critical_path`, and
   `accepted_attempt_id`, the attempt whose result was accepted.
@@ -382,6 +404,8 @@ rough view, so compare modes on a bench: `orch bench orch --config fanout@low:cl
   - outcome: `status`, `error`, `exit_code`
   - cost: `wall_ms`, input/output/cache tokens, `cost_usd` (Claude only), `num_turns`,
     `permission_denials`, `session_id`
+  - prediction: `pred_ms`, `pred_tokens`, `pred_cost`, `pred_quality`, `pred_source`,
+    `rank_ms`, `slack_ms`, `sched_json`
 
   Older databases gain the new columns automatically.
   - retries: `attempt_no` (1 for the first try), `retry_reason` on a failed attempt,
@@ -420,6 +444,8 @@ Query it directly with `sqlite3 ~/.orch/orch.db`.
   fails if two prompts share a sentence.
 - `src/orch/metrics.py`: per-run metrics
 - `src/orch/prices.py`, `prices.toml`: cost estimates from tokens
+- `src/orch/predictions.py`, `data/predictions.json`: the bundled prior, its schema check and lookup
+- `src/orch/export.py`: `orch export --anonymized`
 - `src/orch/tui.py`: Textual dashboard
 - `src/orch/cli.py`: command line entry point
 

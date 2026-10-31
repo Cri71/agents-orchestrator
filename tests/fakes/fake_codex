@@ -2,6 +2,10 @@
 """Stand-in for `codex exec --json`, used by tests."""
 import json, sys
 
+if sys.argv[1:] == ["--version"]:
+    print("9.8.7 (fake %s)" % "codex")
+    sys.exit(0)
+
 prompt = sys.argv[-1]
 key = prompt.split("Your task (", 1)[1].split(":", 1)[0] if "Your task (" in prompt else "?"
 for obj in [

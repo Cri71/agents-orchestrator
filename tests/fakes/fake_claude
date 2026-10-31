@@ -2,6 +2,10 @@
 """Stand-in for `claude -p ... --output-format stream-json`, used by tests."""
 import json, os, re, sys, time
 
+if sys.argv[1:] == ["--version"]:
+    print("9.8.7 (fake %s)" % "claude")
+    sys.exit(0)
+
 prompt = sys.argv[sys.argv.index("-p") + 1]
 state = os.environ.get("FAKE_STATE_DIR", ".")
 

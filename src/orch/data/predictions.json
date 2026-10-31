@@ -1,0 +1,47 @@
+{
+  "format_version": 1,
+  "generated_at": "2026-11-01T00:00:00Z",
+  "trainer_commit": "none: encodes orch's hardcoded priors",
+  "min_orch_version": "0.1.0",
+  "k": 0,
+  "features": [
+    "cli",
+    "model",
+    "effort",
+    "task_type",
+    "difficulty"
+  ],
+  "buckets": [],
+  "fallbacks": {
+    "buckets": [
+      {"key": {"difficulty": "easy", "effort": "minimal"}, "n": 0, "duration_s": {"p50": 60.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy", "effort": "low"}, "n": 0, "duration_s": {"p50": 84.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy", "effort": "medium"}, "n": 0, "duration_s": {"p50": 120.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy", "effort": "high"}, "n": 0, "duration_s": {"p50": 168.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy", "effort": "xhigh"}, "n": 0, "duration_s": {"p50": 216.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy", "effort": "max"}, "n": 0, "duration_s": {"p50": 264.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "easy"}, "n": 0, "duration_s": {"p50": 120.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "minimal"}, "n": 0, "duration_s": {"p50": 180.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "low"}, "n": 0, "duration_s": {"p50": 252.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "medium"}, "n": 0, "duration_s": {"p50": 360.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "high"}, "n": 0, "duration_s": {"p50": 504.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "xhigh"}, "n": 0, "duration_s": {"p50": 648.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium", "effort": "max"}, "n": 0, "duration_s": {"p50": 792.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "medium"}, "n": 0, "duration_s": {"p50": 360.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "minimal"}, "n": 0, "duration_s": {"p50": 450.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "low"}, "n": 0, "duration_s": {"p50": 630.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "medium"}, "n": 0, "duration_s": {"p50": 900.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "high"}, "n": 0, "duration_s": {"p50": 1260.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "xhigh"}, "n": 0, "duration_s": {"p50": 1620.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard", "effort": "max"}, "n": 0, "duration_s": {"p50": 1980.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"difficulty": "hard"}, "n": 0, "duration_s": {"p50": 900.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "minimal"}, "n": 0, "duration_s": {"p50": 180.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "low"}, "n": 0, "duration_s": {"p50": 252.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "medium"}, "n": 0, "duration_s": {"p50": 360.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "high"}, "n": 0, "duration_s": {"p50": 504.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "xhigh"}, "n": 0, "duration_s": {"p50": 648.0}, "pass_rate": 0.85, "quality": 0.75},
+      {"key": {"effort": "max"}, "n": 0, "duration_s": {"p50": 792.0}, "pass_rate": 0.85, "quality": 0.75}
+    ],
+    "default": {"n": 0, "duration_s": {"p50": 360.0}, "pass_rate": 0.85, "quality": 0.75}
+  }
+}
