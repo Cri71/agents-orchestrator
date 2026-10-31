@@ -9,7 +9,7 @@ from orch import predictions
 from orch.profiles import AgentProfile
 from orch.scheduler import EFFORT_FACTOR, Predictor
 from orch.supervisor import Supervisor
-from tests.test_scheduler import add_history
+from test_scheduler import add_history
 
 FIXTURE = Path(__file__).parent / "data" / "predictions.json"
 CODEX_LOW = AgentProfile("codex", "gpt-5-codex", "low")
