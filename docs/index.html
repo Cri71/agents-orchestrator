@@ -245,7 +245,7 @@ orch rate 17 0.6                       # record your own 0-1 score for attempt #
       <p>The full command lines are:</p>
       <div class="code-block"><pre><code>claude -p "&lt;prompt&gt;" --output-format stream-json --verbose [--model M] [--effort E] \
   --permission-mode acceptEdits [--allowedTools=RULES] $ORCH_CLAUDE_ARGS
-codex exec --json [--model M] [-c model_reasoning_effort=E] --full-auto \
+codex exec --json [--model M] [-c model_reasoning_effort=E] --sandbox workspace-write \
   [-c sandbox_workspace_write.network_access=true] --skip-git-repo-check $ORCH_CODEX_ARGS "&lt;prompt&gt;"</code></pre></div>
     </section>
 
@@ -258,7 +258,7 @@ codex exec --json [--model M] [-c model_reasoning_effort=E] --full-auto \
             <tr><th scope="col">Mode</th><th scope="col">Claude Code</th><th scope="col">Codex</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>edit</code> (default)</td><td><code>--permission-mode acceptEdits</code>: edits files in the working directory; shell commands are refused.</td><td><code>--full-auto</code>: workspace-write sandbox, no network.</td></tr>
+            <tr><td><code>edit</code> (default)</td><td><code>--permission-mode acceptEdits</code>: edits files in the working directory; shell commands are refused.</td><td><code>--sandbox workspace-write</code>: edits in the working directory, commands sandboxed, no network.</td></tr>
             <tr><td><code>commands</code></td><td>Adds <code>--allowedTools=Bash</code>: may run any shell command.</td><td>Adds <code>sandbox_workspace_write.network_access=true</code>: commands in the sandbox may use the network.</td></tr>
           </tbody>
         </table>
