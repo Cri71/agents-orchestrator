@@ -89,7 +89,7 @@ class Backend:
     def __init__(self, cfg: Config):
         self.cfg = cfg
 
-    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile, read_only: bool = False) -> list[str]:
         raise NotImplementedError
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
@@ -101,13 +101,13 @@ class ClaudeBackend(Backend):
 
     name = "claude"
 
-    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile, read_only: bool = False) -> list[str]:
         cmd = [self.cfg.claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose"]
         if profile.model:
             cmd += ["--model", profile.model]
         if profile.effort:
             cmd += ["--effort", profile.effort]
-        return cmd + self.cfg.claude_permission_args() + self.cfg.claude_args
+        return cmd + self.cfg.claude_permission_args(read_only) + self.cfg.claude_args
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")
@@ -147,13 +147,14 @@ class CodexBackend(Backend):
 
     name = "codex"
 
-    def command(self, prompt: str, profile: AgentProfile) -> list[str]:
+    def command(self, prompt: str, profile: AgentProfile, read_only: bool = False) -> list[str]:
         cmd = [self.cfg.codex_bin, "exec", "--json"]
         if profile.model:
             cmd += ["--model", profile.model]
         if profile.effort:
             cmd += ["-c", f"model_reasoning_effort={profile.effort}"]
-        return cmd + self.cfg.codex_permission_args() + self.cfg.codex_args + [prompt]
+        return (cmd + self.cfg.codex_permission_args(read_only) + self.cfg.codex_args
+                + [prompt])
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         kind = obj.get("type")
@@ -217,6 +218,7 @@ async def run_agent(
     timeout: float,
     stall_timeout: float,
     on_event: Callable[[AgentResult], None] | None = None,
+    read_only: bool = False,
 ) -> AgentResult:
     """Run one CLI invocation to completion and collect its metrics.
 
@@ -229,7 +231,7 @@ async def run_agent(
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
-            *backend.command(prompt, profile),
+            *backend.command(prompt, profile, read_only),
             cwd=str(cwd),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
