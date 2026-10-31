@@ -19,11 +19,11 @@ attempts and cancelled attempts are skipped. Every row has exactly the keys belo
 this order. A value is `null` when orch did not record it, which is the case for older
 runs and for planner and reviewer rows.
 
-`export_format_version` is `1`.
+`export_format_version` is `2`. Version 2 added `explored`; otherwise it is the same as 1.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `export_format_version` | int | `1` |
+| `export_format_version` | int | `2` |
 | `orch_version` | string | orch version that ran the attempt (`orch.__version__`) |
 | `cli_version` | string | version of the attempt's CLI from `<cli> --version`, e.g. `2.1.4` |
 | `prompts_hash` | string | hash of orch's prompt files at run time (16 hex chars) |
@@ -55,6 +55,7 @@ runs and for planner and reviewer rows.
 | `reviewer_score` | number | 0–1 score from the reviewer agent |
 | `human_score` | number | 0–1 score from `orch rate` |
 | `rework` | bool | the result was later marked for rework |
+| `explored` | bool | the scheduler picked this slot by its exploration rule (a profile with no history for this kind of task, tried on a task with slack) rather than by score, and the attempt ran on that slot. In shadow mode, where first fit dispatches, an exploring choice that wasn't the slot used is `false`. `null` when the attempt has no scheduler record (planner, reviewer, runs from before #11) |
 
 ### Where each predictions field comes from
 

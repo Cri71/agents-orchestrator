@@ -160,3 +160,14 @@ async def test_exploration_is_recorded_in_the_run(cfg, store, monkeypatch):
              if a["role"] == "worker"}
     assert sched["side"]["explored"] is True and sched["a"]["explored"] is False
     assert json.loads(store.run(run_id)["config_json"])["resolved"]["explore"] == 1.0
+    from orch.export import rows
+
+    ids = {a["task_key"]: a["id"] for a in store.attempts(run_id) if a["role"] == "worker"}
+    exported = {r["attempt_id"]: r["explored"] for r in rows(store)}
+    # shadow: first fit ran side on agent-2, not the explored agent-3
+    assert sched["side"]["dispatched"] != sched["side"]["choice"]
+    assert exported[ids["side"]] is False and exported[ids["a"]] is False
+    # had dispatch followed the choice (live mode), the attempt is an exploration
+    store.update_attempt(ids["side"], sched_json=json.dumps(
+        dict(sched["side"], dispatched=sched["side"]["choice"])))
+    assert {r["attempt_id"]: r["explored"] for r in rows(store)}[ids["side"]] is True
