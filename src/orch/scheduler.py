@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .predictions import Bundle
-from .prices import estimate_cost
+from .prices import estimate_cost, fallback_attempt_cost
 from .profiles import AgentProfile
 from .store import Store
 from .topology import PRIOR_MINUTES
@@ -159,6 +159,38 @@ class Predictor:
             return [(exact, 1.0)], exact.tasks, exact.tasks
         wide = _bucket([r for r in mine if r["difficulty"] == difficulty])
         return [(exact, exact.tasks), (wide, wide.tasks)], wide.tasks, exact.tasks
+
+    def budget_cost(self, profile: AgentProfile, kind: str | None,
+                    difficulty: str | None) -> tuple[float, str]:
+        key = ("budget", profile, kind, difficulty)
+        if key not in self._cache:
+            self._cache[key] = self._budget_cost(profile, kind, difficulty)
+        return self._cache[key]
+
+    def _budget_cost(self, profile: AgentProfile, kind: str | None,
+                     difficulty: str | None) -> tuple[float, str]:
+        """A conservative USD cost for one attempt, for --max-cost, and what it is based on:
+        the p90 of the profile's local costs for this task type and difficulty (else for
+        any task), else the prior's p90 tokens (p50 if no p90) at local prices, else the
+        per-effort fallback from prices.toml. Never 0."""
+        mine = [r for r in self.rows if _matches(r, profile) and r["cost_usd"] is not None]
+        exact = [r for r in mine if r["type"] == kind and r["difficulty"] == difficulty]
+        costs = sorted(r["cost_usd"] for r in (exact or mine))
+        if costs and costs[-1] > 0:
+            return costs[min(int(0.9 * len(costs)), len(costs) - 1)], "local p90"
+        if self.bundle is not None:
+            s, _ = self.bundle.lookup({"cli": profile.backend, "model": profile.model,
+                                       "effort": profile.effort, "task_type": kind,
+                                       "difficulty": difficulty})
+            tok = {f: s.get(f"tokens_{f}") or {} for f in ("in", "out", "cache_read",
+                                                            "cache_write")}
+            q = {f: v.get("p90", v.get("p50")) for f, v in tok.items()}
+            if q["in"] is not None and q["out"] is not None:
+                cost = estimate_cost(profile.backend, profile.model, q["in"], q["out"],
+                                     q["cache_read"] or 0, q["cache_write"] or 0)
+                if cost:
+                    return cost, "prior tokens"
+        return fallback_attempt_cost(profile.effort), "fallback"
 
     def _predict(self, profile: AgentProfile, kind: str | None, difficulty: str | None) -> Prediction:
         parts, n, n_exact = self.local(profile, kind, difficulty)
@@ -307,7 +339,8 @@ class Scheduler:
             if task.agent_hint and s.profile.backend == task.agent_hint:
                 value *= 0.95  # the planner's hint is a small bonus, not a rule
             return {"slot": s.name, "score": value, "exp_ms": p.exp_ms, "exp_cost": p.exp_cost,
-                    "quality": p.quality, "extend_min": extend_min, "source": p.source}
+                    "quality": p.quality, "extend_min": extend_min, "source": p.source,
+                    "budget_cost": self.budget_cost(task, s.profile)}
 
         idle = [s for s in slots if s.idle]
         fresh = [s for s in idle if s.name not in tried]
@@ -332,10 +365,13 @@ class Scheduler:
             reason = "no slot meets the quality target; highest predicted quality"
 
         if max_cost is not None:
+            # steer before the hard stop (supervisor): when this pick plus the cheapest
+            # attempt of every other unstarted task would pass the budget, take the
+            # cheapest slot. `spent` includes what running attempts are expected to cost.
             pick = ranked[0]
-            projected = spent + (pick["exp_cost"] or 0.0) + self._rest_cost(task, tasks)
+            projected = spent + pick["budget_cost"] + self._rest_cost(task, tasks)
             if projected > max_cost:
-                ranked = sorted(cands, key=lambda c: c["exp_cost"] or 0.0)
+                ranked = sorted(cands, key=lambda c: c["budget_cost"])
                 reason = (f"budget: predicted total ${projected:.2f} > ${max_cost:.2f}, "
                           "cheapest slot")
 
@@ -358,14 +394,13 @@ class Scheduler:
                       runner["slot"] if runner else None, runner["score"] if runner else None,
                       reason + (" (critical path)" if critical else ""), cands)
 
+    def budget_cost(self, task: TaskView, profile: AgentProfile) -> float:
+        return self.pred.budget_cost(profile, task.type, task.difficulty)[0]
+
     def _rest_cost(self, task: TaskView, tasks: dict[str, TaskView]) -> float:
-        """Cheapest predicted cost of every other unstarted task."""
-        total = 0.0
-        for t in tasks.values():
-            if t.key != task.key and t.status == "pending":
-                costs = [c for p in self.profiles if (c := self.predict(t, p).exp_cost) is not None]
-                total += min(costs, default=0.0)
-        return total
+        """Cheapest conservative attempt cost of every other unstarted task."""
+        return sum(min((self.budget_cost(t, p) for p in self.profiles), default=0.0)
+                   for t in tasks.values() if t.key != task.key and t.status == "pending")
 
 
 def log_error(actual: float | None, predicted: float | None) -> float | None:

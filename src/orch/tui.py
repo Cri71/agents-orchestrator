@@ -17,7 +17,7 @@ from .supervisor import Supervisor
 
 STATUS_STYLE = {
     "pending": "dim", "running": "bold yellow", "done": "green", "failed": "bold red",
-    "skipped": "magenta", "idle": "dim", "busy": "bold yellow",
+    "skipped": "magenta", "skipped_budget": "magenta", "idle": "dim", "busy": "bold yellow",
 }
 
 
@@ -127,7 +127,8 @@ class OrchApp(App):
             return
 
         done = sum(t.status == "done" for t in sup.tasks.values())
-        failed = sum(t.status in ("failed", "skipped") for t in sup.tasks.values())
+        failed = sum(t.status in ("failed", "skipped", "skipped_budget")
+                     for t in sup.tasks.values())
         elapsed = (sup.finished or now) - (sup.started or now)
         cost = f" · ${sup.cost:.4f}" if sup.cost else ""
         summary.update(

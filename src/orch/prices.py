@@ -30,6 +30,13 @@ def load_prices(user_path: Path | None = None) -> dict[str, dict[str, float]]:
     return table
 
 
+def fallback_attempt_cost(effort: str | None,
+                          prices: dict[str, dict[str, float]] | None = None) -> float:
+    """USD one attempt is assumed to cost under --max-cost when nothing better is known."""
+    table = (prices if prices is not None else load_prices()).get("budget_fallback", {})
+    return float(table.get(effort or "default", table.get("default", 1.0)))
+
+
 def estimate_cost(backend: str, model: str | None, input_tokens: int, output_tokens: int,
                   cache_read: int, cache_write: int,
                   prices: dict[str, dict[str, float]] | None = None) -> float | None:

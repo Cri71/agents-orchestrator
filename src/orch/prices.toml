@@ -7,6 +7,18 @@
 # pricing page (checked 2026-10-31). Verify against https://openai.com/api/pricing.
 # A model missing here is reported as "cost unknown", never as zero.
 
+# --max-cost: what one attempt is assumed to cost when nothing better is known (no local
+# cost history for the profile, no priced token prediction), by reasoning effort.
+# Deliberately high: a budget must not be passed because a cost was unknown.
+[budget_fallback]
+default = 1.00   # effort not set (the CLI default)
+minimal = 0.25
+low = 0.50
+medium = 1.00
+high = 2.00
+xhigh = 3.00
+max = 4.00
+
 ["gpt-5-codex"]
 input = 1.25
 output = 10.0

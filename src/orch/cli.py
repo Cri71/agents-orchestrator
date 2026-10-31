@@ -22,6 +22,7 @@ from .profiles import parse_spec
 from .store import Store
 
 console = Console()
+EXIT_BUDGET = 3  # --max-cost stopped the run before every task ran
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
@@ -49,8 +50,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--require-checks", action="store_true", default=None,
                    help="a failed --check after an attempt fails that attempt (default in high mode)")
     p.add_argument("--max-cost", type=float, metavar="USD",
-                   help="budget: when the predicted total would exceed it, tasks get the "
-                        "cheapest slot")
+                   help="hard budget: cheaper slots as it gets close, then no new attempt "
+                        "(worker retry or review) starts that could pass it; the rest is "
+                        "skipped and orch exits 3")
     p.add_argument("--scheduler", choices=SCHEDULERS, default="shadow",
                    help="shadow: first fit, the scheduler's choice only recorded (default). "
                         "live: the critical-path scheduler dispatches")
@@ -274,6 +276,9 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         if sup.final_output:
             console.rule(f"Run #{run_id}: {sup.phase}")
             console.print(Markdown(sup.final_output))
+        if sup.budget_stop:
+            console.print(f"[red]{store.run(run_id)['budget_stop']}[/red]")
+            return EXIT_BUDGET
         if args.apply and _apply(store, run_id, args.force) != 0:
             return 1
         return 0 if sup.phase == "done" else 1
@@ -283,6 +288,9 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     run_id = run_tui(cfg, store, prompt)
     if run_id is not None:
         _print_run_summary(store, run_id)
+        if store.run(run_id)["budget_stop"]:
+            console.print(f"[red]{store.run(run_id)['budget_stop']}[/red]")
+            return EXIT_BUDGET
         if args.apply:
             return _apply(store, run_id, args.force)
     return 0
