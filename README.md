@@ -73,7 +73,7 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `--max-cost` | | USD budget; when the predicted total would exceed it, tasks get the cheapest slot |
 | `--scheduler` | shadow | `shadow`: first fit, the scheduler's choice only recorded; `live`: the critical-path scheduler dispatches fanout runs |
 | `--predictions` | bundled file | predictions file used as the prior, or `off` for the hardcoded priors; see [Predictions](#predictions) |
-| `--prior-k` | 10 | local history weighs `n / (n + k)` against the prior |
+| `--prior-k` | from the file | debugging: override the predictions file's `k` (history weighs `n / (n + k)`) |
 | `--timeout` | 900 | seconds per attempt |
 | `--stall-timeout` | 300 | seconds without output before an agent is treated as stalled |
 | `--max-tasks` | 20 | upper bound on planned tasks |
@@ -298,9 +298,12 @@ than 5 tasks are dim.
 At plan time orch predicts, for every task and slot profile, the time, tokens, cost,
 chance of acceptance and quality of an attempt (`src/orch/scheduler.py`). It uses past
 worker attempts bucketed by profile (backend, model, effort), task type and difficulty:
-medians for time, tokens and cost, means for success and quality. Each bucket is blended
-with a prior by sample count, `w × local + (1 − w) × prior` with `w = n / (n + k)`, where
-`n` is the bucket's tasks and `k` is `--prior-k` (default 10).
+medians for time, tokens and cost, means for success and quality. A bucket with fewer
+than 5 tasks is blended with the profile's numbers at that difficulty, weighted by count.
+That local estimate is blended with a prior, `w × local + (1 − w) × prior` with
+`w = n / (n + k)`, where `k` comes from the predictions file (per bucket or top level;
+`--prior-k` overrides it for debugging). The shipped file and the hardcoded priors use
+`k = 0`: any history replaces the prior.
 
 The prior comes from `src/orch/data/predictions.json`, a file trained outside orch by
 `orch_trainer` from `orch export --anonymized` data; `--predictions PATH` uses another
@@ -316,7 +319,7 @@ hardcoded priors until a trained one is committed. Both formats are specified in
 
 Each worker attempt stores the prediction for the slot it got (`pred_ms`, `pred_tokens`,
 `pred_cost`, `pred_quality`), where it came from (`pred_source`: `bundled` or
-`hardcoded` with no local history, `blended`, or `local` with `--prior-k 0`), its rank
+`hardcoded` with no local history, `blended`, or `local` when `k = 0`), its rank
 and slack, and in `sched_json` the scheduler's choice, the runner-up and why.
 `runs.predictions` records which prior the run used. `run_metrics.pred_critical_path_ms`
 holds the predicted critical path, also logged at the start of the run.

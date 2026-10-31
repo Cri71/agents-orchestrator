@@ -42,6 +42,7 @@ class Bundle:
     path: str
     generated_at: str
     trainer_commit: str
+    k: float  # history weight n / (n + k); a bucket may set its own
     buckets: tuple[Bucket, ...]
     default: dict[str, Any]
 
@@ -55,7 +56,7 @@ class Bundle:
 
     def describe(self) -> dict[str, str]:
         return {"source": "bundled", "path": self.path, "generated_at": self.generated_at,
-                "trainer_commit": self.trainer_commit}
+                "trainer_commit": self.trainer_commit, "k": self.k}
 
 
 class Invalid(ValueError):
@@ -127,7 +128,7 @@ def parse(data: Any, path: str = "<data>") -> Bundle:
     if _version(data["min_orch_version"]) > _version(__version__):
         raise Invalid(f"needs orch {data['min_orch_version']}, this is {__version__}")
     buckets = [*data["buckets"], *data["fallbacks"].get("buckets", [])]
-    return Bundle(path, data["generated_at"], data["trainer_commit"],
+    return Bundle(path, data["generated_at"], data["trainer_commit"], data["k"],
                   tuple(Bucket(b["key"], b) for b in buckets), data["fallbacks"]["default"])
 
 

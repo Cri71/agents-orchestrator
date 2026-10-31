@@ -22,8 +22,6 @@ WORKSPACES = ("auto", "worktree", "shared")
 # live: the critical-path scheduler dispatches fanout runs; shadow: first fit, with the
 # scheduler's choice only recorded
 SCHEDULERS = ("live", "shadow")
-# history weight n / (n + k) against the prior: k local tasks count as much as the prior
-PRIOR_K = 10.0
 
 CODEX_PERMISSION_ARGS = {
     # workspace-write: Codex edits the working directory, commands run sandboxed.
@@ -86,7 +84,8 @@ class Config:
     scheduler: str = "shadow"
     # None: the bundled src/orch/data/predictions.json; "off": hardcoded priors; else a path
     predictions: str | None = None
-    prior_k: float = PRIOR_K
+    # debugging only: override the predictions file's k (history weight n / (n + k))
+    prior_k: float | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
@@ -97,7 +96,7 @@ class Config:
             raise ValueError(f"mode must be one of {tuple(MODES)}")
         if self.scheduler not in SCHEDULERS:
             raise ValueError(f"scheduler must be one of {SCHEDULERS}")
-        if self.prior_k < 0:
+        if self.prior_k is not None and self.prior_k < 0:
             raise ValueError("prior k must be at least 0")
         if self.max_cost is not None and self.max_cost <= 0:
             raise ValueError("max cost must be positive")

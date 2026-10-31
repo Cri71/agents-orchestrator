@@ -74,6 +74,8 @@ def fixture_data(**changes):
                             "pass_rate": 0.5}]), "unknown field 'gpu'"),
     (fixture_data(fallbacks={"buckets": []}), "missing 'default'"),
     (fixture_data(min_orch_version="next"), "unreadable version"),
+    (fixture_data(k=-1), "$.k: below 0"),
+    ({k: v for k, v in fixture_data().items() if k != "k"}, "missing 'k'"),
 ])
 def test_unusable_file_warns_once_and_uses_hardcoded_priors(tmp_path, store, content, reason):
     path = tmp_path / "missing.json" if content is None else write(tmp_path, content)
@@ -99,9 +101,9 @@ def test_bundled_prior_blends_with_local_history_by_count(store):
     assert pred.predict(AgentProfile("claude", "opus", "low"), "bugfix", "medium").cost is None
 
     add_history(store, CODEX_LOW, "bugfix", "medium", 5, 40_000, 0.01, quality=0.6)
-    for k in (10, 2.5):
+    for k in (None, 2.5):  # the file's k (10), then the --prior-k override
         p = Predictor(store, bundle=b, k=k).predict(CODEX_LOW, "bugfix", "medium")
-        w = 5 / (5 + k)
+        w = 5 / (5 + (k or 10))
         assert (p.source, p.n) == ("blended", 5)
         assert p.ms == pytest.approx(w * 40_000 + (1 - w) * 100_000)
         assert p.success == pytest.approx(w * 1.0 + (1 - w) * 0.9)
@@ -109,6 +111,11 @@ def test_bundled_prior_blends_with_local_history_by_count(store):
         assert p.cost == pytest.approx(w * 0.01 + (1 - w) * 0.03375)
     p = Predictor(store, bundle=b, k=0).predict(CODEX_LOW, "bugfix", "medium")
     assert (p.source, p.ms) == ("local", 40_000)
+    # a bucket's own k wins over the top-level one: the opus bucket has k = 2
+    opus = AgentProfile("claude", "opus", "low")
+    add_history(store, opus, "bugfix", "medium", 6, 20_000, 0.01)
+    p = Predictor(store, bundle=b).predict(opus, "bugfix", "medium")
+    assert p.ms == pytest.approx(6 / 8 * 20_000 + 2 / 8 * 200_000)
 
 
 @pytest.mark.parametrize("effort", [None, *EFFORT_FACTOR])
@@ -195,6 +202,27 @@ async def test_export_has_no_free_text(cfg, store, tmp_path, monkeypatch, capsys
     assert main(["--db", str(cfg.db_path), "export"]) == 2  # --anonymized is required
     assert main(["--db", str(cfg.db_path), "export", "--anonymized"]) == 0
     assert len(capsys.readouterr().out.strip().splitlines()) >= len(rows)
+
+
+def test_every_predicted_field_has_export_inputs():
+    """orch_trainer must be able to learn every field predictions.json can carry; this
+    map is the table in docs/trainer-contract.md."""
+    from orch.export import FIELDS
+
+    inputs = {
+        "key": ["cli", "model", "effort", "task_type", "difficulty"], "n": ["task_id"],
+        "k": [], "duration_s": ["duration_ms"], "tokens_in": ["input_tokens"],
+        "tokens_out": ["output_tokens"], "tokens_cache_read": ["cache_read_tokens"],
+        "tokens_cache_write": ["cache_write_tokens"], "pass_rate": ["accepted", "role"],
+        "rework_rate": ["rework", "accepted"],
+        "quality": ["human_score", "reviewer_score", "accepted"],
+    }
+    schema = json.loads(predictions.SCHEMA_PATHS[1].read_text())
+    assert set(schema["$defs"]["stats"]["properties"]) == set(inputs)
+    assert {c for cols in inputs.values() for c in cols} <= set(FIELDS)
+    contract = (predictions.SCHEMA_PATHS[1].parent / "trainer-contract.md").read_text()
+    table = contract.split("### Where each predictions field comes from")[1].split("**Never")[0]
+    assert all(f"`{field}`" in table for field in inputs)
 
 
 def test_size_buckets():

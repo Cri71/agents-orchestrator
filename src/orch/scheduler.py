@@ -18,13 +18,14 @@ import statistics
 from dataclasses import dataclass
 from typing import Iterable
 
-from .config import PRIOR_K
 from .predictions import Bundle
 from .prices import estimate_cost
 from .profiles import AgentProfile
 from .store import Store
 from .topology import PRIOR_MINUTES
 
+MIN_BUCKET = 5  # local tasks an exact bucket needs before it is used on its own
+HARDCODED_K = 0.0  # with the hardcoded priors, any local history replaces them
 # the hardcoded priors, used when there is no usable predictions file
 # (src/orch/data/predictions.json encodes these same numbers)
 PRIOR_QUALITY = 0.75
@@ -88,12 +89,17 @@ def _bucket(rows: list) -> _Bucket:
 
 
 class Predictor:
-    """Each prediction blends the profile's own history for (type, difficulty) with a
-    prior: the bundled predictions file's best matching bucket, or the hardcoded priors
-    when there is no usable file. weight(history) = n / (n + k), n = local tasks."""
+    """Each prediction blends the profile's own history with a prior: the bundled
+    predictions file's best matching bucket, or the hardcoded priors when there is no
+    usable file. weight(history) = n / (n + k), n = local tasks behind the estimate.
+
+    The local estimate is the exact (type, difficulty) bucket once it has MIN_BUCKET
+    tasks; a thinner one is shrunk toward the profile's numbers at that difficulty.
+    k comes from the file (per bucket, else top level); the hardcoded priors use k = 0,
+    so any history replaces them. `k` given here overrides both (debugging)."""
 
     def __init__(self, store: Store, exclude_run: int | None = None,
-                 bundle: Bundle | None = None, k: float = PRIOR_K):
+                 bundle: Bundle | None = None, k: float | None = None):
         self.bundle = bundle
         self.k = k
         self.rows = store.conn.execute(
@@ -120,12 +126,14 @@ class Predictor:
         return self._cache[key]
 
     def prior(self, profile: AgentProfile, kind: str | None,
-              difficulty: str | None) -> tuple[_Bucket, str]:
-        """The prior for a profile and task, and where it came from (bundled | hardcoded)."""
+              difficulty: str | None) -> tuple[_Bucket, str, float]:
+        """The prior for a profile and task, where it came from (bundled | hardcoded) and
+        its k."""
         if self.bundle is None:
             ms = (PRIOR_MINUTES.get(difficulty or "medium", PRIOR_MINUTES["medium"]) * 60000
                   * EFFORT_FACTOR.get(profile.effort or "medium", 1.0))
-            return _Bucket(0, ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY), "hardcoded"
+            return (_Bucket(0, ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY), "hardcoded",
+                    HARDCODED_K)
         s, _ = self.bundle.lookup({"cli": profile.backend, "model": profile.model,
                                    "effort": profile.effort, "task_type": kind,
                                    "difficulty": difficulty})
@@ -138,27 +146,39 @@ class Predictor:
             # dollars always come from the local price table, never from the file
             cost = estimate_cost(profile.backend, profile.model, tok["in"], tok["out"], *extra)
         quality = s.get("quality")
-        return _Bucket(0, s["duration_s"]["p50"] * 1000, tokens, cost, s["pass_rate"],
-                       PRIOR_QUALITY if quality is None else quality), "bundled"
+        return (_Bucket(0, s["duration_s"]["p50"] * 1000, tokens, cost, s["pass_rate"],
+                        PRIOR_QUALITY if quality is None else quality), "bundled",
+                s.get("k", self.bundle.k))
+
+    def local(self, profile: AgentProfile, kind: str | None,
+              difficulty: str | None) -> tuple[list[tuple[_Bucket, float]], int, int]:
+        """(weighted local buckets, tasks behind them, tasks in the exact bucket)."""
+        mine = [r for r in self.rows if _matches(r, profile)]
+        exact = _bucket([r for r in mine if r["type"] == kind and r["difficulty"] == difficulty])
+        if exact.tasks >= MIN_BUCKET:
+            return [(exact, 1.0)], exact.tasks, exact.tasks
+        wide = _bucket([r for r in mine if r["difficulty"] == difficulty])
+        return [(exact, exact.tasks), (wide, wide.tasks)], wide.tasks, exact.tasks
 
     def _predict(self, profile: AgentProfile, kind: str | None, difficulty: str | None) -> Prediction:
-        local = _bucket([r for r in self.rows if _matches(r, profile)
-                         and r["type"] == kind and r["difficulty"] == difficulty])
-        prior, prior_source = self.prior(profile, kind, difficulty)
-        n = local.tasks
-        w = n / (n + self.k) if n + self.k > 0 else 0.0
+        parts, n, n_exact = self.local(profile, kind, difficulty)
+        prior, prior_source, k = self.prior(profile, kind, difficulty)
+        k = k if self.k is None else self.k
+        w = n / (n + k) if n + k > 0 else 0.0
         source = prior_source if n == 0 else ("local" if w == 1 else "blended")
 
         def blend(attr):
-            mine, base = getattr(local, attr), getattr(prior, attr)
-            if mine is None or n == 0:
+            got = [(getattr(b, attr), wt) for b, wt in parts if getattr(b, attr) is not None and wt]
+            mine = sum(v * wt for v, wt in got) / sum(wt for _, wt in got) if got else None
+            base = getattr(prior, attr)
+            if mine is None:
                 return base
             if base is None:
                 return mine
             return w * mine + (1 - w) * base
 
         return Prediction(ms=blend("ms"), tokens=blend("tokens"), cost=blend("cost"),
-                          success=blend("success"), quality=blend("quality"), n=n,
+                          success=blend("success"), quality=blend("quality"), n=n_exact,
                           source=source)
 
 

@@ -3,6 +3,7 @@
   "generated_at": "2026-11-01T00:00:00Z",
   "trainer_commit": "fixture",
   "min_orch_version": "0.1.0",
+  "k": 10,
   "features": ["cli", "model", "effort", "task_type", "difficulty"],
   "buckets": [
     {"key": {"cli": "codex", "model": "gpt-5-codex", "effort": "low", "task_type": "bugfix", "difficulty": "medium"},
@@ -10,7 +11,7 @@
      "tokens_in": {"p50": 20000}, "tokens_out": {"p50": 2000}, "tokens_cache_read": {"p50": 10000},
      "pass_rate": 0.9, "rework_rate": 0.1, "quality": 0.85, "cost_usd": 99.0},
     {"key": {"cli": "claude", "model": "opus", "effort": "low", "task_type": "bugfix", "difficulty": "medium"},
-     "n": 10, "duration_s": {"p50": 200}, "pass_rate": 0.8}
+     "n": 10, "k": 2, "duration_s": {"p50": 200}, "pass_rate": 0.8}
   ],
   "fallbacks": {
     "buckets": [

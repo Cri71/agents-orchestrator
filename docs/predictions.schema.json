@@ -9,6 +9,7 @@
     "generated_at",
     "trainer_commit",
     "min_orch_version",
+    "k",
     "features",
     "buckets",
     "fallbacks"
@@ -26,6 +27,10 @@
     },
     "min_orch_version": {
       "type": "string"
+    },
+    "k": {
+      "type": "number",
+      "minimum": 0
     },
     "features": {
       "type": "array",
@@ -140,6 +145,10 @@
         },
         "n": {
           "type": "integer",
+          "minimum": 0
+        },
+        "k": {
+          "type": "number",
           "minimum": 0
         },
         "duration_s": {

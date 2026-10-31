@@ -15,8 +15,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import (BACKENDS, PERMISSIONS, PRIOR_K, SCHEDULERS, TOPOLOGIES, WORKSPACES,
-                     Config, default_db_path)
+from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
+                     default_db_path)
 from .modes import DEFAULT_MODE, MODES
 from .profiles import parse_spec
 from .store import Store
@@ -57,8 +57,9 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--predictions", metavar="PATH|off",
                    help="predictions file used as the prior (default: the one bundled with "
                         "orch); 'off' uses the hardcoded priors")
-    p.add_argument("--prior-k", type=float, default=PRIOR_K, metavar="K",
-                   help=f"history weight n / (n + K) against the prior (default {PRIOR_K:g})")
+    p.add_argument("--prior-k", type=float, metavar="K",
+                   help="debugging: override the predictions file's k, the history weight "
+                        "n / (n + K) against the prior")
     p.add_argument("--check", action="append", default=[], metavar="CMD",
                    help="shell command orch runs after each successful attempt and once at the "
                         "end, e.g. 'pytest -q'; results are recorded; repeatable")

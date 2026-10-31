@@ -56,6 +56,24 @@ runs and for planner and reviewer rows.
 | `human_score` | number | 0–1 score from `orch rate` |
 | `rework` | bool | the result was later marked for rework |
 
+### Where each predictions field comes from
+
+Every field the predictions file can carry is computed from these columns. A test
+(`test_every_predicted_field_has_export_inputs`) fails if the schema gains a field that
+has no entry here.
+
+| Predictions field | Export columns |
+| --- | --- |
+| `key` | `cli`, `model`, `effort`, `task_type`, `difficulty` |
+| `n` | distinct `task_id` among worker rows |
+| `k` | chosen by the trainer (how much a bucket should count against local history) |
+| `duration_s` | `duration_ms` |
+| `tokens_in`, `tokens_out` | `input_tokens`, `output_tokens` |
+| `tokens_cache_read`, `tokens_cache_write` | `cache_read_tokens`, `cache_write_tokens` |
+| `pass_rate` | `accepted` over worker rows |
+| `rework_rate` | `rework` over accepted rows |
+| `quality` | `COALESCE(human_score, reviewer_score)` over accepted rows |
+
 **Never exported:** goals, task titles and prompts, plans, agent output, `RESULT`
 blocks, diffs, file paths and file names, working directories, repository and branch
 names, error messages, check output, reviewer text, and the notes from `orch rate` and
@@ -74,6 +92,7 @@ load. Its `format_version` is `1`.
   "generated_at": "2026-11-01T00:00:00Z",
   "trainer_commit": "<orch_trainer git commit>",
   "min_orch_version": "0.1.0",
+  "k": 10,
   "features": ["cli", "model", "effort", "task_type", "difficulty"],
   "buckets": [
     {"key": {"cli": "claude", "model": "opus", "effort": "low",
@@ -111,6 +130,7 @@ load. Its `format_version` is `1`.
 | Field | Required | Meaning | Used by orch as |
 | --- | --- | --- | --- |
 | `n` | yes | tasks behind the bucket | shown and used for tie-breaks only |
+| `k` | no | this bucket's history weight, overriding the top-level `k` | see below |
 | `duration_s.p50` | yes | median attempt wall time, seconds | predicted time |
 | `duration_s.p90` | no | 90th percentile | not used yet |
 | `tokens_in`, `tokens_out` `.p50` | no | median `input_tokens` / `output_tokens` | predicted tokens; with the cache fields, the input to orch's price table |
@@ -144,8 +164,16 @@ Each predicted quantity is
 
     w × local + (1 − w) × prior,    w = n / (n + k)
 
-The default for `k` is 10, set by `--prior-k`. If one side lacks a quantity, for
-example the prior has no tokens, the other side's value is used. Each prediction is
+`k` is the matched bucket's own `k`, or else the file's top-level `k` (required, ≥ 0).
+It says how many local tasks count as much as the prior. `k = 0` means any local history
+replaces the prior. The hardcoded priors always use `k = 0`. `--prior-k` overrides `k`
+for debugging only.
+
+The local estimate works as it did before bundled predictions existed. It is the exact
+bucket once that has 5 tasks. A thinner one is blended with the profile's numbers at the
+same difficulty, weighted by task count, and `n` counts the tasks at that difficulty.
+If one side lacks a quantity, for example the prior has no tokens, the other side's
+value is used. Each prediction is
 stored with `attempts.pred_source`:
 
 | `pred_source` | Meaning |
@@ -153,12 +181,13 @@ stored with `attempts.pred_source`:
 | `bundled` | no local history; the predictions file's bucket |
 | `hardcoded` | no local history and no usable file (missing, invalid, or `--predictions off`) |
 | `blended` | local history blended with the prior (see `runs.predictions` for which prior) |
-| `local` | local history only (`--prior-k 0`) |
+| `local` | local history only (`k = 0`, as in the shipped file) |
 
 `runs.predictions` records the prior each run used: `{"source": "bundled", "path",
-"generated_at", "trainer_commit"}` or `{"source": "hardcoded"}`.
+"generated_at", "trainer_commit", "k"}` or `{"source": "hardcoded"}`.
 
 The `predictions.json` shipped today has `trainer_commit` set to "none: encodes orch's
 hardcoded priors". It has no `buckets`, only fallbacks keyed by `difficulty` and
-`effort`, and they reproduce the hardcoded priors exactly. A test checks this. Until a
-trained file is committed, predictions without local history are the same as before.
+`effort`, and they reproduce the hardcoded priors exactly. Its `k` is 0. Tests check
+both, so until a trained file is committed, predictions are the same as before bundled
+predictions existed, with or without history.

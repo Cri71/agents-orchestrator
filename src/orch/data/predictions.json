@@ -3,6 +3,7 @@
   "generated_at": "2026-11-01T00:00:00Z",
   "trainer_commit": "none: encodes orch's hardcoded priors",
   "min_orch_version": "0.1.0",
+  "k": 0,
   "features": [
     "cli",
     "model",
