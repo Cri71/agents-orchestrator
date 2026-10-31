@@ -20,7 +20,7 @@ from .metrics import finish_run_metrics
 from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
                       worker_prompt)
-from .prices import estimate_cost
+from .prices import estimate_cost, fallback_attempt_cost
 from .prompt_files import prompts_hash
 from .scheduler import Predictor, Scheduler, SlotView, TaskView
 from .profiles import AgentProfile
@@ -44,6 +44,7 @@ class SlotState:
     failed: int = 0
     attempt_id: int | None = None  # the attempt running, or the last one
     pred_ms: float | None = None  # predicted duration of the running attempt
+    reserved: float = 0.0  # --max-cost: what the running attempt is expected to cost
 
     @property
     def backend(self) -> str:
@@ -58,7 +59,7 @@ class SlotState:
 class TaskState:
     planned: PlannedTask
     id: int
-    status: str = "pending"  # pending | running | done | failed | skipped
+    status: str = "pending"  # pending | running | done | failed | skipped | skipped_budget
     attempts: int = 0
     agent: str | None = None
     backend: str | None = None
@@ -105,6 +106,12 @@ class Supervisor:
         self.pred_critical_path_ms: int | None = None
         self._held: set[str] = set()  # tasks whose hold-back was logged
         self._downgraded: set[str] = set()  # tasks the budget forced to a cheaper slot
+        # --max-cost: actual spend, with an unknown attempt cost counted at its prediction
+        self.spent = 0.0
+        self.unknown_cost_attempts = 0
+        self.budget_stop: str | None = None  # why dispatch stopped, once it has
+        self.review_skipped_for_budget = False
+        self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
 
     # logging
     def log(self, msg: str) -> None:
@@ -159,7 +166,8 @@ class Supervisor:
             if self.cfg.checks:
                 self._set_phase("checking")
                 await self._final_checks()
-            if self.cfg.review and any(t.status == "done" for t in self.tasks.values()):
+            if (self.cfg.review and any(t.status == "done" for t in self.tasks.values())
+                    and self._review_fits_budget()):
                 self._set_phase("reviewing")
                 self.final_output = await self._review()
             else:
@@ -167,6 +175,8 @@ class Supervisor:
                     f"## {t.key}: {t.planned.title} [{t.status}]\n{t.output or t.last_error or ''}"
                     for t in self.tasks.values()
                 )
+            if self.budget_stop:
+                self.final_output = (self.final_output or "") + "\n\n## Budget\n" + self._budget_report()
             failed = sum(t.status != "done" for t in self.tasks.values())
             final = "done" if failed == 0 else ("failed" if failed == len(self.tasks) else "partial")
             self._set_phase(final)
@@ -182,7 +192,8 @@ class Supervisor:
                 self.ws.cleanup()
             self.finished = time.time()
             self.store.update_run(self.run_id, status=self.phase,
-                                  final_output=self.final_output, finished_at=self.finished)
+                                  final_output=self.final_output, finished_at=self.finished,
+                                  budget_stop=self._budget_report() if self.budget_stop else None)
             try:
                 finish_run_metrics(self.store, self.run_id, len(self.slots),
                                    self.pred_critical_path_ms)
@@ -307,19 +318,90 @@ class Supervisor:
                          (s.started + s.pred_ms / 1000) if s.started and s.pred_ms else None)
                 for s in self.slots]
 
+    # budget (--max-cost)
+    def _attempt_cost(self, profile: AgentProfile, task: TaskState | None) -> tuple[float, str]:
+        """Conservative USD for one attempt (see Predictor.budget_cost), and its basis."""
+        kind, difficulty = (task.planned.type, task.planned.difficulty) if task else (None, None)
+        if self.sched:
+            return self.sched.pred.budget_cost(profile, kind, difficulty)
+        return fallback_attempt_cost(profile.effort), "fallback"
+
+    def _committed(self) -> float:
+        """Spent so far plus what the running attempts are expected to cost."""
+        return self.spent + sum(s.reserved for s in [*self.slots, self.special]
+                                if s.status == "busy")
+
+    def _budget_gate(self, task: TaskState, slot: SlotState | None) -> SlotState | None:
+        """The slot if its attempt fits the budget, else a cheaper idle slot that fits,
+        else None: wait while running attempts hold part of the budget (they may cost less
+        than expected), otherwise stop dispatch for the rest of the run."""
+        if slot is None or self.cfg.max_cost is None:
+            return slot
+        budget, committed = self.cfg.max_cost, self._committed()
+        cost, basis = self._attempt_cost(slot.profile, task)
+        if committed + cost > budget:
+            others = sorted(((self._attempt_cost(s.profile, task)[0], s.name, s)
+                             for s in self.slots if s.status == "idle" and s is not slot
+                             and s.name not in task.tried_agents), key=lambda x: x[:2])
+            fit = next(((c, s) for c, _, s in others if committed + c <= budget), None)
+            if fit is None and committed > self.spent:
+                if task.key not in self._budget_waits:
+                    self._budget_waits.add(task.key)
+                    self.log(f"budget: {task.key} waits for running attempts to finish "
+                             f"(~${cost:.2f} needed, ${budget - committed:.2f} uncommitted)")
+                return None
+            if fit is None:
+                self.budget_stop = (f"{task.key} on {slot.name} would cost about ${cost:.2f} "
+                                    f"({basis}) with ${committed:.2f} spent or committed of "
+                                    f"${budget:.2f}")
+                self.log(f"budget: stopping dispatch: {self.budget_stop}")
+                return None
+            self.log(f"budget: {task.key} goes to {fit[1].name} (~${fit[0]:.2f}) instead of "
+                     f"{slot.name} (~${cost:.2f})")
+            cost, slot = fit
+        slot.reserved = cost
+        return slot
+
+    def _review_fits_budget(self) -> bool:
+        if self.cfg.max_cost is None:
+            return True
+        cost, basis = self._attempt_cost(self._reviewer_profile(), None)
+        if self._committed() + cost <= self.cfg.max_cost:
+            self.special.reserved = cost
+            return True
+        reason = (f"the review would cost about ${cost:.2f} ({basis}) with "
+                  f"${self._committed():.2f} spent of ${self.cfg.max_cost:.2f}")
+        self.budget_stop = self.budget_stop or reason
+        self.review_skipped_for_budget = True
+        self.log(f"budget: skipping the review: {reason}")
+        return False
+
+    def _budget_report(self) -> str:
+        skipped = [k for k, t in self.tasks.items() if t.status == "skipped_budget"]
+        lines = [f"Budget ${self.cfg.max_cost:.2f} stopped the run: {self.budget_stop}.",
+                 f"Spent ${self.spent:.2f}"
+                 + (f" ({self.unknown_cost_attempts} attempt(s) of unknown cost counted at "
+                    "their predicted cost)" if self.unknown_cost_attempts else "") + ".",
+                 "Not run (budget): " + (", ".join(skipped) or "none") + "."]
+        if self.review_skipped_for_budget:
+            lines.append("The final review was skipped.")
+        return "\n".join(lines)
+
     def _pick_slot(self, task: TaskState) -> SlotState | None:
         """Live: the scheduler's choice (None = wait). Otherwise first fit, with the
-        scheduler's choice recorded next to it (shadow)."""
+        scheduler's choice recorded next to it (shadow). Either way the attempt must fit
+        --max-cost."""
         if not self.sched:
-            return self._free_slot(task)
+            return self._budget_gate(task, self._free_slot(task))
         try:
             now = time.time()
             views = self._task_views()
             choice = self.sched.choose(views[task.key], self._slot_views(), task.tried_agents,
-                                       views, now, spent=self.cost, max_cost=self.cfg.max_cost)
+                                       views, now, spent=self._committed(),
+                                       max_cost=self.cfg.max_cost)
         except Exception as exc:  # noqa: BLE001 - fall back to first fit
             self.log(f"scheduler failed for {task.key}: {exc}; first fit")
-            return self._free_slot(task)
+            return self._budget_gate(task, self._free_slot(task))
         by_name = {s.name: s for s in self.slots}
         if self.live:
             if choice.slot is None:
@@ -333,8 +415,9 @@ class Supervisor:
                 self.log(f"{task.key}: {choice.reason}")
         else:
             slot = self._free_slot(task)
-            if slot is None:
-                return None
+        slot = self._budget_gate(task, slot)
+        if slot is None:
+            return None
         p = self.sched.predict(views[task.key], slot.profile)
         task.sched = {
             "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
@@ -486,6 +569,8 @@ class Supervisor:
                     ranks = self.sched.ranks(self._task_views(), time.time())
                     ready.sort(key=lambda t: -ranks.get(t.key, 0.0))
                 for task in ready:
+                    if self.budget_stop:
+                        break
                     if self._overlaps_running(task):
                         continue
                     slot = self._pick_slot(task)
@@ -508,7 +593,9 @@ class Supervisor:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
         for t in self.tasks.values():
-            if t.status == "pending":
+            if t.status == "pending" and self.budget_stop:
+                self._finish_task(t, "skipped_budget", error=f"budget: {self.budget_stop}")
+            elif t.status == "pending":
                 self._finish_task(t, "skipped", error="never became ready")
 
     def _ready(self) -> list[TaskState]:
@@ -687,6 +774,13 @@ class Supervisor:
             slot.cost += res.cost_usd or 0.0
             self.tokens += res.total_tokens
             self.cost += res.cost_usd or 0.0
+            if res.cost_usd is not None:
+                self.spent += res.cost_usd
+            elif self.cfg.max_cost is not None:
+                # unknown cost (an unpriced model): count what it was expected to cost
+                self.spent += slot.reserved or self._attempt_cost(profile, task)[0]
+                self.unknown_cost_attempts += 1
+            slot.reserved = 0.0
             slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
             slot.pred_ms = None
         return res

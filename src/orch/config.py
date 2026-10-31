@@ -78,7 +78,7 @@ class Config:
     keep_worktrees: bool = False
     mode: str = DEFAULT_MODE  # see modes.py; explicit flags override its defaults
     require_checks: bool | None = None  # a failed attempt check fails the attempt
-    max_cost: float | None = None  # USD budget for the run's worker attempts
+    max_cost: float | None = None  # hard USD budget for the run (see Supervisor._budget_gate)
     reviewer: AgentProfile | None = None  # None: picked by the mode (default: the planner)
     profiles_explicit: bool = False  # the lineup came from -a, so the mode may not pick
     scheduler: str = "shadow"

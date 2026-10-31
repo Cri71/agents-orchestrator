@@ -70,7 +70,7 @@ directory; use a scratch copy for anything you care about. See [Workspaces](#wor
 | `--max-attempts` | by mode (2 low, 3 otherwise) | tries per task before it is marked failed |
 | `--mode` | medium | `low`, `medium` or `high`: how the run trades cost against time and quality, see [Run modes](#run-modes) |
 | `--require-checks` | on in high mode | a failed `--check` after an attempt fails the attempt, which is retried with the check output |
-| `--max-cost` | | USD budget; when the predicted total would exceed it, tasks get the cheapest slot |
+| `--max-cost` | | hard USD budget for the run, see [Budget](#budget-max-cost); orch exits 3 when it stopped the run |
 | `--scheduler` | shadow | `shadow`: first fit, the scheduler's choice only recorded; `live`: the critical-path scheduler dispatches fanout runs |
 | `--predictions` | bundled file | predictions file used as the prior, or `off` for the hardcoded priors; see [Predictions](#predictions) |
 | `--prior-k` | from the file | debugging: override the predictions file's `k` (history weighs `n / (n + k)`) |
@@ -342,11 +342,42 @@ Every time a slot frees up or a task becomes ready it:
    on tasks with slack. The planner's `agent` hint is a 5% bonus;
 4. may hold a critical-path task back for a busy, better slot that frees up sooner than
    the time the task would lose on an idle one (not in `low` mode);
-5. with `--max-cost`, gives a task the cheapest slot when the predicted total would exceed
-   the budget, and logs the downgrade.
+5. with `--max-cost`, gives a task the cheapest slot when this attempt plus the cheapest
+   attempt of every other unstarted task would pass the budget, and logs the downgrade.
+   This is the step before the hard stop below.
 
 `--scheduler shadow`, the default, keeps first-fit dispatch and only records the choice,
 so predictions can be compared with what happened before they steer anything.
+
+### Budget (`--max-cost`)
+
+`--max-cost USD` is a hard budget on what the run spends: every agent call, including
+the planner. orch tracks actual spend as attempts finish: the cost Claude reports,
+the estimated cost for Codex, and, for a model missing from the price table, the
+attempt's predicted cost (never $0).
+
+Before each worker attempt (retries included) and before the final review, orch
+predicts that attempt's cost conservatively:
+
+1. the 90th percentile of the profile's own costs for that task type and difficulty,
+   else for any task;
+2. else the prior's 90th-percentile tokens (median if that's all there is) at local
+   prices;
+3. else a per-effort amount from `[budget_fallback]` in `prices.toml` ($1 by default,
+   $0.25 to $4 by effort), which you can override in `~/.orch/prices.toml`.
+
+If spent + running attempts' predictions + this attempt would pass the budget, orch
+first tries a cheaper idle slot. While other attempts are still running, it waits for
+them. When nothing is running and nothing fits:
+
+- it starts nothing more;
+- it marks the remaining tasks `skipped_budget` and skips the review;
+- it writes what was spent and skipped to `runs.budget_stop`, the final output and the
+  terminal;
+- it exits with code 3.
+
+The planner is not gated, because nothing can be predicted before it runs, but its cost
+counts.
 
 ### Cost of CLIs that don't report it
 

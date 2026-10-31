@@ -207,6 +207,7 @@ class Store:
             "topology_reason": "TEXT", "mode": "TEXT",
             "orch_version": "TEXT", "cli_versions": "TEXT", "prompts_hash": "TEXT",
             "predictions": "TEXT",  # JSON: which predictions file was the prior
+            "budget_stop": "TEXT",  # --max-cost stopped dispatch: what was skipped and why
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
