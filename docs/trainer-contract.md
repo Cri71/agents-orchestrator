@@ -1,0 +1,164 @@
+# Contract between orch and orch_trainer
+
+orch records metrics, exports them, and reads a predictions file. Training happens in a
+separate repository (`~/projects/orch_trainer`), which reads the export and writes the
+predictions file. Neither side imports the other's code. This document is the whole
+interface. A change to either format bumps its version number.
+
+```
+orch export --anonymized -o attempts.jsonl   →  orch_trainer  →  predictions.json
+                                                                   ↓ committed to
+                                                     src/orch/data/predictions.json
+```
+
+## 1. Export: `orch export --anonymized`
+
+The export is JSON Lines with one object per finished attempt (planner, worker and
+reviewer), in attempt id order. It goes to stdout, or to a file with `-o FILE`. Running
+attempts and cancelled attempts are skipped. Every row has exactly the keys below, in
+this order. A value is `null` when orch did not record it, which is the case for older
+runs and for planner and reviewer rows.
+
+`export_format_version` is `1`.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `export_format_version` | int | `1` |
+| `orch_version` | string | orch version that ran the attempt (`orch.__version__`) |
+| `cli_version` | string | version of the attempt's CLI from `<cli> --version`, e.g. `2.1.4` |
+| `prompts_hash` | string | hash of orch's prompt files at run time (16 hex chars) |
+| `run_id`, `task_id`, `attempt_id` | int | opaque local ids for grouping attempts of one task or run; not stable across machines |
+| `role` | string | `planner`, `worker` or `reviewer` |
+| `cli` | string | `claude` or `codex` |
+| `model` | string | model requested with `--model`; `null` means the CLI default |
+| `model_resolved` | string | model the CLI reported using |
+| `effort` | string | reasoning effort; `null` means the CLI default |
+| `task_type` | string | the planner's tag, e.g. `bugfix` or `code`; `null` when untagged |
+| `difficulty` | string | `easy`, `medium` or `hard`; `null` when untagged |
+| `topology` | string | `solo` or `fanout` (`auto` is resolved to one of them) |
+| `mode` | string | `low`, `medium` or `high` |
+| `prompt_chars_bucket` | string | task prompt length: `<500`, `500-1999`, `2000-7999`, `8000+` |
+| `planned_files_bucket` | string | files the planner listed for the task: `0`, `1`, `2-3`, `4-7`, `8-15`, `16+` |
+| `depends_on_bucket` | string | the task's dependencies, same buckets |
+| `files_changed_bucket` | string | files the attempt changed (worktree mode), same buckets |
+| `status` | string | `ok`, `failed`, `timeout`, `stalled` or `check_failed` |
+| `attempt_no` | int | 1 for the first try at a task, 2 for its first retry, and so on |
+| `retries` | int | retries the task needed in total (task attempts − 1) |
+| `retry_reason` | string | why this attempt led to a retry: its status, or `merge_conflict` |
+| `accepted` | bool | the attempt is the one whose result the task kept |
+| `duration_ms` | int | wall time of the attempt |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | int | as the CLI reported them. Codex counts cached input inside `input_tokens`; Claude does not |
+| `cost_usd` | number | USD, either reported by the CLI or estimated by orch |
+| `cost_source` | string | `reported`, `estimated`, or `null` when unknown |
+| `checks_run` | int | `--check` commands run after this attempt |
+| `checks_passed` | bool | all of them passed; `null` when none ran |
+| `reviewer_score` | number | 0–1 score from the reviewer agent |
+| `human_score` | number | 0–1 score from `orch rate` |
+| `rework` | bool | the result was later marked for rework |
+
+**Never exported:** goals, task titles and prompts, plans, agent output, `RESULT`
+blocks, diffs, file paths and file names, working directories, repository and branch
+names, error messages, check output, reviewer text, and the notes from `orch rate` and
+`orch rework`. The export query does not select these columns. Prompts and file lists
+appear only as the size buckets above. `tests/test_predictions.py::test_export_has_no_free_text`
+plants a marker string in each of these places and fails if it shows up in the export.
+
+## 2. Predictions file: `src/orch/data/predictions.json`
+
+The file is validated against [`predictions.schema.json`](predictions.schema.json) on
+load. Its `format_version` is `1`.
+
+```json
+{
+  "format_version": 1,
+  "generated_at": "2026-11-01T00:00:00Z",
+  "trainer_commit": "<orch_trainer git commit>",
+  "min_orch_version": "0.1.0",
+  "features": ["cli", "model", "effort", "task_type", "difficulty"],
+  "buckets": [
+    {"key": {"cli": "claude", "model": "opus", "effort": "low",
+             "task_type": "bugfix", "difficulty": "medium"},
+     "n": 42,
+     "duration_s": {"p50": 310, "p90": 900},
+     "tokens_in": {"p50": 21000}, "tokens_out": {"p50": 3400},
+     "tokens_cache_read": {"p50": 180000}, "tokens_cache_write": {"p50": 15000},
+     "pass_rate": 0.88, "rework_rate": 0.05, "quality": 0.82}
+  ],
+  "fallbacks": {
+    "buckets": [{"key": {"cli": "claude", "effort": "low"}, "n": 300, "...": "..."}],
+    "default": {"n": 2000, "duration_s": {"p50": 360}, "pass_rate": 0.85}
+  }
+}
+```
+
+### Keys and lookup
+
+- A `key` contains some of the five features. Their values mean the same as the export
+  columns `cli`, `model` (the requested model, not the resolved one), `effort`,
+  `task_type` and `difficulty`.
+- A feature that is absent from a key, or set to `"*"`, matches anything. `null` matches
+  only a missing value: the CLI default model or effort, or an untagged task.
+- orch looks at `buckets` and `fallbacks.buckets` together. Among the buckets whose key
+  matches, it takes the one with the most features that are not wildcards. Ties go to
+  the larger `n`, then to the earlier bucket in the file. When nothing matches, it uses
+  `fallbacks.default`.
+- Coarser buckets (for example `cli` + `effort`, or `difficulty` alone) go in
+  `fallbacks.buckets`. They let a new model name or an untagged task get a sensible
+  prior.
+
+### Stats
+
+| Field | Required | Meaning | Used by orch as |
+| --- | --- | --- | --- |
+| `n` | yes | tasks behind the bucket | shown and used for tie-breaks only |
+| `duration_s.p50` | yes | median attempt wall time, seconds | predicted time |
+| `duration_s.p90` | no | 90th percentile | not used yet |
+| `tokens_in`, `tokens_out` `.p50` | no | median `input_tokens` / `output_tokens` | predicted tokens; with the cache fields, the input to orch's price table |
+| `tokens_cache_read`, `tokens_cache_write` `.p50` | no | median cache tokens | added to the token count and priced |
+| `pass_rate` | yes | share of worker attempts that were accepted | chance an attempt is accepted |
+| `quality` | no | mean `COALESCE(human_score, reviewer_score)` of accepted attempts | predicted quality (0.75 if absent) |
+| `rework_rate` | no | share of accepted attempts later marked for rework | not used yet |
+
+orch ignores fields it doesn't know inside a bucket, so the trainer can add fields
+without bumping the version. Top-level fields and key features are fixed.
+
+**Dollars are never read from the file.** orch prices the predicted tokens with its own
+price table (`src/orch/prices.toml` plus `~/.orch/prices.toml`). Claude models are not
+in that table, because Claude reports its own cost, so a bundled prior for Claude has no
+cost and only local history supplies one.
+
+### Versions and failure handling
+
+orch logs one warning and falls back to its hardcoded priors when:
+
+- the file is missing or is not valid JSON;
+- `format_version` is not `1`;
+- the file fails the schema;
+- `min_orch_version` is newer than the running orch, compared as dotted integers.
+
+### How orch combines it with local history
+
+For a profile and task, orch takes the user's own worker attempts with the same
+(cli, model, effort, task_type, difficulty), and `n` is the number of tasks among them.
+Each predicted quantity is
+
+    w × local + (1 − w) × prior,    w = n / (n + k)
+
+The default for `k` is 10, set by `--prior-k`. If one side lacks a quantity, for
+example the prior has no tokens, the other side's value is used. Each prediction is
+stored with `attempts.pred_source`:
+
+| `pred_source` | Meaning |
+| --- | --- |
+| `bundled` | no local history; the predictions file's bucket |
+| `hardcoded` | no local history and no usable file (missing, invalid, or `--predictions off`) |
+| `blended` | local history blended with the prior (see `runs.predictions` for which prior) |
+| `local` | local history only (`--prior-k 0`) |
+
+`runs.predictions` records the prior each run used: `{"source": "bundled", "path",
+"generated_at", "trainer_commit"}` or `{"source": "hardcoded"}`.
+
+The `predictions.json` shipped today has `trainer_commit` set to "none: encodes orch's
+hardcoded priors". It has no `buckets`, only fallbacks keyed by `difficulty` and
+`effort`, and they reproduce the hardcoded priors exactly. A test checks this. Until a
+trained file is committed, predictions without local history are the same as before.

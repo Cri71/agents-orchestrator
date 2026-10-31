@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import gitutil
+from . import __version__, gitutil, predictions
 from .agents import AgentResult, make_backend, run_agent
 from .checks import CheckResult, run_check
 from .config import Config
@@ -20,6 +21,7 @@ from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
                       worker_prompt)
 from .prices import estimate_cost
+from .prompt_files import prompts_hash
 from .scheduler import Predictor, Scheduler, SlotView, TaskView
 from .profiles import AgentProfile
 from .store import Store
@@ -124,7 +126,9 @@ class Supervisor:
             topology=None if self.topology == "auto" else self.topology,
             topology_reason=None if self.topology == "auto" else "explicit",
             base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
-            bench_id=self.cfg.bench_id, workspace=workspace, mode=self.cfg.mode)
+            bench_id=self.cfg.bench_id, workspace=workspace, mode=self.cfg.mode,
+            orch_version=__version__, prompts_hash=prompts_hash(),
+            cli_versions=json.dumps(await self._cli_versions()))
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
         self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
                  f"{self.cfg.cwd}: {lineup}")
@@ -210,6 +214,30 @@ class Supervisor:
         self.log("falling back to a single task with the whole goal")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal)]
 
+    async def _cli_versions(self) -> dict[str, str | None]:
+        """`<cli> --version` for every backend this run may call; None when it fails."""
+        out: dict[str, str | None] = {}
+        profiles = [*self.cfg.profiles, self.cfg.planner, self.cfg.reviewer]
+        for backend in sorted({p.backend for p in profiles if p}):
+            binary = self.cfg.claude_bin if backend == "claude" else self.cfg.codex_bin
+            out[backend] = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    binary, "--version", stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL)
+            except OSError:
+                continue
+            try:
+                text, _ = await asyncio.wait_for(proc.communicate(), 10)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                continue
+            match = re.search(r"\d+(?:\.\d+)+", text.decode(errors="replace"))
+            if proc.returncode == 0 and match:
+                out[backend] = match.group(0)
+        return out
+
     # predictions and scheduling
     @property
     def live(self) -> bool:
@@ -218,7 +246,13 @@ class Supervisor:
 
     def _start_scheduler(self) -> None:
         try:
-            self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id),
+            bundle, warning = predictions.load(self.cfg.predictions)
+            if warning:
+                self.log(warning)
+            self.store.update_run(self.run_id, predictions=json.dumps(
+                bundle.describe() if bundle else {"source": "hardcoded"}))
+            self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id, bundle=bundle,
+                                             k=self.cfg.prior_k),
                                    self.cfg.params, [s.profile for s in self.slots])
         except Exception as exc:  # noqa: BLE001 - predictions must never fail a run
             self.sched = None
@@ -304,7 +338,8 @@ class Supervisor:
         p = self.sched.predict(views[task.key], slot.profile)
         task.sched = {
             "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
-            "pred_cost": p.cost, "pred_quality": p.quality, "rank_ms": choice.rank_ms,
+            "pred_cost": p.cost, "pred_quality": p.quality, "pred_source": p.source,
+            "rank_ms": choice.rank_ms,
             "slack_ms": choice.slack_ms,
             "sched_json": json.dumps({"mode": "live" if self.live else "shadow",
                                       "dispatched": slot.name, **choice.sched_json()})}

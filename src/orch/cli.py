@@ -1,5 +1,5 @@
 """Command line entry point: `orch`, `orch run`, `orch runs`, `orch show`, `orch stats`,
-`orch rate`, `orch rework`, `orch apply`, `orch bench`."""
+`orch rate`, `orch rework`, `orch apply`, `orch bench`, `orch export`."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
-                     default_db_path)
+from .config import (BACKENDS, PERMISSIONS, PRIOR_K, SCHEDULERS, TOPOLOGIES, WORKSPACES,
+                     Config, default_db_path)
 from .modes import DEFAULT_MODE, MODES
 from .profiles import parse_spec
 from .store import Store
@@ -51,9 +51,14 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-cost", type=float, metavar="USD",
                    help="budget: when the predicted total would exceed it, tasks get the "
                         "cheapest slot")
-    p.add_argument("--scheduler", choices=SCHEDULERS, default="live",
-                   help="live: the critical-path scheduler dispatches (default). shadow: first "
-                        "fit, the scheduler's choice only recorded")
+    p.add_argument("--scheduler", choices=SCHEDULERS, default="shadow",
+                   help="shadow: first fit, the scheduler's choice only recorded (default). "
+                        "live: the critical-path scheduler dispatches")
+    p.add_argument("--predictions", metavar="PATH|off",
+                   help="predictions file used as the prior (default: the one bundled with "
+                        "orch); 'off' uses the hardcoded priors")
+    p.add_argument("--prior-k", type=float, default=PRIOR_K, metavar="K",
+                   help=f"history weight n / (n + K) against the prior (default {PRIOR_K:g})")
     p.add_argument("--check", action="append", default=[], metavar="CMD",
                    help="shell command orch runs after each successful attempt and once at the "
                         "end, e.g. 'pytest -q'; results are recorded; repeatable")
@@ -127,6 +132,13 @@ def build_parser() -> argparse.ArgumentParser:
     rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rework.add_argument("--note")
 
+    export = sub.add_parser("export", help="write attempts as JSON lines for orch_trainer "
+                                           "(docs/trainer-contract.md)")
+    export.add_argument("--anonymized", action="store_true",
+                        help="features and outcomes only: no goals, prompts, paths, diffs, "
+                             "repo names or reviewer text (required; the only export)")
+    export.add_argument("-o", "--output", type=Path, help="file to write (default stdout)")
+
     bench = sub.add_parser("bench", help="run a benchmark suite under one or more configs")
     bench.add_argument("suite", help="suite directory, or a name under ./bench/")
     bench.add_argument("--config", action="append", required=True,
@@ -148,8 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = ("run", "runs", "show", "stats", "rate", "rework", "apply", "bench", "-h",
-                "--help", "--db")
+    commands = ("run", "runs", "show", "stats", "rate", "rework", "apply", "bench", "export",
+                "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
     for i, a in enumerate(argv[:-1]):  # `orch bench report SUITE`
@@ -175,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_apply(args, store)
         if args.cmd == "bench":
             return cmd_bench(args, store)
+        if args.cmd == "export":
+            return cmd_export(args, store)
         if args.cmd == "bench-report":
             return cmd_bench_report(args, store)
         build_parser().print_help()
@@ -216,6 +230,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             require_checks=args.require_checks,
             max_cost=args.max_cost,
             scheduler=args.scheduler,
+            predictions=args.predictions,
+            prior_k=args.prior_k,
             profiles_explicit=bool(profiles),
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
         )
@@ -513,28 +529,51 @@ def _stats_by_mode(store: Store) -> int:
 
 
 def _stats_predictions(store: Store) -> int:
-    """Median abs(log(actual / predicted)) per profile and task type: 0 is perfect,
-    0.69 means off by a factor of 2."""
+    """Median abs(log(actual / predicted)) per profile, task type and prediction source
+    (hardcoded, bundled, blended, local): 0 is perfect, 0.69 means off by a factor of 2."""
     import statistics
 
     from .scheduler import log_error
 
     groups: dict[tuple, list] = {}
     for r in store.prediction_rows():
-        groups.setdefault((r["backend"], r["model"], r["effort"], r["type"]), []).append(r)
+        groups.setdefault((r["backend"], r["model"], r["effort"], r["type"],
+                           r["pred_source"]), []).append(r)
     table = Table(title="Predicted vs actual (median |log(actual / predicted)|; 0.69 = off by 2x)")
-    for col in ("Profile", "Effort", "Type", "Attempts", "Time error", "Token error",
+    for col in ("Profile", "Effort", "Type", "Source", "Attempts", "Time error", "Token error",
                 "Scheduler agreed"):
         table.add_column(col)
-    for (backend, model, effort, kind), rows in sorted(groups.items(), key=str):
+    for (backend, model, effort, kind, source), rows in sorted(groups.items(), key=str):
         med = lambda xs: f"{statistics.median(xs):.2f}" if xs else "-"
         t_err = [e for r in rows if (e := log_error(r["wall_ms"], r["pred_ms"])) is not None]
         k_err = [e for r in rows if (e := log_error(r["tokens"], r["pred_tokens"])) is not None]
         agreed = sum(r["would_pick"] == r["agent"] for r in rows)
         table.add_row(f"{backend} {model or 'default'}", effort or "default", kind or "?",
-                      str(len(rows)), med(t_err), med(k_err), f"{agreed}/{len(rows)}",
+                      source or "-", str(len(rows)), med(t_err), med(k_err),
+                      f"{agreed}/{len(rows)}",
                       style="dim" if len(rows) < MIN_BUCKET else None)
     console.print(table)
+    return 0
+
+
+def cmd_export(args: argparse.Namespace, store: Store) -> int:
+    if not args.anonymized:
+        console.print("[red]only `orch export --anonymized` exists: rows hold features and "
+                      "outcomes, never prompts or code[/red]")
+        return 2
+    from .export import rows
+
+    out = args.output.open("w") if args.output else sys.stdout
+    try:
+        n = 0
+        for row in rows(store):
+            out.write(json.dumps(row) + "\n")
+            n += 1
+    finally:
+        if args.output:
+            out.close()
+    if args.output:
+        console.print(f"{n} attempts written to {args.output}")
     return 0
 
 

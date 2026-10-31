@@ -35,35 +35,39 @@ def add_history(store, profile, kind, difficulty, n, wall_ms, cost, quality=0.9,
 
 def test_prior_when_there_is_no_history(store):
     p = Predictor(store).predict(AgentProfile("claude", "x", "low"), "code", "hard")
-    assert p.source == "prior" and p.n == 0 and p.cost is None
+    assert p.source == "hardcoded" and p.n == 0 and p.cost is None
     assert p.ms == pytest.approx(15 * 60000 * 0.7) and p.quality == 0.75
 
 
-def test_exact_bucket_and_shrinkage(store):
+def test_history_blends_with_the_prior_by_count(store):
     add_history(store, FAST, "code", "easy", 5, 60_000, 0.5)
     add_history(store, FAST, "docs", "easy", 3, 30_000, 0.1, quality=0.6, fail_first=True)
-    pred = Predictor(store)
-    exact = pred.predict(FAST, "code", "easy")
-    assert (exact.source, exact.n, exact.ms, exact.cost, exact.success, exact.quality) == \
-        ("history", 5, 60_000, 0.5, 1.0, pytest.approx(0.9))
-    thin = pred.predict(FAST, "docs", "easy")  # 3 tasks: blended with every easy task
-    assert thin.source == "blend" and thin.n == 3
-    # docs: 6 attempts at 30s; all easy: 11 attempts, median 30s too, so only success moves
-    assert thin.ms == 30_000
-    assert thin.success == pytest.approx((3 * 0.5 + 8 * (8 / 11)) / 11)
-    assert thin.exp_ms == pytest.approx(30_000 / thin.success)
-    # another difficulty of the same profile: prior; another profile: prior
-    assert pred.predict(FAST, "code", "hard").source == "prior"
-    assert pred.predict(CHEAP, "code", "easy").source == "prior"
+    pred = Predictor(store)  # k = 10, hardcoded prior: 2 min, success 0.85, quality 0.75
+    code = pred.predict(FAST, "code", "easy")
+    w = 5 / 15
+    assert (code.source, code.n) == ("blended", 5)
+    assert code.ms == pytest.approx(w * 60_000 + (1 - w) * 120_000)
+    assert code.success == pytest.approx(w * 1.0 + (1 - w) * 0.85)
+    assert code.quality == pytest.approx(w * 0.9 + (1 - w) * 0.75)
+    assert code.cost == 0.5  # no prior cost: history only
+    docs = pred.predict(FAST, "docs", "easy")  # 3 tasks, 6 attempts, half accepted
+    assert docs.success == pytest.approx(3 / 13 * 0.5 + 10 / 13 * 0.85)
+    assert docs.exp_ms == pytest.approx(docs.ms / docs.success)
+    # another difficulty or another profile: the prior alone
+    assert pred.predict(FAST, "code", "hard").source == "hardcoded"
+    assert pred.predict(CHEAP, "code", "easy").source == "hardcoded"
+    # k = 0: history alone
+    only = Predictor(store, k=0).predict(FAST, "code", "easy")
+    assert (only.source, only.ms, only.success) == ("local", 60_000, 1.0)
 
 
 def test_profile_matches_the_resolved_model(store):
     add_history(store, AgentProfile("claude", "opus"), "code", "easy", 5, 1000, 0.1,
                 resolved="claude-opus-5-5")
     pred = Predictor(store)
-    assert pred.predict(AgentProfile("claude", "claude-opus-5-5"), "code", "easy").source == "history"
-    assert pred.predict(AgentProfile("claude", "opus"), "code", "easy").source == "history"
-    assert pred.predict(AgentProfile("claude", "opus", "high"), "code", "easy").source == "prior"
+    assert pred.predict(AgentProfile("claude", "claude-opus-5-5"), "code", "easy").source == "blended"
+    assert pred.predict(AgentProfile("claude", "opus"), "code", "easy").source == "blended"
+    assert pred.predict(AgentProfile("claude", "opus", "high"), "code", "easy").source == "hardcoded"
 
 
 @pytest.fixture
@@ -71,7 +75,7 @@ def two_speeds(store):
     add_history(store, FAST, "code", "medium", 5, 60_000, 1.0)
     add_history(store, CHEAP, "code", "medium", 5, 600_000, 0.1)
     add_history(store, WEAK, "code", "medium", 5, 30_000, 0.01, quality=0.5)
-    return Predictor(store)
+    return Predictor(store, k=0)  # history alone, so the numbers below are the history's
 
 
 def views(**tasks):
@@ -150,8 +154,11 @@ async def test_shadow_predictions_are_stored(cfg, store, monkeypatch, capsys):
     sup = Supervisor(cfg, store)
     run_id = await sup.run("build it")
     workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert json.loads(store.run(run_id)["predictions"])["source"] == "bundled"
     for a in workers:
-        assert a["pred_ms"] == 6 * 60000 and a["pred_quality"] == 0.75  # priors: no history
+        # the bundled file encodes the hardcoded priors; no history yet
+        assert a["pred_ms"] == 6 * 60000 and a["pred_quality"] == 0.75
+        assert a["pred_source"] == "bundled"
         assert a["rank_ms"] is not None and a["slack_ms"] is not None
         sched = json.loads(a["sched_json"])
         assert sched["mode"] == "shadow" and sched["dispatched"] == a["agent"]
@@ -162,7 +169,7 @@ async def test_shadow_predictions_are_stored(cfg, store, monkeypatch, capsys):
     # the next run predicts from this one
     run2 = await Supervisor(cfg, store).run("build it")
     w2 = [a for a in store.attempts(run2) if a["role"] == "worker"]
-    assert all(a["pred_ms"] < 60000 for a in w2)
+    assert all(a["pred_source"] == "blended" and a["pred_ms"] < 6 * 60000 for a in w2)
 
     from rich.console import Console
 
@@ -181,8 +188,10 @@ def plan(*tasks):
 
 
 @pytest.fixture
-def history(store):
-    """Untagged tasks, as the fake planner makes them: fast is pricey, cheap is slow."""
+def history(cfg, store):
+    """Untagged tasks, as the fake planner makes them: fast is pricey, cheap is slow.
+    The live scheduler uses them alone (k = 0)."""
+    cfg.scheduler, cfg.prior_k = "live", 0
     add_history(store, FAST, None, None, 5, 60_000, 1.0, quality=0.95)
     add_history(store, CHEAP, None, None, 5, 600_000, 0.1, quality=0.9)
 

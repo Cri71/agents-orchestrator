@@ -2,7 +2,7 @@
 
 For every (task, profile) the Predictor gives time, tokens, cost, the chance an attempt
 is accepted and the quality of an accepted attempt, from past worker attempts bucketed
-by (profile, task type, difficulty). The Scheduler ranks tasks by how much work depends
+by (profile, task type, difficulty), blended with a prior (predictions.py). The Scheduler ranks tasks by how much work depends
 on them (HEFT-style), finds each task's slack, and scores the idle slots:
 
     cost_term + lam * time_term
@@ -18,14 +18,18 @@ import statistics
 from dataclasses import dataclass
 from typing import Iterable
 
+from .config import PRIOR_K
+from .predictions import Bundle
+from .prices import estimate_cost
 from .profiles import AgentProfile
 from .store import Store
 from .topology import PRIOR_MINUTES
 
-MIN_BUCKET = 5  # tasks a bucket needs before it is used on its own
+# the hardcoded priors, used when there is no usable predictions file
+# (src/orch/data/predictions.json encodes these same numbers)
 PRIOR_QUALITY = 0.75
-PRIOR_SUCCESS = 0.85  # starting value; replaced by history as soon as there is any
-# attempt time relative to the CLI default effort; starting values
+PRIOR_SUCCESS = 0.85
+# attempt time relative to the CLI default effort
 EFFORT_FACTOR = {"minimal": 0.5, "low": 0.7, "medium": 1.0, "high": 1.4, "xhigh": 1.8,
                  "max": 2.2}
 CRITICAL_SLACK_MS = 1000  # a task with less slack than this is on the critical path
@@ -38,8 +42,8 @@ class Prediction:
     cost: float | None
     success: float
     quality: float
-    n: int  # tasks in the exact bucket
-    source: str  # history | blend | prior
+    n: int  # local tasks in the exact bucket
+    source: str  # hardcoded | bundled (prior only) | blended (history + prior) | local
 
     @property
     def exp_ms(self) -> float:
@@ -84,7 +88,14 @@ def _bucket(rows: list) -> _Bucket:
 
 
 class Predictor:
-    def __init__(self, store: Store, exclude_run: int | None = None):
+    """Each prediction blends the profile's own history for (type, difficulty) with a
+    prior: the bundled predictions file's best matching bucket, or the hardcoded priors
+    when there is no usable file. weight(history) = n / (n + k), n = local tasks."""
+
+    def __init__(self, store: Store, exclude_run: int | None = None,
+                 bundle: Bundle | None = None, k: float = PRIOR_K):
+        self.bundle = bundle
+        self.k = k
         self.rows = store.conn.execute(
             """SELECT a.backend, a.model, a.model_resolved, a.effort, t.type, t.difficulty,
                       a.task_id, a.wall_ms, a.cost_usd,
@@ -108,29 +119,47 @@ class Predictor:
             self._cache[key] = self._predict(profile, kind, difficulty)
         return self._cache[key]
 
+    def prior(self, profile: AgentProfile, kind: str | None,
+              difficulty: str | None) -> tuple[_Bucket, str]:
+        """The prior for a profile and task, and where it came from (bundled | hardcoded)."""
+        if self.bundle is None:
+            ms = (PRIOR_MINUTES.get(difficulty or "medium", PRIOR_MINUTES["medium"]) * 60000
+                  * EFFORT_FACTOR.get(profile.effort or "medium", 1.0))
+            return _Bucket(0, ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY), "hardcoded"
+        s, _ = self.bundle.lookup({"cli": profile.backend, "model": profile.model,
+                                   "effort": profile.effort, "task_type": kind,
+                                   "difficulty": difficulty})
+        tok = {f: (s.get(f"tokens_{f}") or {}).get("p50")
+               for f in ("in", "out", "cache_read", "cache_write")}
+        tokens = cost = None
+        if tok["in"] is not None and tok["out"] is not None:
+            extra = [tok["cache_read"] or 0, tok["cache_write"] or 0]
+            tokens = tok["in"] + tok["out"] + sum(extra)
+            # dollars always come from the local price table, never from the file
+            cost = estimate_cost(profile.backend, profile.model, tok["in"], tok["out"], *extra)
+        quality = s.get("quality")
+        return _Bucket(0, s["duration_s"]["p50"] * 1000, tokens, cost, s["pass_rate"],
+                       PRIOR_QUALITY if quality is None else quality), "bundled"
+
     def _predict(self, profile: AgentProfile, kind: str | None, difficulty: str | None) -> Prediction:
-        mine = [r for r in self.rows if _matches(r, profile)]
-        exact = _bucket([r for r in mine if r["type"] == kind and r["difficulty"] == difficulty])
-        wide = _bucket([r for r in mine if r["difficulty"] == difficulty])
-        prior_ms = (PRIOR_MINUTES.get(difficulty or "medium", PRIOR_MINUTES["medium"]) * 60000
-                    * EFFORT_FACTOR.get(profile.effort or "medium", 1.0))
-        if exact.tasks >= MIN_BUCKET:
-            parts, source = [(exact, 1.0)], "history"
-        elif exact.tasks + wide.tasks > 0:
-            # shrink a thin bucket toward the profile's numbers at this difficulty
-            parts, source = [(exact, exact.tasks), (wide, wide.tasks)], "blend"
-        else:
-            return Prediction(prior_ms, None, None, PRIOR_SUCCESS, PRIOR_QUALITY, 0, "prior")
+        local = _bucket([r for r in self.rows if _matches(r, profile)
+                         and r["type"] == kind and r["difficulty"] == difficulty])
+        prior, prior_source = self.prior(profile, kind, difficulty)
+        n = local.tasks
+        w = n / (n + self.k) if n + self.k > 0 else 0.0
+        source = prior_source if n == 0 else ("local" if w == 1 else "blended")
 
-        def blend(attr, default):
-            got = [(getattr(b, attr), w) for b, w in parts if getattr(b, attr) is not None and w]
-            if not got:
-                return default
-            return sum(v * w for v, w in got) / sum(w for _, w in got)
+        def blend(attr):
+            mine, base = getattr(local, attr), getattr(prior, attr)
+            if mine is None or n == 0:
+                return base
+            if base is None:
+                return mine
+            return w * mine + (1 - w) * base
 
-        return Prediction(ms=blend("ms", prior_ms), tokens=blend("tokens", None),
-                          cost=blend("cost", None), success=blend("success", PRIOR_SUCCESS),
-                          quality=blend("quality", PRIOR_QUALITY), n=exact.tasks, source=source)
+        return Prediction(ms=blend("ms"), tokens=blend("tokens"), cost=blend("cost"),
+                          success=blend("success"), quality=blend("quality"), n=n,
+                          source=source)
 
 
 @dataclass

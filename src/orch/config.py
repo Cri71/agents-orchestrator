@@ -22,6 +22,8 @@ WORKSPACES = ("auto", "worktree", "shared")
 # live: the critical-path scheduler dispatches fanout runs; shadow: first fit, with the
 # scheduler's choice only recorded
 SCHEDULERS = ("live", "shadow")
+# history weight n / (n + k) against the prior: k local tasks count as much as the prior
+PRIOR_K = 10.0
 
 CODEX_PERMISSION_ARGS = {
     # workspace-write: Codex edits the working directory, commands run sandboxed.
@@ -81,7 +83,10 @@ class Config:
     max_cost: float | None = None  # USD budget for the run's worker attempts
     reviewer: AgentProfile | None = None  # None: picked by the mode (default: the planner)
     profiles_explicit: bool = False  # the lineup came from -a, so the mode may not pick
-    scheduler: str = "live"
+    scheduler: str = "shadow"
+    # None: the bundled src/orch/data/predictions.json; "off": hardcoded priors; else a path
+    predictions: str | None = None
+    prior_k: float = PRIOR_K
 
     def __post_init__(self) -> None:
         if not 1 <= self.agents <= 10:
@@ -92,6 +97,8 @@ class Config:
             raise ValueError(f"mode must be one of {tuple(MODES)}")
         if self.scheduler not in SCHEDULERS:
             raise ValueError(f"scheduler must be one of {SCHEDULERS}")
+        if self.prior_k < 0:
+            raise ValueError("prior k must be at least 0")
         if self.max_cost is not None and self.max_cost <= 0:
             raise ValueError("max cost must be positive")
         if self.task_timeout <= 0 or self.stall_timeout <= 0:
@@ -132,7 +139,8 @@ class Config:
                 "require_checks": self.checks_required(),
                 "attempt_checks": self.checks_per_attempt(),
                 "quality_target": self.params["quality_target"], "lam": self.params["lam"],
-                "max_cost": self.max_cost, "scheduler": self.scheduler}
+                "max_cost": self.max_cost, "scheduler": self.scheduler,
+                "predictions": self.predictions, "prior_k": self.prior_k}
 
     def slot_profiles(self) -> list[AgentProfile]:
         if self.topology == "solo":  # one agent, the first profile listed
