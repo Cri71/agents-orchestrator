@@ -193,6 +193,9 @@ def test_cli_apply(cfg, repo, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(orch.cli, "console", Console(width=300))
     monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
     monkeypatch.setenv("FAKE_WRITE", "out-{key}.txt={key}")
+    for var in ("GIT_AUTHOR", "GIT_COMMITTER"):  # `orch apply` merges as the user
+        monkeypatch.setenv(f"{var}_NAME", "t")
+        monkeypatch.setenv(f"{var}_EMAIL", "t@t")
     db = str(tmp_path / "a.db")
     base = ["--db", db, "run", "x", "--no-tui", "-C", str(repo), "-n", "2"]
     assert main(base + ["--apply"]) == 2  # no checks, no --force
