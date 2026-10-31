@@ -9,7 +9,7 @@ from typing import Any, Iterator
 
 from .store import Store
 
-EXPORT_FORMAT_VERSION = 1
+EXPORT_FORMAT_VERSION = 2  # 2: adds `explored`
 
 FIELDS = (
     "export_format_version", "orch_version", "cli_version", "prompts_hash",
@@ -20,7 +20,7 @@ FIELDS = (
     "status", "attempt_no", "retries", "retry_reason", "accepted",
     "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
     "cost_usd", "cost_source", "checks_run", "checks_passed",
-    "reviewer_score", "human_score", "rework",
+    "reviewer_score", "human_score", "rework", "explored",
 )
 
 PROMPT_CHAR_EDGES = (500, 2000, 8000)
@@ -58,6 +58,9 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
                   a.wall_ms, a.input_tokens, a.output_tokens, a.cache_read_tokens,
                   a.cache_write_tokens, a.cost_usd, a.cost_source, a.reviewer_score,
                   a.human_score, a.rework, a.files_changed,
+                  json_extract(a.sched_json, '$.explored') AS explored,
+                  json_extract(a.sched_json, '$.choice') = json_extract(a.sched_json, '$.dispatched')
+                      AS followed,
                   t.type, t.difficulty, LENGTH(t.prompt) AS prompt_chars, t.files AS t_files,
                   t.depends_on, t.attempts AS task_attempts,
                   a.id = t.accepted_attempt_id AS accepted,
@@ -96,4 +99,7 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
             "checks_passed": None if not r["checks_run"] else bool(r["checks_ok"]),
             "reviewer_score": r["reviewer_score"], "human_score": r["human_score"],
             "rework": bool(r["rework"]),
+            # the attempt ran on a profile picked to explore it (in shadow mode only when
+            # first fit happened to dispatch the scheduler's choice)
+            "explored": None if r["explored"] is None else bool(r["explored"] and r["followed"]),
         }
