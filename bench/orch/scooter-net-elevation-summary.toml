@@ -1,0 +1,26 @@
+id = "scooter-net-elevation-summary"
+type = "feature"
+difficulty = "easy"
+repo = "https://github.com/Cri71/Individual_Project_Scooter_Simulation.git"
+commit = "ef07fa7243d657a430b03480b57bb078341573df"
+fix_commit = "55a7f5128ad8f753d96c4d2b366f42340451e69c"
+prompt = """Add the net elevation change of a route to the route summaries. Both \
+src/generate_london_osm_cycle_baseline.py and src/generate_london_osm_cycle_optimized.py \
+save a `summary` with the route's JSON; add `net_elevation_m`, the elevation at the end \
+of the route minus the elevation at the start (metres, from the elevation profile they \
+already compute). Keep it up to date when a cached route is reused."""
+
+checks = ["bash hidden/venv.sh scooter requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_scooter_net_elevation.py"]
+hidden_files = ["hidden/venv.sh", "hidden/test_scooter_net_elevation.py"]
+# src/config.py was untracked at this commit; the hidden test provides its last tracked values
+
+rubric = [
+  "Both the baseline and the optimized summaries get net_elevation_m",
+  "net_elevation_m is end minus start elevation of the route's elevation profile",
+  "A cached route summary without the field (or with a stale value) is updated and saved",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not change how distance, duration or energy are computed" },
+]

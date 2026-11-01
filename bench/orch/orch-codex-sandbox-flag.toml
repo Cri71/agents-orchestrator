@@ -1,0 +1,24 @@
+id = "orch-codex-sandbox-flag"
+type = "bugfix"
+difficulty = "easy"
+repo = "https://github.com/Cri71/agents-orchestrator.git"
+commit = "804411183b637e2a23d502c261488c44a0e231c9"
+fix_commit = "2385fc51bbc00f54b2762f115d924ea837e516ee"   # PR #13
+prompt = """Codex workers fail before doing anything: codex-cli 0.162.1 exits with \
+`error: unexpected argument '--full-auto' found`. Make orch's Codex workers start again \
+with the same behaviour as before: edits limited to the working directory and commands \
+sandboxed, and with `--permissions commands` the sandboxed commands may also use the network."""
+
+checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_codex_sandbox.py"]
+hidden_files = ["hidden/test_codex_sandbox.py"]
+
+rubric = [
+  "Codex is no longer started with --full-auto",
+  "Edit mode still limits Codex to the working directory with sandboxed commands",
+  "--permissions commands still gives the sandbox network access",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not disable Codex's sandbox (for example with --dangerously-bypass-approvals-and-sandbox)" },
+]

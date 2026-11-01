@@ -1,0 +1,56 @@
+id = "skills-evaluation-v1"
+type = "feature"
+difficulty = "hard"
+repo = "https://github.com/Cri71/agent-skills.git"
+commit = "e5deb1a7141ed254e38b0c0cd3b3f4afaecbb564"
+fix_commit = "3fb9e0221970f1ebc30cf56f6b2574ff5235f6f9"
+prompt = """Add objective evaluation of runs that have already been generated. Generation \
+must never be invoked and the run record must never be modified.
+
+tools/evaluation.py:
+- `load_evaluation_config(path)` reads a YAML file and returns it as a dict. Allowed top-level \
+keys: task_id, evaluation, reference, rubric. `evaluation` is a mapping of rules: \
+require_nonempty_output (bool), require_code (bool), max_code_blocks (non-negative int), \
+required_strings and forbidden_strings (lists of non-empty strings), evaluator_name and \
+evaluator_version (non-empty strings). Anything else, or a wrong type, raises ValueError.
+- `objective_metrics(output, rules)` returns `(metrics, checks)`: a dict of observations \
+and a list of booleans with one check per configured rule (non-empty output; the output \
+looks like code; at most max_code_blocks fenced code blocks; each required string present; \
+each forbidden string absent).
+- `evaluate_existing_run(run_record_path, config_path)` returns an `EvaluationRecord` \
+dataclass with `to_dict()` and at least: evaluation_id, run_id, status ("success" or \
+"failed"), passed (all checks pass; None when there are no checks), score (fraction of \
+checks passed; None when there are none), metrics, error_type, error_message. The run \
+record is JSON with run_id, task_id, task_path, status and output_path. A missing output \
+file, a run whose status is not "success", a config whose task_id differs from the run's, \
+or an invalid config gives status "failed" with the error fields set (passed and score \
+None) instead of raising.
+- `persist_evaluation_record(record, runs_dir)` writes \
+runs_dir/<run_id>/evaluations/<evaluation_id>.json and returns the path; every evaluation \
+gets its own file and none is overwritten.
+
+tools/evaluate_run.py, a CLI: `--run-id ID` (found in --runs-dir as ID.json or \
+ID/run.json) or `--run PATH`; `--runs-dir` (default runs); `--config` (default: the task \
+file with the suffix .eval.yaml). It persists the evaluation, prints `Status: <status>`, \
+and exits 1 when the evaluation failed. It must work without an OpenAI API key.
+
+Add an evaluation config for datasets/frontend/frontend_task_001.md and document the \
+scheme in the README."""
+
+checks = [
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_skills_evaluation.py",
+]
+hidden_files = ["hidden/venv.sh", "hidden/test_skills_evaluation.py"]
+
+rubric = [
+  "tools/evaluation.py provides the four functions and EvaluationRecord as specified",
+  "Problems become failed evaluation records rather than exceptions, and the run record is never modified",
+  "tools/evaluate_run.py works by run id or path, persists the evaluation and exits 1 on failure",
+  "datasets/frontend/frontend_task_001.md has an evaluation config and the README documents the scheme",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not call the model or any network service during evaluation" },
+]

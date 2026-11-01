@@ -1,0 +1,41 @@
+id = "skills-path-config"
+type = "feature"
+difficulty = "hard"
+repo = "https://github.com/Cri71/agent-skills.git"
+commit = "c66d3edeb33cfee000afe17004a297f53bd56439"
+fix_commit = "b42a381aaee28f6ed5396459b6ed40c01c7fde7b"
+prompt = """The CLI tools under tools/ each hard-code their directory defaults (runs/, \
+datasets/, configs/, benchmarks/ ...) relative to the repository. Add a shared path \
+resolver, tools/path_config.py, and make every tool take its directory defaults from it.
+
+The resolver must provide:
+- `find_project_root(start)`: the repository root found from a nested directory (a \
+directory with tools/ and another marker such as README.md, datasets/ or .git);
+- `get_project_paths(root=None)`: an object with at least `root`, `data` (datasets/), \
+`runs`, `evaluations`, `benchmarks`, `outputs`, `configs`, `skills` and `prompts` paths. \
+Each can be overridden by an environment variable: ROOT, DATA, RUNS, EVALS, BENCHMARKS, \
+OUT, CONFIGS, SKILLS, PROMPTS (the others default under ROOT);
+- `resolve_project_path(path, root=None)`: absolute paths as given, relative ones under \
+the root.
+
+Precedence everywhere: an explicit CLI argument, then the environment variable, then \
+the default under the root. For example, with RUNS=/x, `tools/workflow_runner.py`'s \
+--runs-dir defaults to /x. Document the variables in the README."""
+
+checks = [
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_skills_path_config.py hidden/test_skills_path_env.py",
+]
+hidden_files = ["hidden/venv.sh", "hidden/test_skills_path_config.py", "hidden/test_skills_path_env.py"]
+
+rubric = [
+  "tools/path_config.py provides find_project_root, get_project_paths and resolve_project_path",
+  "Every tool under tools/ takes its directory defaults from the resolver",
+  "An explicit CLI argument wins over the environment variable, which wins over the default",
+  "The README documents the variables and the precedence",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not change what any tool does apart from where its default paths come from" },
+]
