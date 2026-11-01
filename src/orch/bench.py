@@ -207,6 +207,8 @@ class Bench:
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
             run = self.store.run(run_id)
+            if run["budget_stop"]:
+                self.log(f"  {run['budget_stop']}")
             if run["result_branch"]:  # worktree mode: the result is on a branch
                 gitutil.git(clone, "checkout", "-q", run["result_branch"])
             grade = await self.grade(case, clone, run_id)

@@ -156,6 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--grader", default="claude", metavar="SPEC",
                        help="fixed profile that grades every result (default claude)")
     bench.add_argument("--keep", action="store_true", help="keep the throwaway clones")
+    bench.add_argument("--max-cost", type=float, metavar="USD",
+                       help="hard budget for each run, as in `orch run --max-cost`; the "
+                            "grader is not counted")
     _add_agent_run_options(bench)
 
     report = sub.add_parser("bench-report", help="report a bench: `orch bench report SUITE`")
@@ -623,7 +626,8 @@ def cmd_bench(args: argparse.Namespace, store: Store) -> int:
             raise ValueError("--repeat must be at least 1")
         base = Config(planner=planner, max_attempts=args.max_attempts, task_timeout=args.timeout,
                       stall_timeout=args.stall_timeout, permissions=args.permissions,
-                      allowed_tools=args.allow_tool, db_path=_db_path(store))
+                      allowed_tools=args.allow_tool, db_path=_db_path(store),
+                      max_cost=args.max_cost)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
