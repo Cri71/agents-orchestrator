@@ -37,6 +37,8 @@ if "You are the grader" in prompt:
     failing = os.environ.get("FAKE_GRADE_FAIL", "").split(",")
     ids = re.findall(r"^([RN]\d+): ", prompt, re.M)
     grades = {i: {"pass": i not in failing, "reason": "fake"} for i in ids}
+    with open(os.path.join(state, "grader-prompt.txt"), "w") as f:
+        f.write(prompt)
     finish(os.environ.get("FAKE_GRADE") or "Looks fine.\nGRADES: " + json.dumps(grades))
 if "You are the reviewer" in prompt:
     with open(os.path.join(state, "reviewer-prompt.txt"), "w") as f:

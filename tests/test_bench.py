@@ -194,6 +194,15 @@ async def test_bench_end_to_end(cfg, store, suite, monkeypatch):
     assert len(rep["missed_skills"]) == 4  # no run loaded the expected skill
 
 
+async def test_grader_sees_the_workers_reply(cfg, store, suite, tmp_path):
+    """A task that asks a question answers in the reply, not the diff: the grader gets
+    the workers' final messages (not the reviewer's verdict)."""
+    await Bench(store, cfg, CLAUDE, log=lambda _: None).run(suite, [parse_config("solo:claude")], 1)
+    prompt = (tmp_path / "grader-prompt.txt").read_text()
+    reply = prompt.split("The agent's final reply (for a question, this is the answer):")[1]
+    assert "done t1" in reply and "FINAL:" not in reply
+
+
 async def test_bench_failures_score_zero_or_partial(cfg, store, suite, monkeypatch):
     bench = Bench(store, cfg, CLAUDE, log=lambda _: None)
     (case,) = load_suite(suite)
