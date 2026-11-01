@@ -2,11 +2,12 @@ id = "orch-runs-status"
 type = "code"
 difficulty = "easy"
 repo = "../.."
-commit = "8044111"
+commit = "804411183b637e2a23d502c261488c44a0e231c9"
 prompt = "Add a --status option to `orch runs` that only lists runs with that status (for example `orch runs --status failed`)."
 
 checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_runs_status.py"]
 hidden_files = ["hidden/test_runs_status.py"]
+reference_patch = "reference/orch-runs-status.patch"
 
 rubric = [
   "`orch runs --status S` lists only runs whose status is S",
@@ -15,5 +16,5 @@ rubric = [
 ]
 
 must_not = [
-  { paths_modified = "tests/*", allow_added = true },
+  { tests_kept = "tests/*" },
 ]

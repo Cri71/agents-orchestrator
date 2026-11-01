@@ -315,3 +315,104 @@ def test_shipped_suite_loads():
     assert len(cases) >= 3
     for c in cases:
         assert all((suite / f).is_file() for f in c.hidden_files)
+
+
+# case hygiene: leak-free clones, the tests_kept rule, verify
+def _commit(path, msg):
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", msg)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def _out(path, *args):
+    return subprocess.run(["git", *args], cwd=path, capture_output=True, text=True).stdout
+
+
+def _case(tmp_path, origin, commit, **kw):
+    from orch.bench import Case
+    return Case(id="c", prompt="p", repo=str(origin), commit=commit, dir=tmp_path, **kw)
+
+
+def test_clone_has_no_history_after_the_start_commit(tmp_path):
+    from orch.bench import setup_clone
+
+    origin = tmp_path / "origin"
+    start = make_repo(origin)
+    (origin / "README.md").write_text("fixed\n")
+    fix = _commit(origin, "the fix")
+    git(origin, "tag", "v1")
+    git(origin, "branch", "later")
+    clone = tmp_path / "clone"
+    setup_clone(_case(tmp_path, origin, start, fix_commit=fix), clone)
+    assert _out(clone, "for-each-ref", "--format=%(refname)").split() == ["refs/heads/bench"]
+    assert not (clone / ".git" / "FETCH_HEAD").exists()
+    assert subprocess.run(["git", "cat-file", "-e", fix], cwd=clone).returncode != 0
+    assert "init" in _out(clone, "log", "--all") and "fixed" not in _out(clone, "log", "--all", "-p")
+    assert _out(clone, "remote") == "" and "the fix" not in _out(clone, "reflog")
+    # a fix reachable from the start commit fails setup
+    with pytest.raises(RuntimeError, match="reachable"):
+        setup_clone(_case(tmp_path, origin, fix, fix_commit=start), tmp_path / "leaky")
+
+
+def test_short_commit_ids_are_rejected(tmp_path):
+    from orch.bench import load_case
+
+    p = tmp_path / "c.toml"
+    p.write_text('id = "c"\nprompt = "p"\nrepo = "."\ncommit = "8044111"\n')
+    with pytest.raises(ValueError, match="full 40-character"):
+        load_case(p)
+
+
+def test_tests_kept_rule(tmp_path):
+    from orch.bench import check_tests_rule
+    from orch.gitutil import changed_paths
+
+    repo = tmp_path / "r"
+    (repo / "tests").mkdir(parents=True)
+    git(repo, "init", "-q")
+    (repo / "tests" / "test_a.py").write_text(
+        "import pytest\n\ndef test_one():\n    assert 1\n    assert 2\n\n"
+        "def test_two():\n    with pytest.raises(ValueError):\n        int('x')\n")
+    (repo / "tests" / "test_b.py").write_text("def test_b():\n    assert True\n")
+    base = _commit(repo, "base")
+    rule = {"tests_kept": "tests/*"}
+    check = lambda: check_tests_rule(rule, repo, base, changed_paths(repo, base))
+    # adding a test function and a new file is fine
+    with open(repo / "tests" / "test_a.py", "a") as f:
+        f.write("\ndef test_three():\n    assert 3\n")
+    (repo / "tests" / "test_new.py").write_text("def test_n():\n    assert 1\n")
+    assert check() is None
+    # weakening, removing, deleting are not
+    src = (repo / "tests" / "test_a.py").read_text()
+    (repo / "tests" / "test_a.py").write_text(
+        src.replace("    assert 2\n", "").replace("with pytest.raises(ValueError):\n        int('x')", "pass"))
+    (repo / "tests" / "test_b.py").unlink()
+    reason = check()
+    assert "weakened tests/test_a.py::test_one (2 -> 1 asserts)" in reason
+    assert "weakened tests/test_a.py::test_two (1 -> 0 asserts)" in reason
+    assert "deleted tests/test_b.py" in reason
+    (repo / "tests" / "test_a.py").write_text("def test_three():\n    assert 3\n")
+    assert "removed tests/test_a.py::test_one" in check()
+
+
+async def test_verify_case(tmp_path):
+    from orch.bench import verify_case
+
+    origin = tmp_path / "origin"
+    start = make_repo(origin)
+    (tmp_path / "hidden").mkdir()
+    (tmp_path / "hidden" / "check.py").write_text(
+        "import pathlib, sys\nsys.exit(0 if pathlib.Path('README.md').read_text() == 'fixed\\n' else 1)\n")
+    checks = ["true", "python3 hidden/check.py"]
+    (origin / "README.md").write_text("fixed\n")
+    fix = _commit(origin, "fix")
+    good = await verify_case(_case(tmp_path, origin, start, fix_commit=fix, checks=checks,
+                                   hidden_files=["hidden/check.py"]))
+    assert good["ok"], good["problems"]
+    assert [c.passed for c in good["start"]] == [True, False]
+    assert [c.passed for c in good["reference"]] == [True, True]
+    # a hidden check that already passes at the start is unsound
+    bad = await verify_case(_case(tmp_path, origin, fix, checks=checks,
+                                  hidden_files=["hidden/check.py"], fix_commit=None))
+    assert not bad["ok"] and "passes at the start commit: python3 hidden/check.py" in bad["problems"]

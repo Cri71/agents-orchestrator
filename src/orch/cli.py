@@ -161,6 +161,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "grader is not counted")
     _add_agent_run_options(bench)
 
+    verify = sub.add_parser("bench-verify", help="check a suite's cases: `orch bench verify SUITE`")
+    verify.add_argument("suite", help="suite directory, or a name under ./bench/")
+    verify.add_argument("--cases", help="comma-separated case ids (default: all)")
+    verify.add_argument("--timeout", type=float, default=900, help="seconds per check")
+
     report = sub.add_parser("bench-report", help="report a bench: `orch bench report SUITE`")
     report.add_argument("suite", help="suite directory, or a name under ./bench/")
     report.add_argument("--bench", type=int, help="bench id (default: the latest for the suite)")
@@ -174,8 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
     for i, a in enumerate(argv[:-1]):  # `orch bench report SUITE`
-        if a == "bench" and argv[i + 1] == "report":
-            argv[i:i + 2] = ["bench-report"]
+        if a == "bench" and argv[i + 1] in ("report", "verify"):
+            argv[i:i + 2] = [f"bench-{argv[i + 1]}"]
             break
     args = build_parser().parse_args(argv)
     store = Store(args.db or default_db_path())
@@ -198,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bench(args, store)
         if args.cmd == "export":
             return cmd_export(args, store)
+        if args.cmd == "bench-verify":
+            return cmd_bench_verify(args)
         if args.cmd == "bench-report":
             return cmd_bench_report(args, store)
         build_parser().print_help()
@@ -645,6 +652,41 @@ def cmd_bench(args: argparse.Namespace, store: Store) -> int:
         return 130
     args.bench = bench_id
     return cmd_bench_report(args, store)
+
+
+def cmd_bench_verify(args: argparse.Namespace) -> int:
+    """For every case: leak-free setup, hidden checks fail at the start commit and every
+    check passes with the reference solution. Exit 1 if any case is unsound."""
+    from .bench import load_suite, resolve_suite, verify_case
+
+    try:
+        cases = load_suite(resolve_suite(args.suite))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    wanted = set(args.cases.split(",")) if args.cases else None
+    bad = 0
+    for case in cases:
+        if wanted and case.id not in wanted:
+            continue
+        res = asyncio.run(verify_case(case, args.timeout))
+        if res.get("skipped"):
+            console.print(f"[dim]-- {case.id}: {res['skipped']}[/dim]")
+            continue
+        start = " ".join("F" if not c.passed else "." for c in res["start"])
+        ref = " ".join("F" if not c.passed else "." for c in res["reference"])
+        mark = "[green]ok[/green]" if res["ok"] else "[red]UNSOUND[/red]"
+        console.print(f"{mark} {case.id}: start [{start}] reference [{ref}]")
+        for c in res["start"]:  # why it fails at the start: should be the assertion
+            if not c.passed:
+                lines = [ln for ln in c.output_tail.splitlines() if ln.strip()]
+                why = [ln for ln in lines if ln.startswith(("FAILED", "ERROR"))] or lines[-1:]
+                for ln in why or ["(no output)"]:
+                    console.print(f"    start: {ln[:160]}", markup=False)
+        for p in res["problems"]:
+            console.print(f"    {p}", markup=False)
+        bad += not res["ok"]
+    return 1 if bad else 0
 
 
 def cmd_bench_report(args: argparse.Namespace, store: Store) -> int:

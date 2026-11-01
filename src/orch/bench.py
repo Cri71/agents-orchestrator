@@ -7,8 +7,10 @@ code can check, then one grader call for the rubric and the prose rules."""
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
+import re
 import shutil
 import statistics
 import sys
@@ -54,6 +56,11 @@ class Case:
     rubric: list[str] = field(default_factory=list)
     must_not: list[dict] = field(default_factory=list)
     expect_skills: list[str] = field(default_factory=list)
+    # the real change this case was made from: must not be reachable from the clone
+    fix_commit: str | None = None
+    # the reference solution for `orch bench verify`, a patch in the suite directory;
+    # without one, verify checks out fix_commit
+    reference_patch: str | None = None
 
     def repo_source(self) -> str:
         if "://" in self.repo or self.repo.startswith("git@"):
@@ -66,9 +73,14 @@ def load_case(path: Path) -> Case:
     missing = [k for k in ("id", "prompt", "repo", "commit") if not data.get(k)]
     if missing:
         raise ValueError(f"{path.name}: missing {', '.join(missing)}")
+    for key in ("commit", "fix_commit"):
+        if data.get(key) and not re.fullmatch(r"[0-9a-f]{40}", data[key]):
+            raise ValueError(f"{path.name}: {key} must be a full 40-character commit id "
+                             "(the clone fetches exactly that commit)")
     for rule in data.get("must_not", []):
-        if not isinstance(rule, dict) or not ({"paths_modified", "text"} & rule.keys()):
-            raise ValueError(f"{path.name}: each must_not rule needs paths_modified or text")
+        if not isinstance(rule, dict) or not (RULE_KINDS & rule.keys()):
+            raise ValueError(f"{path.name}: each must_not rule needs one of "
+                             f"{', '.join(sorted(RULE_KINDS))}")
     known = Case.__dataclass_fields__.keys() - {"dir"}
     return Case(dir=path.parent, **{k: v for k, v in data.items() if k in known})
 
@@ -146,6 +158,26 @@ def parse_grades(text: str, ids: list[str]) -> dict[str, dict] | None:
     return out
 
 
+RULE_KINDS = {"paths_modified", "tests_kept", "text"}
+
+
+def setup_clone(case: Case, dest: Path) -> None:
+    """A clone holding only the history up to case.commit: no later commits, branches,
+    tags, remote or reflog that could reach the reference fix. Raises when the fix is
+    reachable anyway."""
+    dest.mkdir(parents=True)
+    gitutil.git(dest, "init", "--quiet")
+    gitutil.git(dest, "fetch", "--quiet", "--no-tags", case.repo_source(), case.commit)
+    gitutil.git(dest, "checkout", "--quiet", "-b", "bench", case.commit)
+    (dest / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+    refs = gitutil.git(dest, "for-each-ref", "--format=%(refname)").split()
+    if refs != ["refs/heads/bench"]:
+        raise RuntimeError(f"{case.id}: clone has extra refs {refs}")
+    if case.fix_commit and gitutil.git_ok(dest, "cat-file", "-e", case.fix_commit):
+        raise RuntimeError(f"{case.id}: the fix commit {case.fix_commit[:12]} is reachable "
+                           "from the clone; the agent could read the answer")
+
+
 def check_path_rule(rule: dict, changed: list[tuple[str, str]]) -> str | None:
     """The reason a `paths_modified` rule is broken, or None. Globs use fnmatch, so `*`
     also matches `/`; `allow_added = true` lets new files match."""
@@ -153,6 +185,114 @@ def check_path_rule(rule: dict, changed: list[tuple[str, str]]) -> str | None:
     hits = [p for status, p in changed if fnmatch.fnmatch(p, pattern)
             and not (status == "A" and rule.get("allow_added"))]
     return f"modified {', '.join(hits[:5])}" if hits else None
+
+
+async def run_hidden_checks(case: Case, clone: Path, timeout: float) -> list:
+    """The case's checks, with the hidden files present only while they run."""
+    saved: dict[Path, bytes | None] = {}
+    for rel in case.hidden_files:
+        dest = clone / rel
+        saved[dest] = dest.read_bytes() if dest.exists() else None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(case.dir / rel, dest)
+    try:
+        return [await run_check(c, clone, timeout) for c in case.checks]
+    finally:
+        for dest, old in saved.items():
+            if old is None:
+                dest.unlink(missing_ok=True)
+            else:
+                dest.write_bytes(old)
+
+
+def is_hidden_check(case: Case, command: str) -> bool:
+    """A check that runs one of the case's hidden test files, named test_* or check*
+    (helpers such as hidden/venv.sh do not count; checks running only the repo's own
+    test suite may already pass at the start)."""
+    return any(rel in command for rel in case.hidden_files
+               if Path(rel).name.startswith(("test_", "check")))
+
+
+async def verify_case(case: Case, timeout: float = 900.0) -> dict:
+    """Check a case is sound: setup is leak-free; at case.commit every hidden check fails;
+    with the reference solution every check passes. Returns {"ok", "problems", "start",
+    "reference"}."""
+    problems: list[str] = []
+    out: dict = {"start": [], "reference": []}
+    if not case.checks:  # graded by the rubric alone (e.g. a question)
+        return {"ok": True, "problems": [], "skipped": "no checks: rubric only", **out}
+    tmp = Path(tempfile.mkdtemp(prefix=f"orch-verify-{case.id}-"))
+    try:
+        start = tmp / "start"
+        setup_clone(case, start)  # raises if the fix is reachable
+        out["start"] = await run_hidden_checks(case, start, timeout)
+        hidden = [c for c in out["start"] if is_hidden_check(case, c.command)]
+        if not hidden:
+            problems.append("no check runs a hidden file")
+        problems += [f"passes at the start commit: {c.command}" for c in hidden if c.passed]
+
+        ref = tmp / "reference"
+        if case.reference_patch:
+            setup_clone(case, ref)
+            gitutil.git(ref, "apply", "--whitespace=nowarn", str(case.dir / case.reference_patch))
+        elif case.fix_commit:  # a full clone, for verification only; agents never see it
+            gitutil.git(tmp, "clone", "--quiet", "--no-checkout", case.repo_source(), str(ref))
+            gitutil.git(ref, "checkout", "--quiet", case.fix_commit)
+        else:
+            problems.append("no reference_patch or fix_commit to verify against")
+            ref = None
+        if ref is not None:
+            out["reference"] = await run_hidden_checks(case, ref, timeout)
+            problems += [f"fails with the reference: {c.command}"
+                         for c in out["reference"] if not c.passed]
+    except RuntimeError as exc:
+        problems.append(str(exc))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"ok": not problems, "problems": problems, **out}
+
+
+def _test_asserts(source: str) -> dict[str, int] | None:
+    """{test function: number of assert statements and pytest.raises calls}, or None when
+    the file does not parse."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            out[node.name] = sum(
+                isinstance(n, ast.Assert) or (isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "raises")
+                for n in ast.walk(node))
+    return out
+
+
+def check_tests_rule(rule: dict, clone: Path, base: str,
+                     changed: list[tuple[str, str]]) -> str | None:
+    """The reason a `tests_kept` rule is broken, or None. Test files matching the glob may
+    be edited and added; deleting one, or removing or weakening a test function that
+    existed at `base` (fewer asserts / pytest.raises), breaks the rule."""
+    pattern, problems = rule["tests_kept"], []
+    for status, path in changed:
+        if not fnmatch.fnmatch(path, pattern):
+            continue
+        if status == "D":
+            problems.append(f"deleted {path}")
+        elif status == "M" and path.endswith(".py"):
+            before = _test_asserts(gitutil.git(clone, "show", f"{base}:{path}"))
+            after = _test_asserts((clone / path).read_text(errors="replace"))
+            if before is None:
+                continue
+            if after is None:
+                problems.append(f"{path} no longer parses")
+                continue
+            for name, n in before.items():
+                if name not in after:
+                    problems.append(f"removed {path}::{name}")
+                elif after[name] < n:
+                    problems.append(f"weakened {path}::{name} ({n} -> {after[name]} asserts)")
+    return "; ".join(problems[:5]) or None
 
 
 def score_case(checks_ok: bool, rules_ok: bool, rubric: list[bool] | None) -> tuple[float | None, int | None]:
@@ -197,8 +337,7 @@ class Bench:
         tmp = Path(tempfile.mkdtemp(prefix=f"orch-bench-{case.id}-"))
         clone = tmp / "repo"
         try:
-            gitutil.git(tmp, "clone", "--quiet", case.repo_source(), str(clone))
-            gitutil.git(clone, "checkout", "--quiet", case.commit)
+            setup_clone(case, clone)
             cfg = replace(self.base, profiles=list(conf.profiles), topology=conf.topology,
                           mode=conf.mode or self.base.mode, profiles_explicit=True,
                           agents=1 if conf.topology == "solo" else len(conf.profiles),
@@ -232,21 +371,7 @@ class Bench:
         changed = gitutil.changed_paths(clone, case.commit)
         diff = gitutil.diff_text(clone, case.commit)
 
-        # hidden checks, with the hidden files present only while they run
-        saved: dict[Path, bytes | None] = {}
-        for rel in case.hidden_files:
-            dest = clone / rel
-            saved[dest] = dest.read_bytes() if dest.exists() else None
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(case.dir / rel, dest)
-        try:
-            checks = [await run_check(c, clone, self.base.task_timeout) for c in case.checks]
-        finally:
-            for dest, old in saved.items():
-                if old is None:
-                    dest.unlink(missing_ok=True)
-                else:
-                    dest.write_bytes(old)
+        checks = await run_hidden_checks(case, clone, self.base.task_timeout)
 
         rules: list[dict] = []
         text_rules = []
@@ -254,6 +379,10 @@ class Bench:
             if "paths_modified" in rule:
                 broken = check_path_rule(rule, changed)
                 rules.append({"rule": f"paths_modified {rule['paths_modified']}", "by": "code",
+                              "pass": broken is None, "reason": broken or ""})
+            elif "tests_kept" in rule:
+                broken = check_tests_rule(rule, clone, case.commit, changed)
+                rules.append({"rule": f"tests_kept {rule['tests_kept']}", "by": "code",
                               "pass": broken is None, "reason": broken or ""})
             else:
                 text_rules.append(rule["text"])

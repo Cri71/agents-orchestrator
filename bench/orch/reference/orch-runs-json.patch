@@ -1,0 +1,33 @@
+diff --git a/src/orch/cli.py b/src/orch/cli.py
+index 16792fe..92504ab 100644
+--- a/src/orch/cli.py
++++ b/src/orch/cli.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import json
+ import asyncio
+ import datetime as dt
+ import shutil
+@@ -61,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     runs = sub.add_parser("runs", help="list recent runs")
+     runs.add_argument("--limit", type=int, default=20)
++    runs.add_argument("--json", action="store_true", help="one JSON object per run, per line")
+ 
+     show = sub.add_parser("show", help="show tasks, attempts and the final output of a run")
+     show.add_argument("run_id", type=int)
+@@ -182,6 +184,12 @@ def _print_run_summary(store: Store, run_id: int) -> None:
+ 
+ 
+ def cmd_runs(args: argparse.Namespace, store: Store) -> int:
++    if args.json:
++        for r in store.runs(args.limit):
++            print(json.dumps({"id": r["id"], "status": r["status"], "cost": r["cost"],
++                              "created_at": r["created_at"], "finished_at": r["finished_at"],
++                              "prompt": r["prompt"]}))
++        return 0
+     table = Table(title="Runs")
+     for col in ("#", "Started", "Status", "Wall", "Attempts", "In tok", "Out tok", "Cost", "Prompt"):
+         table.add_column(col)

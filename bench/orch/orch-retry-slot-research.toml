@@ -2,7 +2,7 @@ id = "orch-retry-slot-research"
 type = "research"
 difficulty = "easy"
 repo = "../.."
-commit = "8044111"
+commit = "804411183b637e2a23d502c261488c44a0e231c9"
 prompt = "Without changing any files, explain how orch's supervisor chooses the agent slot for a retry of a failed task, and when a retry goes back to a slot it already failed on."
 
 checks = []
