@@ -194,6 +194,16 @@ async def test_bench_end_to_end(cfg, store, suite, monkeypatch):
     assert len(rep["missed_skills"]) == 4  # no run loaded the expected skill
 
 
+async def test_grader_is_read_only_and_records_its_cost(cfg, store, suite, tmp_path):
+    bench_id = await Bench(store, cfg, CLAUDE, log=lambda _: None).run(
+        suite, [parse_config("solo:claude")], 1)
+    args = json.loads((tmp_path / "grader-args.txt").read_text())
+    assert "--disallowedTools=Edit,Write,NotebookEdit" in args and "acceptEdits" not in args
+    run_id = store.bench_results(bench_id)[0]["run_id"]
+    (grader,) = [a for a in store.attempts(run_id) if a["role"] == "grader"]
+    assert grader["cost_usd"] == 0.01 and grader["cost_source"] == "reported"
+
+
 async def test_grader_sees_the_workers_reply(cfg, store, suite, tmp_path):
     """A task that asks a question answers in the reply, not the diff: the grader gets
     the workers' final messages (not the reviewer's verdict)."""

@@ -8,6 +8,9 @@ if sys.argv[1:] == ["--version"]:
 
 prompt = sys.argv[sys.argv.index("-p") + 1]
 state = os.environ.get("FAKE_STATE_DIR", ".")
+if prompt.startswith("You are the grader"):
+    with open(os.path.join(state, "grader-args.txt"), "w") as f:
+        f.write(json.dumps(sys.argv[1:]))
 
 
 def emit(obj):

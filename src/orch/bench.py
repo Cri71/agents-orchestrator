@@ -24,6 +24,7 @@ from .checks import run_check
 from .config import TOPOLOGIES, Config
 from .modes import MODES
 from .profiles import AgentProfile, parse_spec
+from .prices import estimate_cost
 from .prompt_files import prompts_hash, render
 from .store import Store
 from .supervisor import Supervisor
@@ -286,10 +287,17 @@ class Bench:
                                               self.grader.model, self.grader.effort,
                                               self.grader.label())
         cfg = replace(self.base, cwd=clone)
+        # read-only: the grader judges the result and must not be able to change it
         res = await run_agent(make_backend(self.grader.backend, cfg), self.grader, prompt, clone,
-                              cfg.task_timeout, cfg.stall_timeout)
+                              cfg.task_timeout, cfg.stall_timeout, read_only=True)
+        cost_source = "reported" if res.cost_usd is not None else None
+        if res.cost_usd is None:
+            res.cost_usd = estimate_cost(
+                self.grader.backend, res.model_resolved or self.grader.model, res.input_tokens,
+                res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
+            cost_source = "estimated" if res.cost_usd is not None else None
         self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
-                                  **res.metrics())
+                                  cost_source=cost_source, **res.metrics())
         grades = parse_grades(res.text, ids) if res.ok else None
         if grades is None:
             self.log(f"  grader gave no usable GRADES line ({res.error or 'bad reply'})")
