@@ -101,8 +101,9 @@ would ask about is refused instead. `--permissions` decides what agents may do u
 | `edit` (default) | `--permission-mode acceptEdits`: edits files in the working directory; shell commands are refused | `--sandbox workspace-write`: edits in the working directory, commands sandboxed, no network |
 | `commands` | adds `--allowedTools=Bash`: may run any shell command | adds `sandbox_workspace_write.network_access=true`: commands in the sandbox may use the network |
 
-In `edit` mode agents can't run `node`, `python`, test runners or a headless browser, so
-they can't check their own work. When an agent is refused a tool, orch logs it and
+In `edit` mode Claude agents can't run `node`, `python`, test runners or a headless
+browser, so they can't check their own work. Codex agents can, inside the sandbox and
+without network, and their prompt says so: Codex reads files only through its shell. When an agent is refused a tool, orch logs it and
 `orch show` counts it in the **Denied** column.
 
 **Risks of `commands` mode.** Claude agents run shell commands as your user with your
