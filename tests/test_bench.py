@@ -204,6 +204,15 @@ async def test_grader_is_read_only_and_records_its_cost(cfg, store, suite, tmp_p
     assert grader["cost_usd"] == 0.01 and grader["cost_source"] == "reported"
 
 
+async def test_grader_sees_the_workers_reply(cfg, store, suite, tmp_path):
+    """A task that asks a question answers in the reply, not the diff: the grader gets
+    the workers' final messages (not the reviewer's verdict)."""
+    await Bench(store, cfg, CLAUDE, log=lambda _: None).run(suite, [parse_config("solo:claude")], 1)
+    prompt = (tmp_path / "grader-prompt.txt").read_text()
+    reply = prompt.split("The agent's final reply (for a question, this is the answer):")[1]
+    assert "done t1" in reply and "FINAL:" not in reply
+
+
 async def test_bench_failures_score_zero_or_partial(cfg, store, suite, monkeypatch):
     bench = Bench(store, cfg, CLAUDE, log=lambda _: None)
     (case,) = load_suite(suite)
@@ -258,6 +267,28 @@ def test_cli_bench_and_report(cfg, suite, tmp_path, monkeypatch, capsys):
                  "--cases", "nope"]) == 2
     out = capsys.readouterr().out
     assert "pass^1" in out and "solo:claude" in out and "100%" in out
+
+
+def test_bench_max_cost_is_a_per_run_budget(cfg, suite, tmp_path, monkeypatch, capsys):
+    from orch import prices
+    from orch.cli import main
+    from orch.store import Store
+
+    p = tmp_path / "prices.toml"
+    p.write_text("[budget_fallback]\ndefault = 5.0\n")
+    monkeypatch.setenv("ORCH_PRICES", str(p))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    prices.load_prices.cache_clear()
+    db = tmp_path / "b.db"
+    try:
+        assert main(["--db", str(db), "bench", str(suite), "--config", "solo:claude",
+                     "--repeat", "1", "--timeout", "10", "--max-cost", "1"]) == 0
+    finally:
+        prices.load_prices.cache_clear()
+    runs = Store(db).conn.execute("SELECT config_json, budget_stop FROM runs").fetchall()
+    assert runs and all(json.loads(r["config_json"])["max_cost"] == 1.0 for r in runs)
+    assert all("would cost about $5.00 (fallback)" in r["budget_stop"] for r in runs)
+    assert "Not run (budget): t1." in capsys.readouterr().out
 
 
 def test_old_runs_and_tasks_tables_are_migrated(tmp_path):

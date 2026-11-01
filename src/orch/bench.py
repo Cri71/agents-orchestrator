@@ -113,11 +113,12 @@ def parse_config(text: str) -> BenchConfig:
     return BenchConfig(text, topology, profiles, mode or None)
 
 
-def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
+def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str,
+                  reply: str = "") -> str:
     lines = lambda prefix, items: "\n".join(f"{prefix}{i}: {t}" for i, t in enumerate(items, 1))
     return render(
         "grader", goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
-        diff=diff or "(no changes)")
+        diff=diff or "(no changes)", reply=reply.strip() or "(none)")
 
 
 def parse_grades(text: str, ids: list[str]) -> dict[str, dict] | None:
@@ -207,6 +208,8 @@ class Bench:
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
             run = self.store.run(run_id)
+            if run["budget_stop"]:
+                self.log(f"  {run['budget_stop']}")
             if run["result_branch"]:  # worktree mode: the result is on a branch
                 gitutil.git(clone, "checkout", "-q", run["result_branch"])
             grade = await self.grade(case, clone, run_id)
@@ -276,7 +279,10 @@ class Bench:
 
     async def _call_grader(self, case: Case, clone: Path, run_id: int, text_rules: list[str],
                            diff: str, ids: list[str]) -> dict[str, dict] | None:
-        prompt = grader_prompt(case.prompt, case.rubric, text_rules, diff)
+        # the workers' final messages, not the reviewer's verdict, which would bias the grade
+        reply = "\n\n".join(t["output"] for t in self.store.tasks(run_id)
+                             if t["status"] == "done" and t["output"])
+        prompt = grader_prompt(case.prompt, case.rubric, text_rules, diff, reply)
         attempt_id = self.store.start_attempt(run_id, None, "grader", "grader", self.grader.backend,
                                               self.grader.model, self.grader.effort,
                                               self.grader.label())
