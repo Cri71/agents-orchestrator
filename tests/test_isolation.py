@@ -86,7 +86,10 @@ async def test_reviewer_is_read_only_in_the_integration_tree(cfg, store, repo, t
 def test_read_only_flags():
     cfg = Config(claude_args=[], codex_args=[])
     claude = ClaudeBackend(cfg).command("p", CLAUDE, read_only=True)
-    assert claude[-3:] == ["--permission-mode", "default", "--disallowedTools=Edit,Write,NotebookEdit"]
+    assert claude[-4:] == ["--permission-mode", "default", "--disallowedTools=Edit,Write,NotebookEdit",
+                           "--allowedTools=Bash(git diff:*),Bash(git log:*),Bash(git show:*),"
+                           "Bash(git status:*)"]
+    assert "--allowedTools=Bash(git diff:*)" not in " ".join(ClaudeBackend(cfg).command("p", CLAUDE))
     codex = CodexBackend(cfg).command("p", CODEX, read_only=True)
     assert codex[-4:] == ["--sandbox", "read-only", "--skip-git-repo-check", "p"]
 

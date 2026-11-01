@@ -23,6 +23,11 @@ WORKSPACES = ("auto", "worktree", "shared")
 # scheduler's choice only recorded
 SCHEDULERS = ("live", "shadow")
 
+# git commands a read-only Claude agent (reviewer, grader) may run: its prompt tells it
+# to read the diff itself (`git diff $base HEAD`), which `default` mode would refuse
+READ_ONLY_GIT = ["Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+                 "Bash(git status:*)"]
+
 CODEX_PERMISSION_ARGS = {
     # workspace-write: Codex edits the working directory, commands run sandboxed.
     # codex-cli 0.162 rejects `--full-auto`, the old alias for this sandbox.
@@ -158,6 +163,8 @@ class Config:
         else:
             args = ["--permission-mode", "acceptEdits"]
         tools = self.allowed_tools or (["Bash"] if self.permissions == "commands" else [])
+        if read_only:
+            tools = [*READ_ONLY_GIT, *tools]
         if tools:
             # `=` form: the flag is variadic and would otherwise swallow later arguments
             args.append("--allowedTools=" + ",".join(tools))
