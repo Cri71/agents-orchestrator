@@ -1,0 +1,56 @@
+diff --git a/tests/test_profiles.py b/tests/test_profiles.py
+new file mode 100644
+index 0000000..3eafaf1
+--- /dev/null
++++ b/tests/test_profiles.py
+@@ -0,0 +1,50 @@
++"""Tests for orch.profiles: spec parsing, labels and model display names."""
++import pytest
++
++from orch.profiles import AgentProfile, model_display_name, parse_spec
++
++
++@pytest.mark.parametrize("spec, expected", [
++    ("claude", [AgentProfile("claude")]),
++    ("  claude:opus:low  ", [AgentProfile("claude", "opus", "low")]),
++    ("Claude:opus:HIGH", [AgentProfile("claude", "opus", "high")]),
++    ("claude: opus :low", [AgentProfile("claude", "opus", "low")]),
++    ("codex::minimal", [AgentProfile("codex", None, "minimal")]),
++    ("codex:gpt-5-codex*12", [AgentProfile("codex", "gpt-5-codex")] * 12),
++    ("  claude*2 ", [AgentProfile("claude")] * 2),
++])
++def test_parse_spec(spec, expected):
++    assert parse_spec(spec) == expected
++
++
++@pytest.mark.parametrize("spec", ["claude:opus:low:extra", "gemini", "claude::turbo",
++                                  "claude*0", "codex::max"])
++def test_parse_spec_rejects(spec):
++    with pytest.raises(ValueError):
++        parse_spec(spec)
++
++
++@pytest.mark.parametrize("profile, spec", [
++    (AgentProfile("claude"), "claude"),
++    (AgentProfile("claude", None, "max"), "claude::max"),
++    (AgentProfile("codex", "gpt-5-codex"), "codex:gpt-5-codex"),
++    (AgentProfile("codex", "gpt-5-codex", "high"), "codex:gpt-5-codex:high"),
++])
++def test_spec_round_trips(profile, spec):
++    assert profile.spec == spec
++    assert parse_spec(spec) == [profile]
++
++
++@pytest.mark.parametrize("model, name", [
++    ("claude-haiku", "Haiku"),
++    ("claude-opus-5-5[1m]", "Opus 5.5"),
++    ("opus", "Opus"),
++    (None, "default"),
++])
++def test_model_display_name(model, name):
++    assert model_display_name(model) == name
++
++
++def test_label():
++    assert AgentProfile("codex", "gpt-5-codex", "low").label() == "Codex GPT-5 Codex Low"
++    assert AgentProfile("claude").label() == "Claude default"

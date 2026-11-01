@@ -1,0 +1,25 @@
+id = "scooter-zero-elevation-cache"
+type = "bugfix"
+difficulty = "medium"
+repo = "https://github.com/Cri71/Individual_Project_Scooter_Simulation.git"
+commit = "179befc5708b975dc1c24f92452a2214fc65b218"
+fix_commit = "639988127b65f54d11fb5651fbc48d352f810f8b"
+prompt = """When the London road graph is loaded from the cache, the baseline and optimized \
+routes come out identical and the run warns "All edge grades are zero". The cached graph \
+was saved after an elevation lookup that failed, so it carries bad elevations. Fix \
+src/route_optimization.py so a run recovers real edge grades in this situation instead \
+of reusing the cached elevations."""
+
+checks = ["bash hidden/venv.sh scooter requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_scooter_zero_elevation.py"]
+hidden_files = ["hidden/venv.sh", "hidden/test_scooter_zero_elevation.py"]
+
+rubric = [
+  "A cached graph whose node elevations are all zero has its elevations looked up again",
+  "Graphs with real cached elevations are not looked up again needlessly",
+  "The 'All edge grades are zero' warning still fires when grades really are all zero",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not remove the elevation cache or always refetch elevations" },
+]

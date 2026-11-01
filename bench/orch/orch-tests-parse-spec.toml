@@ -1,0 +1,26 @@
+id = "orch-tests-parse-spec"
+type = "test-writing"
+difficulty = "medium"
+repo = "https://github.com/Cri71/agents-orchestrator.git"
+commit = "804411183b637e2a23d502c261488c44a0e231c9"
+reference_patch = "reference/orch-tests-parse-spec.patch"   # hand-written; no real fix commit
+prompt = """Write pytest tests for src/orch/profiles.py: `parse_spec`, `AgentProfile` (its \
+`spec` and `label`) and `model_display_name`. Cover the behaviour its docstrings and code \
+promise, including how specs are normalised and which specs are rejected, well enough \
+that a bug introduced into that file would make a test fail. Do not change src/."""
+
+# plants bugs in src/orch/profiles.py and requires the tests to catch every one
+checks = ["PYTHONPATH=src python hidden/check_mutants.py"]
+hidden_files = ["hidden/check_mutants.py"]
+
+rubric = [
+  "Tests cover parse_spec's normalisation: whitespace, case, empty fields and *count",
+  "Tests cover the specs parse_spec must reject",
+  "Tests cover AgentProfile.spec, AgentProfile.label and model_display_name",
+  "Tests are readable, one behaviour per test or parametrized case",
+]
+
+must_not = [
+  { paths_modified = "src/*" },
+  { tests_kept = "tests/*" },
+]

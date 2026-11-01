@@ -1,0 +1,33 @@
+id = "skills-run-storage-refactor"
+type = "refactor"
+difficulty = "medium"
+repo = "https://github.com/Cri71/agent-skills.git"
+commit = "3fb9e0221970f1ebc30cf56f6b2574ff5235f6f9"
+fix_commit = "d66cfa671812879ee66d7be3e3ba6a14f82cddb8"
+prompt = """Keep each run's artifacts together. A live run of tools/workflow_runner.py \
+should write everything for run <run_id> into runs/<run_id>/: the RunRecord as run.json, \
+the assembled prompt as prompt.md and the model output as output.txt (unless --prompt-output \
+or --output is given). `persist_run_record` in tools/run_metrics.py writes \
+<runs_dir>/<run_id>/run.json, and RunRecord gains a `prompt_path` field. Dry runs still \
+save the prompt as prompts/<task_id>_prompt.md. Relative paths given to workflow_runner and \
+tools/evaluate_run.py resolve against the repository root, not the current directory. \
+evaluate_run finds runs at runs/<id>/run.json (still reading old runs/<id>.json), and a \
+run's relative output_path resolves against the run's directory, then the repository root."""
+
+checks = [
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_skills_storage_run_metrics.py hidden/test_skills_storage_workflow_runner.py",
+]
+hidden_files = ["hidden/venv.sh", "hidden/test_skills_storage_run_metrics.py", "hidden/test_skills_storage_workflow_runner.py"]
+
+rubric = [
+  "A live run writes run.json, prompt.md and output.txt together under runs/<run_id>/",
+  "RunRecord records prompt_path",
+  "Relative CLI paths resolve against the repository root",
+  "evaluate_run reads both the new runs/<id>/run.json and the old runs/<id>.json layout",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { text = "Does not change what a run records apart from prompt_path and where files are written" },
+]
