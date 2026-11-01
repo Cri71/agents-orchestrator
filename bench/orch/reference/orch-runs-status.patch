@@ -1,0 +1,46 @@
+diff --git a/src/orch/cli.py b/src/orch/cli.py
+index 16792fe..21c41d3 100644
+--- a/src/orch/cli.py
++++ b/src/orch/cli.py
+@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     runs = sub.add_parser("runs", help="list recent runs")
+     runs.add_argument("--limit", type=int, default=20)
++    runs.add_argument("--status", help="only runs with this status, e.g. failed")
+ 
+     show = sub.add_parser("show", help="show tasks, attempts and the final output of a run")
+     show.add_argument("run_id", type=int)
+@@ -185,7 +186,7 @@ def cmd_runs(args: argparse.Namespace, store: Store) -> int:
+     table = Table(title="Runs")
+     for col in ("#", "Started", "Status", "Wall", "Attempts", "In tok", "Out tok", "Cost", "Prompt"):
+         table.add_column(col)
+-    for r in store.runs(args.limit):
++    for r in store.runs(args.limit, status=args.status):
+         wall = (r["finished_at"] - r["created_at"]) if r["finished_at"] else None
+         table.add_row(str(r["id"]), _ts(r["created_at"]), r["status"],
+                       f"{wall:.0f}s" if wall is not None else "-", str(r["n_attempts"]),
+diff --git a/src/orch/store.py b/src/orch/store.py
+index b983654..617f9eb 100644
+--- a/src/orch/store.py
++++ b/src/orch/store.py
+@@ -154,15 +154,16 @@ class Store:
+         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
+ 
+     # queries
+-    def runs(self, limit: int = 20) -> list[sqlite3.Row]:
++    def runs(self, limit: int = 20, status: str | None = None) -> list[sqlite3.Row]:
++        where, params = ("WHERE r.status = ?", (status,)) if status else ("", ())
+         return self.conn.execute(
+-            """SELECT r.*, COUNT(a.id) AS n_attempts,
++            f"""SELECT r.*, COUNT(a.id) AS n_attempts,
+                       COALESCE(SUM(a.input_tokens + a.cache_read_tokens + a.cache_write_tokens), 0) AS in_tok,
+                       COALESCE(SUM(a.output_tokens), 0) AS out_tok,
+                       SUM(a.cost_usd) AS cost
+-               FROM runs r LEFT JOIN attempts a ON a.run_id = r.id
++               FROM runs r LEFT JOIN attempts a ON a.run_id = r.id {where}
+                GROUP BY r.id ORDER BY r.id DESC LIMIT ?""",
+-            (limit,),
++            (*params, limit),
+         ).fetchall()
+ 
+     def run(self, run_id: int) -> sqlite3.Row | None:

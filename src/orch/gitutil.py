@@ -14,6 +14,11 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
     return out.stdout
 
 
+def git_ok(cwd: Path, *args: str) -> bool:
+    """Whether a git command succeeds, e.g. `cat-file -e <commit>`."""
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True).returncode == 0
+
+
 def head_commit(cwd: Path) -> str | None:
     """HEAD of the repository containing `cwd`, or None if it is not a git repo."""
     try:

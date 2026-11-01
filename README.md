@@ -223,13 +223,16 @@ id = "orch-runs-json"
 type = "code"
 difficulty = "medium"
 repo = "../.."           # local path (relative to the suite directory) or git URL
-commit = "8044111"       # every run starts from this exact commit
+commit = "804411183b637e2a23d502c261488c44a0e231c9"   # full id; every run starts here
+fix_commit = "..."       # optional: the real change the case came from (must stay unreachable)
+reference_patch = "reference/orch-runs-json.patch"   # optional: for `orch bench verify`
 prompt = "Add a --json flag to `orch runs` ..."
 checks = ["PYTHONPATH=src python -m pytest -q hidden/test_runs_json.py"]
 hidden_files = ["hidden/test_runs_json.py"]   # suite-relative; present only while checks run
 rubric = ["`orch runs --json` prints valid JSON lines", "plain `orch runs` is unchanged"]
 must_not = [
-  { paths_modified = "tests/*", allow_added = true },   # checked in code (fnmatch globs)
+  { tests_kept = "tests/*" },   # tests may be edited or added, not deleted or weakened
+  { paths_modified = "docs/*", allow_added = true },    # checked in code (fnmatch globs)
   { text = "No change to the SQLite schema" },          # judged by the grader
 ]
 expect_skills = []       # skills a good run should load; the report flags misses
@@ -238,10 +241,16 @@ expect_skills = []       # skills a good run should load; the report flags misse
 `--config` is `TOPOLOGY[@MODE]:SPEC[,SPEC...]` with agent specs as in [Agent profiles](#agent-profiles),
 for example `solo:claude:opus` or `fanout:claude:sonnet*4`. Each (case, config, repeat)
 is a normal orch run in a throwaway clone at the case's commit, tagged with the bench id.
+The clone holds only the history up to that commit: it is a fresh repository that fetches
+that one commit, with no later commits, branches, tags, remote or reflog. Setup fails if
+`fix_commit` is reachable from it, so an agent cannot read the answer from git.
 A solo retry in a bench starts again from the case commit. Grading, in order:
 
 1. the hidden checks, run by orch with the Python running orch first on `PATH`;
-2. the `paths_modified` rules, against the files changed since the commit;
+2. the code rules, against the files changed since the commit. `paths_modified` forbids
+   changing matching paths. `tests_kept` lets matching test files be edited and added,
+   but fails if one is deleted or if a test function that existed at the commit lost a
+   test or any of its `assert`s or `pytest.raises`;
 3. one grader call (`--grader`, default `claude`, prompt in `src/orch/prompts/grader.md`) that
    marks every rubric line and prose rule pass or fail with a reason. The grader does not
    see which config produced the result.
@@ -251,6 +260,16 @@ lines passed. A case passes at 0.8 or above with every check passing and no rule
 The report shows per config the mean score, pass rate, **pass^k** (the share of cases
 that passed on every repeat), median wall time and cost, and a flip table of cases whose
 outcome differs between configs. `--cases a,b` and `--repeat 1` keep smoke runs cheap.
+
+`orch bench verify SUITE` checks that each case is sound, and spends nothing because no
+agent runs:
+
+- setup is leak-free;
+- every check that runs a hidden file fails at the start commit;
+- every check passes with the reference solution: `reference_patch` applied to the start,
+  or a checkout of `fix_commit`.
+
+Cases without checks (rubric only) are skipped.
 
 ## Agent profiles
 
