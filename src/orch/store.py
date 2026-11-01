@@ -233,6 +233,18 @@ class Store:
         self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
                    "ON attempts(backend, model_resolved, effort)")
         self._exec("CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(type, difficulty)")
+        # bench hidden checks used to live only in bench_results: copy them into checks
+        # (kind 'hidden', run level) once per run, so they are the run's outcome label
+        self._exec("""INSERT INTO checks (run_id, attempt_id, kind, command, exit_code, passed,
+                                          wall_ms, concurrent_attempts, output_tail, created_at)
+                      SELECT br.run_id, NULL, 'hidden', json_extract(j.value, '$.command'),
+                             json_extract(j.value, '$.exit_code'),
+                             COALESCE(json_extract(j.value, '$.passed'), 0),
+                             json_extract(j.value, '$.wall_ms'), 0,
+                             json_extract(j.value, '$.output_tail'), br.created_at
+                      FROM bench_results br, json_each(br.checks_json) j
+                      WHERE br.run_id IS NOT NULL AND NOT EXISTS (
+                          SELECT 1 FROM checks c WHERE c.run_id = br.run_id AND c.kind = 'hidden')""")
         with self.conn:
             self.conn.execute("DROP VIEW IF EXISTS task_outcomes")
             self.conn.execute(TASK_OUTCOMES_VIEW)
