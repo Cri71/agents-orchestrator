@@ -24,6 +24,7 @@ from .checks import run_check
 from .config import TOPOLOGIES, Config
 from .modes import MODES
 from .profiles import AgentProfile, parse_spec
+from .prices import estimate_cost
 from .prompt_files import prompts_hash, render
 from .store import Store
 from .supervisor import Supervisor
@@ -112,11 +113,12 @@ def parse_config(text: str) -> BenchConfig:
     return BenchConfig(text, topology, profiles, mode or None)
 
 
-def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str) -> str:
+def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str,
+                  reply: str = "") -> str:
     lines = lambda prefix, items: "\n".join(f"{prefix}{i}: {t}" for i, t in enumerate(items, 1))
     return render(
         "grader", goal=goal, rubric=lines("R", rubric) or "(none)", rules=lines("N", rules) or "(none)",
-        diff=diff or "(no changes)")
+        diff=diff or "(no changes)", reply=reply.strip() or "(none)")
 
 
 def parse_grades(text: str, ids: list[str]) -> dict[str, dict] | None:
@@ -206,6 +208,8 @@ class Bench:
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
             run = self.store.run(run_id)
+            if run["budget_stop"]:
+                self.log(f"  {run['budget_stop']}")
             if run["result_branch"]:  # worktree mode: the result is on a branch
                 gitutil.git(clone, "checkout", "-q", run["result_branch"])
             grade = await self.grade(case, clone, run_id)
@@ -275,15 +279,25 @@ class Bench:
 
     async def _call_grader(self, case: Case, clone: Path, run_id: int, text_rules: list[str],
                            diff: str, ids: list[str]) -> dict[str, dict] | None:
-        prompt = grader_prompt(case.prompt, case.rubric, text_rules, diff)
+        # the workers' final messages, not the reviewer's verdict, which would bias the grade
+        reply = "\n\n".join(t["output"] for t in self.store.tasks(run_id)
+                             if t["status"] == "done" and t["output"])
+        prompt = grader_prompt(case.prompt, case.rubric, text_rules, diff, reply)
         attempt_id = self.store.start_attempt(run_id, None, "grader", "grader", self.grader.backend,
                                               self.grader.model, self.grader.effort,
                                               self.grader.label())
         cfg = replace(self.base, cwd=clone)
+        # read-only: the grader judges the result and must not be able to change it
         res = await run_agent(make_backend(self.grader.backend, cfg), self.grader, prompt, clone,
-                              cfg.task_timeout, cfg.stall_timeout)
+                              cfg.task_timeout, cfg.stall_timeout, read_only=True)
+        cost_source = "reported" if res.cost_usd is not None else None
+        if res.cost_usd is None:
+            res.cost_usd = estimate_cost(
+                self.grader.backend, res.model_resolved or self.grader.model, res.input_tokens,
+                res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
+            cost_source = "estimated" if res.cost_usd is not None else None
         self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
-                                  **res.metrics())
+                                  cost_source=cost_source, **res.metrics())
         grades = parse_grades(res.text, ids) if res.ok else None
         if grades is None:
             self.log(f"  grader gave no usable GRADES line ({res.error or 'bad reply'})")
