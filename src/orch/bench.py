@@ -372,9 +372,6 @@ class Bench:
         diff = gitutil.diff_text(clone, case.commit)
 
         checks = await run_hidden_checks(case, clone, self.base.task_timeout)
-        # the hidden checks are the run's outcome label (orch export: checks_passed)
-        for c in checks:
-            self.store.add_check(run_id, None, replace(c, kind="hidden"))
 
         rules: list[dict] = []
         text_rules = []

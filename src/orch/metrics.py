@@ -54,7 +54,7 @@ def compute_run_metrics(store: Store, run_id: int, slots: int,
     outcomes = store.conn.execute("SELECT quality, scored FROM task_outcomes WHERE run_id = ?",
                                   (run_id,)).fetchall()
     scored = [o["quality"] for o in outcomes if o["scored"]]
-    checks = [c for c in store.checks(run_id) if c["kind"] != "hidden"]  # bench grading
+    checks = store.checks(run_id)
     final = [c for c in checks if c["attempt_id"] is None]
     role_ms = lambda role: sum(a["wall_ms"] or 0 for a in attempts if a["role"] == role)
     costs = [a["cost_usd"] for a in attempts if a["cost_usd"] is not None]

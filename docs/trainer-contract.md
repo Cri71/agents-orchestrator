@@ -13,25 +13,22 @@ orch export --anonymized -o attempts.jsonl   →  orch_trainer  →  predictions
 
 ## 1. Export: `orch export --anonymized`
 
-The export is JSON Lines with one object per finished attempt (planner, worker, reviewer and
-grader), in attempt id order. It goes to stdout, or to a file with `-o FILE`. Running
+The export is JSON Lines with one object per finished attempt (planner, worker and
+reviewer), in attempt id order. It goes to stdout, or to a file with `-o FILE`. Running
 attempts and cancelled attempts are skipped. Every row has exactly the keys below, in
 this order. A value is `null` when orch did not record it, which is the case for older
 runs and for planner and reviewer rows.
 
-`export_format_version` is `3`.
-
-- Version 2 added `explored`.
-- Version 3 added `checks_source`, and fills `checks_run`/`checks_passed` from bench hidden checks.
+`export_format_version` is `2`. Version 2 added `explored`; otherwise it is the same as 1.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `export_format_version` | int | `3` |
+| `export_format_version` | int | `2` |
 | `orch_version` | string | orch version that ran the attempt (`orch.__version__`) |
 | `cli_version` | string | version of the attempt's CLI from `<cli> --version`, e.g. `2.1.4` |
 | `prompts_hash` | string | hash of orch's prompt files at run time (16 hex chars) |
 | `run_id`, `task_id`, `attempt_id` | int | opaque local ids for grouping attempts of one task or run; not stable across machines |
-| `role` | string | `planner` (also the solo tagger), `worker`, `reviewer`, or `grader` (an `orch bench` grading call, recorded with the run it graded; not part of the run's work) |
+| `role` | string | `planner`, `worker` or `reviewer` |
 | `cli` | string | `claude` or `codex` |
 | `model` | string | model requested with `--model`; `null` means the CLI default |
 | `model_resolved` | string | model the CLI reported using |
@@ -53,9 +50,8 @@ runs and for planner and reviewer rows.
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | int | as the CLI reported them. Codex counts cached input inside `input_tokens`; Claude does not |
 | `cost_usd` | number | USD, either reported by the CLI or estimated by orch |
 | `cost_source` | string | `reported`, `estimated`, or `null` when unknown |
-| `checks_run` | int | checks behind `checks_passed`, 0 when there are none |
-| `checks_passed` | bool | all of those checks passed; `null` when there are none |
-| `checks_source` | string | `orch`: the attempt's own `--check` commands. `bench_hidden`: an accepted worker attempt in an `orch bench` run, labelled with the bench's hidden checks on the run's final result. In a fanout run every accepted attempt carries the same run-level label. `null`: no checks |
+| `checks_run` | int | `--check` commands run after this attempt |
+| `checks_passed` | bool | all of them passed; `null` when none ran |
 | `reviewer_score` | number | 0–1 score from the reviewer agent |
 | `human_score` | number | 0–1 score from `orch rate` |
 | `rework` | bool | the result was later marked for rework |
