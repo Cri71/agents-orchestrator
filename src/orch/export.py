@@ -9,7 +9,7 @@ from typing import Any, Iterator
 
 from .store import Store
 
-EXPORT_FORMAT_VERSION = 2  # 2: adds `explored`
+EXPORT_FORMAT_VERSION = 3  # 2: adds `explored`; 3: adds `checks_source`, bench labels
 
 FIELDS = (
     "export_format_version", "orch_version", "cli_version", "prompts_hash",
@@ -19,7 +19,7 @@ FIELDS = (
     "prompt_chars_bucket", "planned_files_bucket", "depends_on_bucket", "files_changed_bucket",
     "status", "attempt_no", "retries", "retry_reason", "accepted",
     "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
-    "cost_usd", "cost_source", "checks_run", "checks_passed",
+    "cost_usd", "cost_source", "checks_run", "checks_passed", "checks_source",
     "reviewer_score", "human_score", "rework", "explored",
 )
 
@@ -66,13 +66,25 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
                   a.id = t.accepted_attempt_id AS accepted,
                   r.orch_version, r.cli_versions, r.prompts_hash, r.topology, r.mode,
                   (SELECT COUNT(*) FROM checks c WHERE c.attempt_id = a.id) AS checks_run,
-                  (SELECT MIN(c.passed) FROM checks c WHERE c.attempt_id = a.id) AS checks_ok
+                  (SELECT MIN(c.passed) FROM checks c WHERE c.attempt_id = a.id) AS checks_ok,
+                  (SELECT COUNT(*) FROM checks c
+                   WHERE c.run_id = a.run_id AND c.kind = 'hidden') AS hidden_run,
+                  (SELECT MIN(c.passed) FROM checks c
+                   WHERE c.run_id = a.run_id AND c.kind = 'hidden') AS hidden_ok
            FROM attempts a
            LEFT JOIN tasks t ON t.id = a.task_id
            JOIN runs r ON r.id = a.run_id
            WHERE a.status NOT IN ('running', 'cancelled')
            ORDER BY a.id""")
     for r in cur:
+        # the attempt's own --check results; else, for an accepted worker attempt of a bench
+        # run, the bench's hidden checks on the run's final result
+        if r["checks_run"]:
+            checks = (r["checks_run"], bool(r["checks_ok"]), "orch")
+        elif r["role"] == "worker" and r["accepted"] and r["hidden_run"]:
+            checks = (r["hidden_run"], bool(r["hidden_ok"]), "bench_hidden")
+        else:
+            checks = (0, None, None)
         versions = json.loads(r["cli_versions"]) if r["cli_versions"] else {}
         yield {
             "export_format_version": EXPORT_FORMAT_VERSION,
@@ -95,8 +107,8 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
             "duration_ms": r["wall_ms"], "input_tokens": r["input_tokens"],
             "output_tokens": r["output_tokens"], "cache_read_tokens": r["cache_read_tokens"],
             "cache_write_tokens": r["cache_write_tokens"], "cost_usd": r["cost_usd"],
-            "cost_source": r["cost_source"], "checks_run": r["checks_run"],
-            "checks_passed": None if not r["checks_run"] else bool(r["checks_ok"]),
+            "cost_source": r["cost_source"], "checks_run": checks[0],
+            "checks_passed": checks[1], "checks_source": checks[2],
             "reviewer_score": r["reviewer_score"], "human_score": r["human_score"],
             "rework": bool(r["rework"]),
             # the attempt ran on a profile picked to explore it (in shadow mode only when
