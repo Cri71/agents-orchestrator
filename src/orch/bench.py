@@ -206,9 +206,11 @@ async def run_hidden_checks(case: Case, clone: Path, timeout: float) -> list:
 
 
 def is_hidden_check(case: Case, command: str) -> bool:
-    """A check that runs one of the case's hidden files (the others, e.g. the repo's own
-    test suite, may already pass at the start)."""
-    return any(rel in command for rel in case.hidden_files)
+    """A check that runs one of the case's hidden test files, named test_* or check*
+    (helpers such as hidden/venv.sh do not count; checks running only the repo's own
+    test suite may already pass at the start)."""
+    return any(rel in command for rel in case.hidden_files
+               if Path(rel).name.startswith(("test_", "check")))
 
 
 async def verify_case(case: Case, timeout: float = 900.0) -> dict:

@@ -677,6 +677,12 @@ def cmd_bench_verify(args: argparse.Namespace) -> int:
         ref = " ".join("F" if not c.passed else "." for c in res["reference"])
         mark = "[green]ok[/green]" if res["ok"] else "[red]UNSOUND[/red]"
         console.print(f"{mark} {case.id}: start [{start}] reference [{ref}]")
+        for c in res["start"]:  # why it fails at the start: should be the assertion
+            if not c.passed:
+                lines = [ln for ln in c.output_tail.splitlines() if ln.strip()]
+                why = [ln for ln in lines if ln.startswith(("FAILED", "ERROR"))] or lines[-1:]
+                for ln in why or ["(no output)"]:
+                    console.print(f"    start: {ln[:160]}", markup=False)
         for p in res["problems"]:
             console.print(f"    {p}", markup=False)
         bad += not res["ok"]

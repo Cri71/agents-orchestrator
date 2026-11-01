@@ -265,7 +265,7 @@ outcome differs between configs. `--cases a,b` and `--repeat 1` keep smoke runs 
 agent runs:
 
 - setup is leak-free;
-- every check that runs a hidden file fails at the start commit;
+- every check that runs a hidden test file (named `test_*` or `check*`) fails at the start commit;
 - every check passes with the reference solution: `reference_patch` applied to the start,
   or a checkout of `fix_commit`.
 
