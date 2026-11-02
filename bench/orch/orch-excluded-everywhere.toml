@@ -1,0 +1,35 @@
+id = "orch-excluded-everywhere"
+type = "refactor"
+difficulty = "medium"
+repo = "https://github.com/Cri71/agents-orchestrator.git"
+commit = "907fb07a9e303b0e68b23cdcbfd52b2710687dd8"
+reference_patch = "reference/orch-excluded-everywhere.patch"   # hand-written; no real fix commit
+# several consumers across store.py and cli.py: parallel, with a real chance of merge conflicts
+prompt = """`orch exclude` marks attempts whose outcome says nothing about their profile \
+(attempts.excluded_reason). Today only the Predictor and `orch export` honour it. Make \
+the statistics that judge profiles honour it too, while run metrics keep counting \
+everything a run spent:
+
+- The task_outcomes view gets an `excluded` column: 1 when any of the task's worker \
+attempts is excluded, else 0. The view keeps every task, so run metrics are unchanged.
+- Store.outcome_stats() (`orch stats --by type`) leaves out tasks with excluded = 1.
+- Store.profile_stats() (`orch stats`, with or without a run) leaves out excluded \
+attempts, and `orch stats` prints `N excluded attempt(s) not counted` when there are any.
+- Store.prediction_rows() (`orch stats --by prediction`) leaves out excluded attempts.
+- `orch show` marks an excluded attempt by showing its status as `<status> (excluded)`.
+
+Add tests for each of these."""
+
+checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_excluded_everywhere.py"]
+hidden_files = ["hidden/test_excluded_everywhere.py"]
+
+rubric = [
+  "task_outcomes has an excluded column and still lists every task",
+  "outcome_stats, profile_stats and prediction_rows leave excluded rows out",
+  "orch stats reports how many attempts were excluded, and orch show marks them",
+  "Run metrics are unchanged, and tests cover each consumer",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+]

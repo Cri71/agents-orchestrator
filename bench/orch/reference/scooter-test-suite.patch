@@ -1,0 +1,250 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..99f1af1
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,4 @@
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+diff --git a/tests/test_analysis.py b/tests/test_analysis.py
+new file mode 100644
+index 0000000..485248e
+--- /dev/null
++++ b/tests/test_analysis.py
+@@ -0,0 +1,55 @@
++import math
++
++import numpy as np
++import pytest
++
++import analysis as an
++
++
++def test_t_cdf_is_symmetric_and_matches_a_table_value():
++    assert an.t_cdf(0.0, 5) == 0.5
++    assert an.t_cdf(-1.5, 10) + an.t_cdf(1.5, 10) == pytest.approx(1.0, abs=1e-9)
++    assert an.t_cdf(2.228, 10) == pytest.approx(0.975, abs=1e-3)  # t table, df=10
++    assert an.t_cdf(-2.228, 10) == pytest.approx(0.025, abs=1e-3)
++
++
++@pytest.mark.parametrize("alt, expected", [("greater", 0.025), ("less", 0.975)])
++def test_one_sided_p_value_tails(alt, expected):
++    assert an.one_sided_p_value_from_t(2.228, 10, alt) == pytest.approx(expected, abs=1e-3)
++
++
++def test_one_sided_p_value_rejects_unknown_alternative():
++    with pytest.raises(ValueError):
++        an.one_sided_p_value_from_t(1.0, 5, "two-sided")
++
++
++def test_paired_t_test_statistics():
++    r = an.run_one_sided_paired_t_test(np.array([1.0, 2.0, 3.0, 4.0]), "greater")
++    assert r["n"] == 4 and r["mean_diff"] == 2.5
++    assert r["std_diff"] == pytest.approx(math.sqrt(5 / 3))  # sample std, ddof=1
++    assert r["t_stat"] == pytest.approx(2.5 / (math.sqrt(5 / 3) / 2))
++    assert 0 < r["p_value"] < 0.05
++
++
++def test_paired_t_test_constant_differences():
++    assert an.run_one_sided_paired_t_test(np.array([1.0, 1.0]), "greater")["p_value"] == 0.0
++    assert an.run_one_sided_paired_t_test(np.array([0.0, 0.0]), "less")["t_stat"] == 0.0
++
++
++@pytest.mark.parametrize("values", [np.array([1.0]), np.array([[1.0, 2.0]])])
++def test_paired_t_test_rejects_bad_input(values):
++    with pytest.raises(ValueError):
++        an.run_one_sided_paired_t_test(values, "greater")
++
++
++def test_get_metric_array():
++    assert an.get_metric_array({"k": [1, 2]}, "k").tolist() == [1.0, 2.0]
++    with pytest.raises(KeyError):
++        an.get_metric_array({}, "k")
++
++
++@pytest.mark.parametrize("p, decision", [(0.01, "Reject H0"), (0.2, "Fail to reject H0")])
++def test_format_result_decision(p, decision):
++    text = an.format_result("E", {"n": 3, "mean_diff": 1, "std_diff": 1, "t_stat": 1,
++                                  "p_value": p}, 0.05, "greater")
++    assert f"decision: {decision}\n" in text and "optimized < baseline" in text
+diff --git a/tests/test_cycle_loader.py b/tests/test_cycle_loader.py
+new file mode 100644
+index 0000000..da1f7c3
+--- /dev/null
++++ b/tests/test_cycle_loader.py
+@@ -0,0 +1,43 @@
++import numpy as np
++import pytest
++
++import cycle_loader
++
++
++@pytest.fixture
++def data_dir(tmp_path, monkeypatch):
++    monkeypatch.setattr(cycle_loader, "get_data_dir", lambda: tmp_path)
++    return tmp_path
++
++
++def test_units_are_converted(data_dir):
++    (data_dir / "c.yaml").write_text("name: demo\ntime_s: [0, 1, 2]\nspeed_kmh: [0, 36, 72]\n"
++                                     "grade_percent: [0, 10, -10]\n"
++                                     "route_coords: {lat: [51.5, 51.6], lon: [-0.1, -0.2]}\n")
++    c = cycle_loader.load_drive_cycle("c.yaml")
++    assert c["name"] == "demo"
++    assert np.allclose(c["v"], [0, 10, 20])
++    assert np.allclose(c["theta"], np.arctan([0, 0.1, -0.1]))
++    assert c["lat"].tolist() == [51.5, 51.6] and c["lon"].tolist() == [-0.1, -0.2]
++
++
++def test_grade_defaults_to_flat(data_dir):
++    (data_dir / "c.yaml").write_text("time_s: [0, 1]\nspeed_kmh: [0, 18]\n")
++    c = cycle_loader.load_drive_cycle("c.yaml")
++    assert np.allclose(c["theta"], 0) and c["name"] == "cycle" and c["lat"].size == 0
++
++
++@pytest.mark.parametrize("text", [
++    "time_s: [0, 1, 2]\nspeed_kmh: [0, 18]\n",                        # lengths differ
++    "time_s: [0, 1]\nspeed_kmh: [0, 18]\nroute_coords: {lat: [1], lon: []}\n",
++    "speed_kmh: [0, 18]\n",                                           # no time_s
++])
++def test_invalid_cycles(data_dir, text):
++    (data_dir / "c.yaml").write_text(text)
++    with pytest.raises(RuntimeError):
++        cycle_loader.load_drive_cycle("c.yaml")
++
++
++def test_missing_file(data_dir):
++    with pytest.raises(RuntimeError):
++        cycle_loader.load_drive_cycle("nope.yaml")
+diff --git a/tests/test_energy_model.py b/tests/test_energy_model.py
+new file mode 100644
+index 0000000..6c91b3a
+--- /dev/null
++++ b/tests/test_energy_model.py
+@@ -0,0 +1,56 @@
++import numpy as np
++import pytest
++
++from energy_model import simulate_energy
++from vehicle_params import VehicleParams
++
++P = VehicleParams(mass_kg=20, rider_mass_kg=80, wheel_radius_m=0.24, CdA_m2=0.4, Cr=0.02,
++                  eta_m=0.8, eta_regen=0.5, Pchg_max=1500, Pdis_max=3000, Cap_Wh=400,
++                  V_nom=36, rho_air=1.2, g=9.81, soc0=0.9)
++
++
++def cycle(t, v, theta=None):
++    t, v = np.asarray(t, float), np.asarray(v, float)
++    return {"t": t, "v": v, "theta": np.zeros_like(t) if theta is None else np.asarray(theta, float)}
++
++
++def test_constant_speed_on_the_flat():
++    t = np.linspace(0, 100, 101)
++    r = simulate_energy(cycle(t, np.full_like(t, 5.0)), P)
++    force = 0.02 * 100 * 9.81 + 0.5 * 1.2 * 0.4 * 25  # rolling (rider included) + aero
++    assert r["total_mass_kg"] == 100
++    assert r["distance_km"] == pytest.approx(0.5)
++    assert r["E_Wh"] == pytest.approx(force * 5 / 0.8 * 100 / 3600)
++    assert r["E_regen_Wh"] == 0
++    assert r["final_SoC"] < 0.9
++    assert r["final_SoC"] == pytest.approx(0.9 - r["E_Wh"] / 400, rel=1e-3)
++
++
++def test_gentle_braking_recovers_regen_efficiency_share():
++    t = np.linspace(0, 4, 401)
++    v = 5.0 - 1.0 * t  # 1 m/s^2: braking power stays under the charge limit
++    r = simulate_energy(cycle(t, v), P)
++    p_wheel = (100 * -1.0 + 0.02 * 100 * 9.81 + 0.5 * 1.2 * 0.4 * v**2) * v
++    expected = np.where(p_wheel > 0, p_wheel / 0.8, 0.5 * p_wheel)
++    assert np.allclose(r["P_bat_W_trace"][1:-1], expected[1:-1], rtol=1e-6)
++    assert r["E_regen_Wh"] > 0 and r["regen_fraction"] == pytest.approx(0.5, rel=0.05)
++
++
++def test_hard_braking_is_limited_by_charge_power():
++    t = np.linspace(0, 1, 101)
++    r = simulate_energy(cycle(t, 10.0 - 10.0 * t), P)
++    assert min(r["P_bat_W_trace"]) == pytest.approx(-1500)
++    assert r["regen_peak_power_W"] == pytest.approx(1500)
++
++
++def test_climb_costs_more_than_flat():
++    t = np.linspace(0, 10, 11)
++    v = np.full_like(t, 4.0)
++    flat = simulate_energy(cycle(t, v), P)
++    up = simulate_energy(cycle(t, v, np.full_like(t, np.arctan(0.05))), P)
++    assert up["E_Wh"] > flat["E_Wh"] and up["grade_work_Wh"] > 0
++
++
++def test_missing_keys():
++    with pytest.raises(KeyError):
++        simulate_energy({"t": np.zeros(2)}, P)
+diff --git a/tests/test_main_helpers.py b/tests/test_main_helpers.py
+new file mode 100644
+index 0000000..1098f72
+--- /dev/null
++++ b/tests/test_main_helpers.py
+@@ -0,0 +1,33 @@
++import numpy as np
++import pytest
++
++import main
++
++
++def test_resolve_cycle_filenames():
++    assert main.resolve_cycle_filenames("Paris") == ("Paris_cycle_baseline.yaml",
++                                                     "Paris_cycle_optimized.yaml")
++    assert main.resolve_cycle_filenames("Paris", "a.yaml", "b.yaml") == ("a.yaml", "b.yaml")
++
++
++def test_total_consumed_energy_adds_regen_back():
++    assert main.total_consumed_energy_wh({"E_Wh": 10, "E_regen_Wh": 2}) == 12.0
++
++
++def test_perturb_cycle_speed():
++    v = np.zeros(1000)
++    c = {"v": v, "t": np.arange(1000)}
++    assert main.perturb_cycle_speed(c, 0.0, np.random.default_rng(0)) is c
++    out = main.perturb_cycle_speed(c, 1.0, np.random.default_rng(0))
++    assert out["v"].min() >= 0 and out["v"].max() > 0
++    assert c["v"] is v and not v.any()  # the input is untouched
++
++
++def test_run_paired_simulations_differences(monkeypatch):
++    results = {"b": {"E_Wh": 10.0, "E_regen_Wh": 3.0}, "o": {"E_Wh": 8.0, "E_regen_Wh": 1.0}}
++    monkeypatch.setattr(main, "simulate_energy", lambda cycle, params, plot=False: results[cycle["id"]])
++    d = main.run_paired_simulations({"id": "b", "v": np.ones(3)}, {"id": "o", "v": np.ones(3)},
++                                    None, runs=2)
++    assert d["total_energy_consumed_diff_Wh"] == [4.0, 4.0]
++    assert d["regen_recovered_diff_Wh"] == [2.0, 2.0]
++    assert d["baseline_total_energy_consumed_Wh"] == [13.0, 13.0]
+diff --git a/tests/test_vehicle_params.py b/tests/test_vehicle_params.py
+new file mode 100644
+index 0000000..3007a70
+--- /dev/null
++++ b/tests/test_vehicle_params.py
+@@ -0,0 +1,23 @@
++import pytest
++
++import vehicle_params as vp
++
++
++def test_shipped_params_map_each_field():
++    p = vp.load_vehicle_params()
++    assert (p.mass_kg, p.rider_mass_kg) == (17, 75)
++    assert (p.eta_m, p.eta_regen) == (0.88, 0.5)
++    assert (p.Pchg_max, p.Pdis_max, p.Cap_Wh, p.V_nom, p.soc0) == (1500, 3000, 446, 36, 0.9)
++    assert (p.CdA_m2, p.Cr, p.rho_air, p.g, p.wheel_radius_m) == (0.4, 0.024, 1.2, 9.81, 0.24)
++
++
++def test_errors(tmp_path, monkeypatch):
++    monkeypatch.setattr(vp, "get_params_dir", lambda: tmp_path)
++    with pytest.raises(FileNotFoundError):
++        vp.load_vehicle_params("nope.yaml")
++    (tmp_path / "bad.yaml").write_text("vehicle: [unclosed\n")
++    with pytest.raises(ValueError):
++        vp.load_vehicle_params("bad.yaml")
++    (tmp_path / "partial.yaml").write_text("vehicle: {mass_kg: 1}\n")
++    with pytest.raises(KeyError):
++        vp.load_vehicle_params("partial.yaml")

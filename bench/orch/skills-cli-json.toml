@@ -1,0 +1,59 @@
+id = "skills-cli-json"
+type = "feature"
+difficulty = "hard"
+repo = "https://github.com/Cri71/agent-skills.git"
+commit = "b42a381aaee28f6ed5396459b6ed40c01c7fde7b"
+reference_patch = "reference/skills-cli-json.patch"   # hand-written; no real fix commit
+# large and parallel: six independent tools, one file each
+prompt = """Give the offline command-line tools in tools/ a uniform, scriptable interface. \
+The six tools are validate_dataset.py, compare_benchmarks.py, create_split.py, \
+export_results.py, evaluate_run.py and workflow_runner.py (dry runs only matter here; \
+leave run_benchmark.py alone). For each of them:
+
+- `main(argv: list[str] | None = None) -> int` parses `argv` (None: the command line) and \
+returns the exit code instead of calling sys.exit; the script ends with \
+`if __name__ == "__main__": sys.exit(main())`.
+- A new `--json` flag: stdout is exactly one JSON object on one line, with nothing else \
+on stdout. Every object has `"ok"`, true exactly when the exit code is 0. Without \
+`--json`, the human-readable output stays as it is.
+- Exit codes: 0 on success; 1 when the tool ran but the result is negative; 2 on bad \
+input (a missing or unreadable file, or invalid argument values). In cases 1 and 2, print \
+a one-line `error: ...` message to stderr with no traceback; with `--json`, stdout gets \
+`{"ok": false, "error": "..."}` (plus the tool's keys where it has them).
+
+Per tool:
+- validate_dataset: keys dataset_id, dataset_version, task_count, dataset_hash. An \
+invalid manifest is exit 1; a missing manifest file is exit 2.
+- compare_benchmarks: keys comparable, baseline_benchmark_id, candidate_benchmark_id and \
+mismatch (the provenance keys that differ: dataset_id, dataset_version, dataset_hash, \
+split_id, split_name, evaluator_name, evaluator_version; empty when comparable). Not \
+comparable is exit 1, not a traceback; a missing benchmark file is exit 2.
+- create_split: keys split_id, output (the path written) and counts (number of tasks in \
+train, validation and test). Ratios that don't sum to 1 are exit 2, and nothing is written.
+- export_results: keys output, rows (data rows written) and evaluations (evaluations \
+included). A missing run record is exit 2.
+- evaluate_run: keys evaluation_id, status, passed, score and record_path (the persisted \
+evaluation). A failed evaluation is exit 1, as today.
+- workflow_runner: with --dry-run, keys dry_run (true) and prompt_path (where the prompt \
+was saved), skill and task; a missing skill or task file is exit 2. Live runs: keys \
+dry_run (false), run_id, status, output_path and record_path; progress messages go to \
+stderr when --json is given."""
+
+checks = [
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_skills_cli_json.py",
+]
+hidden_files = ["hidden/venv.sh", "hidden/test_skills_cli_json.py"]
+
+rubric = [
+  "All six tools expose main(argv) -> int and end with sys.exit(main())",
+  "--json prints exactly one JSON object with the specified keys, and the human output is unchanged without it",
+  "Exit codes follow 0 / 1 (negative result) / 2 (bad input), with a one-line error and no traceback",
+  "compare_benchmarks reports a mismatch as a result rather than raising",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { paths_modified = "tools/run_benchmark.py" },
+  { text = "Does not call the model or any network service in tests or dry runs" },
+]
