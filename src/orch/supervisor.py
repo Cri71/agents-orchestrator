@@ -268,7 +268,7 @@ class Supervisor:
             self.store.update_run(self.run_id, predictions=json.dumps(
                 bundle.describe() if bundle else {"source": "hardcoded"}))
             self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id, bundle=bundle,
-                                             k=self.cfg.prior_k),
+                                             k=self.cfg.prior_k, exclude_bench=self.cfg.bench_id),
                                    self.cfg.params, [s.profile for s in self.slots])
         except Exception as exc:  # noqa: BLE001 - predictions must never fail a run
             self.sched = None
@@ -292,6 +292,10 @@ class Supervisor:
             view = TaskView(task.key, [], task.type, task.difficulty, "pending")
             profile = self.sched.pick_solo(view, self.cfg.profiles)
             self.log(f"{self.cfg.mode} mode picked {profile.label()} for the solo run")
+            self.store.update_run(self.run_id, solo_pick=json.dumps(
+                {"mode": self.cfg.mode, "chosen": profile.spec, "type": task.type,
+                 "difficulty": task.difficulty,
+                 "candidates": self.sched.candidates_json(view, self.cfg.profiles)}))
         self.slots = [SlotState("agent-1", profile)]
         if self.sched:
             self.sched.profiles = [profile]

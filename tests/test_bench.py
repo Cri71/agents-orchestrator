@@ -139,6 +139,42 @@ def test_parse_config():
         parse_config("parallel:claude")
 
 
+def test_parse_route_config():
+    c = parse_config("route:claude::medium|codex::medium")
+    assert c.topology == "route" and [p.spec for p in c.profiles] == ["claude::medium",
+                                                                       "codex::medium"]
+    assert parse_config("route@high:claude,codex").profiles == [CLAUDE, CODEX]
+    with pytest.raises(ValueError):
+        parse_config("route:claude")  # nothing to choose between
+
+
+async def test_route_runs_solo_on_the_predicted_pick(cfg, store, suite):
+    """A route run is solo on the mode's pick, and records the pick with every candidate's
+    predictions. History comes from before the bench, never from its own runs."""
+    from orch.scheduler import Predictor
+
+    first = await Bench(store, cfg, CLAUDE, log=lambda _: None).run(
+        suite, [parse_config("solo:codex")], 1)
+    bench_id = await Bench(store, cfg, CLAUDE, log=lambda _: None).run(
+        suite, [parse_config("solo:claude"), parse_config("route:claude|codex")], 1)
+    route = next(r for r in store.bench_results(bench_id) if r["config"].startswith("route"))
+    run = store.run(route["run_id"])
+    pick = json.loads(run["solo_pick"])
+    assert run["topology"] == "solo"
+    assert pick["chosen"] in ("claude", "codex") and pick["mode"] == cfg.mode
+    assert [c["profile"] for c in pick["candidates"]] == ["claude", "codex"]
+    assert all({"ms", "cost", "success", "quality", "n", "source"} <= set(c)
+               for c in pick["candidates"])
+    workers = [a for a in store.attempts(route["run_id"]) if a["role"] == "worker"]
+    assert workers and all(a["backend"] == pick["chosen"] for a in workers)
+    # the solo:claude run of the same bench is not history for it; bench `first` is
+    by_cli = {c["profile"]: c for c in pick["candidates"]}
+    assert by_cli["claude"]["n"] == 0 and by_cli["codex"]["n"] == 1
+    own = Predictor(store, exclude_bench=bench_id).rows
+    assert own and all(r["backend"] == "codex" for r in own)
+    assert first != bench_id
+
+
 @pytest.fixture
 def suite(tmp_path):
     commit = make_repo(tmp_path / "origin")

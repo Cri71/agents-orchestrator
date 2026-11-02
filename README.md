@@ -247,7 +247,11 @@ expect_skills = []       # skills a good run should load; the report flags misse
 ```
 
 `--config` is `TOPOLOGY[@MODE]:SPEC[,SPEC...]` with agent specs as in [Agent profiles](#agent-profiles),
-for example `solo:claude:opus` or `fanout:claude:sonnet*4`. Each (case, config, repeat)
+for example `solo:claude:opus` or `fanout:claude:sonnet*4`. `route:claude::medium|codex::medium`
+is a solo run on whichever profile the mode picks for the case (low: the cheapest that
+meets the quality target; medium: best quality per dollar; high: best quality), predicted
+from history before this bench; `runs.solo_pick` records the choice and every candidate's
+predictions. Within a bench, predictions never use that bench's own runs. Each (case, config, repeat)
 is a normal orch run in a throwaway clone at the case's commit, tagged with the bench id.
 The clone holds only the history up to that commit: it is a fresh repository that fetches
 that one commit, with no later commits, branches, tags, remote or reflog. Setup fails if
