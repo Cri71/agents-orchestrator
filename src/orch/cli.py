@@ -140,6 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
     rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rework.add_argument("--note")
 
+    exclude = sub.add_parser("exclude", help="leave attempts out of local history and the "
+                                             "export's training rows (no rows are deleted)")
+    exclude.add_argument("attempt_ids", type=int, nargs="+", help="the # column of `orch show`")
+    exclude.add_argument("--reason", help="why, e.g. 'bench #2: Codex prompt bug (#30)'")
+    exclude.add_argument("--undo", action="store_true", help="include them again")
+
     export = sub.add_parser("export", help="write attempts as JSON lines for orch_trainer "
                                            "(docs/trainer-contract.md)")
     export.add_argument("--anonymized", action="store_true",
@@ -176,7 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = ("run", "runs", "show", "stats", "rate", "rework", "apply", "bench", "export",
+    commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
+                "export",
                 "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
@@ -199,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_rate(args, store)
         if args.cmd == "rework":
             return cmd_rework(args, store)
+        if args.cmd == "exclude":
+            return cmd_exclude(args, store)
         if args.cmd == "apply":
             return cmd_apply(args, store)
         if args.cmd == "bench":
@@ -610,6 +619,20 @@ def cmd_rework(args: argparse.Namespace, store: Store) -> int:
         console.print(f"[red]no attempt #{args.attempt_id}[/red]")
         return 1
     console.print(f"attempt #{args.attempt_id} marked for rework")
+    return 0
+
+
+def cmd_exclude(args: argparse.Namespace, store: Store) -> int:
+    if not args.undo and not args.reason:
+        console.print("[red]--reason is required (or --undo)[/red]")
+        return 2
+    missing = [i for i in args.attempt_ids
+               if not store.set_excluded(i, None if args.undo else args.reason)]
+    done = len(args.attempt_ids) - len(missing)
+    console.print(f"{done} attempt(s) {'included again' if args.undo else 'excluded'}")
+    if missing:
+        console.print(f"[red]no attempt #{', #'.join(map(str, missing))}[/red]")
+        return 1
     return 0
 
 

@@ -44,6 +44,7 @@ orch stats --run 4                     # per model/effort/role and per agent met
 orch rate 17 0.6 --note "missed X"     # your own 0-1 score for attempt #17 (reviewer's is kept)
 orch apply 4                           # merge run #4's result branch into your current branch
 orch rework 17 --note "redone in #9"   # mark an accepted result as needing rework
+orch exclude 17 18 --reason "orch bug" # leave attempts out of predictions (--undo to revert)
 orch "..." --check "pytest -q"         # run and record a check after each attempt and at the end
 orch stats --by type                   # quality, cost and time per task type, difficulty and model
 orch stats --by prediction             # how far predicted time and tokens were from actual
@@ -492,6 +493,9 @@ rough view, so compare modes on a bench: `orch bench orch --config fanout@low:cl
     `human_rated_at`, `rework`, `rework_source`, `rework_note`. The old `score` and
     `score_source` are migrated (a human score had overwritten the reviewer's, so those
     rows become human-only) and no longer written.
+  - `excluded_reason`: set by `orch exclude` for attempts that say nothing about their
+    profile, such as ones an orch bug made fail. The scheduler's local history skips
+    them, and the export marks them `excluded`. No row is deleted.
   - `cost_source`: `reported` or `estimated`
   - worktree mode: `worktree`, `result_json` (the parsed `RESULT` block), `files_changed`
     (from git) and `merge_status` (`merged`, `conflict`, or `skipped` when nothing changed)

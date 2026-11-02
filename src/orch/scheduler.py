@@ -125,7 +125,8 @@ class Predictor:
                       COALESCE(a.human_score, a.reviewer_score) AS quality
                FROM attempts a JOIN tasks t ON t.id = a.task_id
                WHERE a.role = 'worker' AND a.status NOT IN ('running', 'cancelled')
-                 AND a.run_id IS NOT ?""", (exclude_run,)).fetchall()
+                 AND a.excluded_reason IS NULL AND a.run_id IS NOT ?""",
+            (exclude_run,)).fetchall()
         self._cache: dict[tuple, Prediction] = {}
 
     def profile_summary(self, profile: AgentProfile) -> tuple[float | None, float | None]:
