@@ -446,7 +446,8 @@ cache_write = 0.0
 The estimate is stored in `cost_usd` with `cost_source = 'estimated'`. A model missing from
 the table leaves the cost NULL and reports say "unknown" rather than counting it as zero.
 The model is the one the CLI reported, else the one passed with `-a`; with neither, the
-cost is unknown.
+cost is unknown. `codex exec --json` doesn't report it, so orch reads it from the session's
+rollout log under `$CODEX_HOME/sessions` (default `~/.codex`).
 
 ## Run modes
 

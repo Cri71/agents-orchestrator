@@ -14,6 +14,7 @@ CODEX = AgentProfile("codex")
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))  # never the real ~/.codex
     return Config(agents=3, cwd=tmp_path, claude_bin=str(FAKES / "fake_claude"),
                   codex_bin=str(FAKES / "fake_codex"), claude_args=[], codex_args=[],
                   task_timeout=10, stall_timeout=5, db_path=tmp_path / "t.db")

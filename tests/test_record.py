@@ -85,6 +85,27 @@ def test_estimate_cost():
     assert estimate_cost("codex", None, 1, 1, 0, 0, prices) is None
 
 
+async def test_codex_default_model_is_read_from_its_rollout_log(cfg, store, tmp_path):
+    """`codex exec --json` doesn't name the model; the session's rollout log does, so the
+    CLI-default model gets a label and a priced cost."""
+    from orch import prices
+
+    day = tmp_path / "codex-home" / "sessions" / "2026" / "11" / "02"
+    day.mkdir(parents=True)
+    (day / "rollout-2026-11-02T10-00-00-th-1.jsonl").write_text(
+        '{"type":"session_meta","payload":{"id":"th-1","model_provider":"openai"}}\n'
+        '{"type":"turn_context","payload":{"cwd":"/x","model":"gpt-6.1-sol"}}\n')
+    prices.load_prices.cache_clear()
+    cfg.profiles = [CODEX]
+    run_id = await Supervisor(cfg, store).run("x")
+    workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert workers and all(a["model"] is None and a["model_resolved"] == "gpt-6.1-sol"
+                           for a in workers)
+    # fake codex: 200 input of which 20 cached, 30 output; shipped price 2 / 0.10 / 10
+    assert all(a["cost_source"] == "estimated" and a["cost_usd"] ==
+               pytest.approx((180 * 2 + 20 * 0.10 + 30 * 10) / 1e6) for a in workers)
+
+
 async def test_codex_cost_is_estimated_or_unknown(cfg, store, tmp_path, monkeypatch):
     from orch import prices
     from orch.profiles import AgentProfile
