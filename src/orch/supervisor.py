@@ -650,7 +650,10 @@ class Supervisor:
                                 self.tasks[d].files_changed)
                 for d in task.planned.depends_on}
         prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error,
-                               can_run_commands=self.cfg.permissions == "commands",
+                               # Codex's edit sandbox runs commands (no network), and
+                               # its shell is how it reads files at all
+                               can_run_commands=self.cfg.permissions == "commands"
+                               or slot.backend == "codex",
                                base=self.base_commit if self.ws else None)
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
         self.log(f"{task.key} {verb} to {slot.name} [{slot.label}]: {task.planned.title}")

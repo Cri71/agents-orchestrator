@@ -207,6 +207,21 @@ def test_worker_prompt_says_whether_commands_are_allowed():
                                                           can_run_commands=True)
 
 
+
+async def test_codex_in_edit_mode_is_told_it_can_run_commands(cfg, store, monkeypatch):
+    """Codex reads files only through its (sandboxed) shell: told "cannot run shell
+    commands", it refuses to start (bench #2: 8 of 10 solo Codex runs changed nothing)."""
+    from orch import supervisor
+
+    seen = []
+    real = supervisor.worker_prompt
+    monkeypatch.setattr(supervisor, "worker_prompt",
+                        lambda *a, **kw: seen.append(kw["can_run_commands"]) or real(*a, **kw))
+    cfg.profiles = [AgentProfile("codex"), AgentProfile("claude")]
+    assert cfg.permissions == "edit"
+    await Supervisor(cfg, store).run("x")
+    assert True in seen and False in seen  # codex slots yes, claude slots no
+
 def test_old_database_is_migrated(tmp_path):
     import sqlite3
 
