@@ -80,9 +80,10 @@ def planner_prompt(goal: str, max_tasks: int, agents: int, backends: list[str]) 
 
 def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
                   deps: dict[str, str], previous_error: str | None,
-                  can_run_commands: bool = False, base: str | None = None) -> str:
-    """`deps` maps each dependency to its handoff text (see handoff_text). `base` is the
-    run's base commit in worktree mode, None in a shared directory."""
+                  sandboxed: bool = True, base: str | None = None) -> str:
+    """`deps` maps each dependency to its handoff text (see handoff_text). `sandboxed`:
+    commands run without network (`--permissions edit`). `base` is the run's base commit in
+    worktree mode, None in a shared directory."""
     parts = [render("worker", agent_name=agent_name, goal=goal, key=task.key, title=task.title,
                     prompt=task.prompt).rstrip()]
     if deps:
@@ -91,7 +92,9 @@ def worker_prompt(goal: str, task: PlannedTask, agent_name: str,
                      else render("worker", "deps_shared", deps=text))
     if previous_error:
         parts.append(render("worker", "retry", error=_truncate(previous_error, 2000)))
-    parts.append(render("worker", "commands" if can_run_commands else "no_commands"))
+    parts.append(render("worker", "commands"))
+    if sandboxed:
+        parts.append(render("worker", "sandbox"))
     if not base:
         parts.append(render("worker", "shared"))
     parts.append(render("worker", "end"))

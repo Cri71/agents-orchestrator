@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 from dataclasses import dataclass, field
@@ -9,9 +10,20 @@ from .modes import DEFAULT_MODE, MODES
 from .profiles import BACKENDS, AgentProfile
 
 # What agents may do without a human to approve it. See "Permissions" in the README.
-#   edit:     edit files in the working directory; Claude can't run shell commands
-#   commands: also run shell commands (Claude: Bash allowed; Codex: sandbox gets network)
+#   edit:     edit files and run shell commands in a sandbox: writes only in the working
+#             directory, no network (Claude: Claude Code's Bash sandbox; Codex: workspace-write)
+#   commands: shell commands with network (Claude: Bash unsandboxed; Codex: sandbox gets network)
 PERMISSIONS = ("edit", "commands")
+# what a run's permissions meant, recorded per run (runs.permission_profile): `edit` runs
+# before this profile existed were "edit-asymmetric" (Claude had no shell, Codex a sandboxed one)
+PERMISSION_PROFILES = {"edit": "edit-sandbox", "commands": "commands"}
+# Claude Code's Bash sandbox for `edit` workers, matching Codex's workspace-write sandbox:
+# Bash runs without approval but only sandboxed (no unsandboxed retry), writes stay in the
+# working directory and temp, every host is refused, and Claude exits if the sandbox can't
+# start (bubblewrap and socat on Linux) instead of running commands unsandboxed
+CLAUDE_EDIT_SANDBOX = {"sandbox": {
+    "enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+    "failIfUnavailable": True, "network": {"allowedDomains": [], "strictAllowlist": True}}}
 
 # solo: one agent does the whole goal; fanout: the planner splits it across agents;
 # auto: plan, then decide in code (see topology.py)
@@ -162,6 +174,8 @@ class Config:
             args = ["--permission-mode", "default", "--disallowedTools=Edit,Write,NotebookEdit"]
         else:
             args = ["--permission-mode", "acceptEdits"]
+            if self.permissions == "edit":
+                args.append("--settings=" + json.dumps(CLAUDE_EDIT_SANDBOX, separators=(",", ":")))
         tools = self.allowed_tools or (["Bash"] if self.permissions == "commands" else [])
         if read_only:
             tools = [*READ_ONLY_GIT, *tools]

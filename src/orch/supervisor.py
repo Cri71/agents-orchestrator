@@ -15,7 +15,7 @@ from typing import Callable
 from . import __version__, gitutil, predictions
 from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import CheckResult, run_check
-from .config import Config
+from .config import PERMISSION_PROFILES, Config
 from .metrics import finish_run_metrics
 from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
@@ -136,6 +136,7 @@ class Supervisor:
             base_commit=self.base_commit, orch_commit=gitutil.orch_commit(),
             bench_id=self.cfg.bench_id, workspace=workspace, mode=self.cfg.mode,
             orch_version=__version__, prompts_hash=prompts_hash(),
+            permission_profile=PERMISSION_PROFILES[self.cfg.permissions],
             cli_versions=json.dumps(await self._cli_versions()))
         lineup = ", ".join(f"{s.name} {s.label}" for s in self.slots)
         self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
@@ -654,10 +655,8 @@ class Supervisor:
                                 self.tasks[d].files_changed)
                 for d in task.planned.depends_on}
         prompt = worker_prompt(self.goal, task.planned, slot.name, deps, task.last_error,
-                               # Codex's edit sandbox runs commands (no network), and
-                               # its shell is how it reads files at all
-                               can_run_commands=self.cfg.permissions == "commands"
-                               or slot.backend == "codex",
+                               # both CLIs' edit sandboxes run commands without network
+                               sandboxed=self.cfg.permissions == "edit",
                                base=self.base_commit if self.ws else None)
         verb = "assigned" if task.attempts == 1 else f"reassigned (attempt {task.attempts})"
         self.log(f"{task.key} {verb} to {slot.name} [{slot.label}]: {task.planned.title}")
@@ -772,7 +771,7 @@ class Supervisor:
             if res.ok and task:
                 task.ok_attempt_id = attempt_id
             if res.denied_tools:
-                hint = (" (rerun with --permissions commands to let agents run shell commands)"
+                hint = (" (rerun with --permissions commands to allow network access)"
                         if self.cfg.permissions == "edit" else "")
                 self.log(f"{slot.name} was refused {len(res.denied_tools)} tool call(s): "
                          f"{', '.join(sorted(set(res.denied_tools)))}{hint}")

@@ -19,16 +19,17 @@ attempts and cancelled attempts are skipped. Every row has exactly the keys belo
 this order. A value is `null` when orch did not record it, which is the case for older
 runs and for planner and reviewer rows.
 
-`export_format_version` is `5`.
+`export_format_version` is `6`.
 
 - Version 2 added `explored`.
 - Version 3 added `checks_source`, and fills `checks_run`/`checks_passed` from bench hidden checks.
 - Version 4 added the `status` value `no_changes`.
 - Version 5 added `excluded`.
+- Version 6 added `permission_profile`.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `export_format_version` | int | `5` |
+| `export_format_version` | int | `6` |
 | `orch_version` | string | orch version that ran the attempt (`orch.__version__`) |
 | `cli_version` | string | version of the attempt's CLI from `<cli> --version`, e.g. `2.1.4` |
 | `prompts_hash` | string | hash of orch's prompt files at run time (16 hex chars) |
@@ -42,6 +43,7 @@ runs and for planner and reviewer rows.
 | `difficulty` | string | `easy`, `medium` or `hard`; `null` when untagged |
 | `topology` | string | `solo` or `fanout` (`auto` is resolved to one of them) |
 | `mode` | string | `low`, `medium` or `high` |
+| `permission_profile` | string | what `--permissions` gave the run's agents: `edit-sandbox` (both CLIs run commands sandboxed, writes only in the working directory, no network), `edit-asymmetric` (`edit` before format 6: Claude had no shell, Codex a sandboxed one), `commands` (commands with network); `null` for runs older than `--permissions`. Compare Claude and Codex only within one profile |
 | `prompt_chars_bucket` | string | task prompt length: `<500`, `500-1999`, `2000-7999`, `8000+` |
 | `planned_files_bucket` | string | files the planner listed for the task: `0`, `1`, `2-3`, `4-7`, `8-15`, `16+` |
 | `depends_on_bucket` | string | the task's dependencies, same buckets |

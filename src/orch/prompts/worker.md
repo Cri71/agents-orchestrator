@@ -2,8 +2,8 @@
 Why each rule is here (Parts 4 and 5 of docs/specs/roadmap.md):
 - Dependencies by pointer: the code is the shared context; pasted output loses detail.
 - Previous error: a retry should not repeat the same failure.
-- Commands or not: agents in edit mode are refused shell commands; saying so up front
-  avoids wasted turns.
+- Sandbox: in edit mode both CLIs run commands in a sandbox without network; saying so
+  up front avoids wasted turns on installs and downloads.
 - "Do not edit files that belong to other tasks": only in a shared directory. With
   worktrees, merges enforce it in code.
 - The RESULT line is the output contract parsed by planner.split_result; dependents get it.
@@ -29,9 +29,10 @@ $error
 <!-- @commands -->
 You can run shell commands. Use them to test and check your own work, and leave the work
 in a state that passes those checks.
-<!-- @no_commands -->
-You can edit files but cannot run shell commands, so don't try; note in your summary
-anything that still needs to be run or tested.
+<!-- @sandbox -->
+Your commands run in a sandbox: they can write only inside your working directory and
+temp, and have no network access, so you can't install packages or download anything.
+If a check needs something that isn't installed, say so in your summary.
 <!-- @shared -->
 Do not edit files that belong to other tasks, and say in your summary which files you
 changed.
