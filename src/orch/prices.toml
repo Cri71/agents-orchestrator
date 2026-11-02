@@ -30,3 +30,13 @@ input = 1.25
 output = 10.0
 cache_read = 0.125
 cache_write = 0.0
+
+# OpenAI's own Standard-tier table (https://developers.openai.com/api/docs/pricing, checked
+# 2026-11-02): short context; cache_write is the 30-minute write. A request over 272K input
+# tokens costs $4.00 / $0.20 cached / $15.00 output; orch prices every request at the short
+# rate (bench requests so far peaked at 59K). Codex CLI's default model.
+["gpt-6.1-sol"]
+input = 2.00
+output = 10.0
+cache_read = 0.10
+cache_write = 2.50

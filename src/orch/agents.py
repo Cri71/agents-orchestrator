@@ -26,6 +26,8 @@ SKILL_PATH = re.compile(r"([\w.-]+)/SKILL\.md\b")
 # the CLI account's usage cap, e.g. Claude's "You've hit your 5-hour limit · resets 2:40am";
 # every later call fails the same way, so retrying or grading is pointless
 USAGE_LIMIT = re.compile(r"hit your [\w -]{0,30}limit|usage limit reached", re.IGNORECASE)
+# the model a Codex session ran on, from its rollout log (its turn_context lines)
+ROLLOUT_MODEL = re.compile(r'"model":"([^"]+)"')
 
 
 class UsageLimitError(RuntimeError):
@@ -109,6 +111,9 @@ class Backend:
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         raise NotImplementedError
+
+    def finish(self, res: AgentResult) -> None:
+        """Fill in what the output stream left out, once the CLI has exited."""
 
 
 class ClaudeBackend(Backend):
@@ -207,6 +212,22 @@ class CodexBackend(Backend):
             elif mtype == "error":
                 st.is_error = True
                 st.error = msg.get("message")
+
+    def finish(self, res: AgentResult) -> None:
+        # `codex exec --json` doesn't name the model, so its cost can't be priced; the
+        # session's rollout log ($CODEX_HOME/sessions/Y/M/D/rollout-*-<id>.jsonl) does
+        if res.model_resolved or not res.session_id:
+            return
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        for path in sorted((home / "sessions").glob(f"*/*/*/rollout-*-{res.session_id}.jsonl")):
+            try:
+                with path.open() as f:
+                    for line in f:
+                        if m := ROLLOUT_MODEL.search(line):
+                            res.model_resolved = m.group(1)
+                            return
+            except OSError:
+                return
 
 
 def make_backend(name: str, cfg: Config) -> Backend:
@@ -311,6 +332,7 @@ async def run_agent(
         res.wall_ms = int((time.monotonic() - started) * 1000)
 
     res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
+    backend.finish(res)
     if res.status in ("timeout", "stalled"):
         return res
     if st.is_error or res.exit_code != 0:
