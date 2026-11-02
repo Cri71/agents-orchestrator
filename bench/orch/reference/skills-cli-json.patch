@@ -1,0 +1,375 @@
+diff --git a/tools/compare_benchmarks.py b/tools/compare_benchmarks.py
+index 8bd9cfa..3f08be8 100644
+--- a/tools/compare_benchmarks.py
++++ b/tools/compare_benchmarks.py
+@@ -2,21 +2,41 @@
+ """Check fair-comparison provenance for a baseline and candidate benchmark."""
+ import argparse
+ import json
++import sys
+ from benchmark import compare
+ from path_config import resolve_project_path
+ 
++KEYS = ("dataset_id", "dataset_version", "dataset_hash", "split_id", "split_name", "evaluator_name", "evaluator_version")
++
+ 
+ def load(path_value: str):
+     path = resolve_project_path(path_value)
+     return json.loads((path / "benchmark.json" if path.is_dir() else path).read_text())
+ 
+ 
+-def main() -> None:
++def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--baseline", required=True)
+     parser.add_argument("--candidate", required=True)
+-    args = parser.parse_args()
+-    print(json.dumps(compare(load(args.baseline), load(args.candidate)), indent=2))
++    parser.add_argument("--json", action="store_true", help="Print one JSON object.")
++    args = parser.parse_args(argv)
++    try:
++        baseline, candidate = load(args.baseline), load(args.candidate)
++    except (OSError, ValueError) as exc:
++        print(f"error: {exc}", file=sys.stderr)
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        return 2
++    mismatch = [key for key in KEYS if baseline.get(key) != candidate.get(key)]
++    if args.json:
++        print(json.dumps({"ok": not mismatch, "comparable": not mismatch,
++                          "baseline_benchmark_id": baseline.get("benchmark_id"),
++                          "candidate_benchmark_id": candidate.get("benchmark_id"), "mismatch": mismatch}))
++    elif mismatch:
++        print(f"error: benchmarks are not comparable; mismatch: {', '.join(mismatch)}", file=sys.stderr)
++    else:
++        print(json.dumps(compare(baseline, candidate), indent=2))
++    return 1 if mismatch else 0
+ 
+ 
+-if __name__ == "__main__": main()
++if __name__ == "__main__": sys.exit(main())
+diff --git a/tools/create_split.py b/tools/create_split.py
+index 927fae0..6c3a6e9 100644
+--- a/tools/create_split.py
++++ b/tools/create_split.py
+@@ -1,11 +1,13 @@
+ #!/usr/bin/env python3
+ import argparse
++import json
++import sys
+ import yaml
+ from dataset_framework import generate_split
+ from path_config import resolve_project_path
+ 
+ 
+-def main() -> None:
++def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Generate assignments to review and persist in a dataset manifest.")
+     parser.add_argument("--dataset", required=True)
+     parser.add_argument("--seed", type=int, default=42)
+@@ -13,16 +15,26 @@ def main() -> None:
+     parser.add_argument("--validation", type=float, default=.15)
+     parser.add_argument("--test", type=float, default=.15)
+     parser.add_argument("--output", required=True, help="Writes a split fragment; never mutates the dataset.")
+-    args = parser.parse_args()
+-    source = resolve_project_path(args.dataset)
+-    raw = yaml.safe_load(source.read_text())
++    parser.add_argument("--json", action="store_true", help="Print one JSON object.")
++    args = parser.parse_args(argv)
+     ratios = {"train": args.train, "validation": args.validation, "test": args.test}
+-    assignments = generate_split([task["task_id"] for task in raw["tasks"]], args.seed, ratios)
++    try:
++        raw = yaml.safe_load(resolve_project_path(args.dataset).read_text())
++        assignments = generate_split([task["task_id"] for task in raw["tasks"]], args.seed, ratios)
++    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
++        print(f"error: {exc}", file=sys.stderr)
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        return 2
+     fragment = {"split_id": f"{raw['dataset_id']}_split_seed_{args.seed}", "method": "seeded_shuffle_v1",
+                 "seed": args.seed, "ratios": ratios, "assignments": assignments}
+     output = resolve_project_path(args.output)
+     output.parent.mkdir(parents=True, exist_ok=True)
+     output.write_text(yaml.safe_dump(fragment, sort_keys=False), encoding="utf-8")
++    if args.json:
++        print(json.dumps({"ok": True, "split_id": fragment["split_id"], "output": str(output),
++                          "counts": {name: len(ids) for name, ids in assignments.items()}}))
++    return 0
+ 
+ 
+-if __name__ == "__main__": main()
++if __name__ == "__main__": sys.exit(main())
+diff --git a/tools/evaluate_run.py b/tools/evaluate_run.py
+index a035cc7..6f8ecd2 100644
+--- a/tools/evaluate_run.py
++++ b/tools/evaluate_run.py
+@@ -1,6 +1,7 @@
+ """CLI for evaluating an existing run without performing generation."""
+ 
+ import argparse
++import json
+ from pathlib import Path
+ import sys
+ 
+@@ -14,7 +15,7 @@ def repo_path(path: str | Path) -> Path:
+     return resolve_project_path(path, REPO_ROOT)
+ 
+ 
+-def parse_args() -> argparse.Namespace:
++def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description="Objectively evaluate an existing RunRecord.")
+     paths = get_project_paths(REPO_ROOT)
+     group = parser.add_mutually_exclusive_group(required=True)
+@@ -22,7 +23,8 @@ def parse_args() -> argparse.Namespace:
+     group.add_argument("--run", help="Explicit path to a RunRecord JSON file.")
+     parser.add_argument("--runs-dir", default=str(paths.runs), help="Run records and evaluations directory.")
+     parser.add_argument("--config", help="Evaluation YAML (default: sidecar next to the task).")
+-    return parser.parse_args()
++    parser.add_argument("--json", action="store_true", help="Print one JSON object.")
++    return parser.parse_args(argv)
+ 
+ 
+ def resolve_run_path(args: argparse.Namespace) -> Path:
+@@ -43,8 +45,8 @@ def default_config_path(run_path: Path) -> Path:
+     return task_path.with_suffix(".eval.yaml")
+ 
+ 
+-def main() -> None:
+-    args = parse_args()
++def main(argv: list[str] | None = None) -> int:
++    args = parse_args(argv)
+     run_path = resolve_run_path(args)
+     try:
+         config_path = repo_path(args.config) if args.config else default_config_path(run_path)
+@@ -53,15 +55,21 @@ def main() -> None:
+         config_path = Path(args.config or "<unresolved-evaluation-config>")
+     record = evaluate_existing_run(run_path, config_path)
+     path = persist_evaluation_record(record, repo_path(args.runs_dir))
+-    print(f"Evaluation ID: {record.evaluation_id}")
+-    print(f"Status: {record.status}")
+-    print(f"Passed: {record.passed}")
+-    print(f"Score: {record.score}")
+-    print(f"Evaluation record: {path}")
++    if args.json:
++        print(json.dumps({"ok": record.status != "failed", "evaluation_id": record.evaluation_id,
++                          "status": record.status, "passed": record.passed, "score": record.score,
++                          "record_path": str(path)}))
++    else:
++        print(f"Evaluation ID: {record.evaluation_id}")
++        print(f"Status: {record.status}")
++        print(f"Passed: {record.passed}")
++        print(f"Score: {record.score}")
++        print(f"Evaluation record: {path}")
+     if record.status == "failed":
+         print(f"Evaluation failed: {record.error_type}: {record.error_message}", file=sys.stderr)
+-        sys.exit(1)
++        return 1
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main())
+diff --git a/tools/export_results.py b/tools/export_results.py
+index f5c54ad..41d88ce 100644
+--- a/tools/export_results.py
++++ b/tools/export_results.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ import argparse
+ import json
++import sys
+ from pathlib import Path
+ from benchmark import BenchmarkRun, export_csv
+ from dataset_framework import load_dataset
+@@ -9,7 +10,7 @@ from path_config import get_project_paths, resolve_project_path
+ from run_metrics import RunRecord
+ 
+ 
+-def main() -> None:
++def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser()
+     root = Path(__file__).resolve().parents[1]
+     paths = get_project_paths(root)
+@@ -17,18 +18,30 @@ def main() -> None:
+     parser.add_argument("--dataset", required=True)
+     parser.add_argument("--runs-dir", default=str(paths.runs))
+     parser.add_argument("--output", required=True)
+-    args = parser.parse_args()
+-    path = resolve_project_path(args.benchmark, root)
+-    benchmark = BenchmarkRun(**json.loads((path / "benchmark.json" if path.is_dir() else path).read_text()))
+-    records, evaluations = [], []
+-    for run_id in benchmark.run_ids:
+-        run_dir = resolve_project_path(args.runs_dir, root) / run_id
+-        records.append(RunRecord(**json.loads((run_dir / "run.json").read_text())))
+-        for evaluation_path in sorted((run_dir / "evaluations").glob("*.json")):
+-            value = EvaluationRecord(**json.loads(evaluation_path.read_text()))
+-            if value.evaluation_id in benchmark.evaluation_ids: evaluations.append(value)
+-    dataset = load_dataset(resolve_project_path(args.dataset, root))
+-    export_csv(resolve_project_path(args.output, root), benchmark, dataset, records, evaluations)
++    parser.add_argument("--json", action="store_true", help="Print one JSON object.")
++    args = parser.parse_args(argv)
++    try:
++        path = resolve_project_path(args.benchmark, root)
++        benchmark = BenchmarkRun(**json.loads((path / "benchmark.json" if path.is_dir() else path).read_text()))
++        records, evaluations = [], []
++        for run_id in benchmark.run_ids:
++            run_dir = resolve_project_path(args.runs_dir, root) / run_id
++            records.append(RunRecord(**json.loads((run_dir / "run.json").read_text())))
++            for evaluation_path in sorted((run_dir / "evaluations").glob("*.json")):
++                value = EvaluationRecord(**json.loads(evaluation_path.read_text()))
++                if value.evaluation_id in benchmark.evaluation_ids: evaluations.append(value)
++        dataset = load_dataset(resolve_project_path(args.dataset, root))
++    except (OSError, ValueError, TypeError) as exc:
++        print(f"error: {exc}", file=sys.stderr)
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        return 2
++    output = resolve_project_path(args.output, root)
++    export_csv(output, benchmark, dataset, records, evaluations)
++    if args.json:
++        print(json.dumps({"ok": True, "output": str(output), "rows": len(records),
++                          "evaluations": len(evaluations)}))
++    return 0
+ 
+ 
+-if __name__ == "__main__": main()
++if __name__ == "__main__": sys.exit(main())
+diff --git a/tools/validate_dataset.py b/tools/validate_dataset.py
+index e7b5812..c29289f 100644
+--- a/tools/validate_dataset.py
++++ b/tools/validate_dataset.py
+@@ -1,16 +1,32 @@
+ #!/usr/bin/env python3
+ import argparse
++import json
++import sys
+ from dataset_framework import load_dataset
+ from path_config import resolve_project_path
+ 
+ 
+-def main() -> None:
++def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Validate a versioned dataset manifest.")
+     parser.add_argument("--dataset", required=True)
+-    args = parser.parse_args()
+-    dataset = load_dataset(resolve_project_path(args.dataset))
+-    print(f"valid: {dataset.dataset_id}@{dataset.dataset_version} ({len(dataset.tasks)} tasks)")
+-    print(f"dataset_hash: {dataset.dataset_hash}")
++    parser.add_argument("--json", action="store_true", help="Print one JSON object.")
++    args = parser.parse_args(argv)
++    try:
++        dataset = load_dataset(resolve_project_path(args.dataset))
++    except (OSError, ValueError) as exc:
++        code = 2 if isinstance(exc, OSError) else 1
++        print(f"error: {exc}", file=sys.stderr)
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        return code
++    if args.json:
++        print(json.dumps({"ok": True, "dataset_id": dataset.dataset_id,
++                          "dataset_version": dataset.dataset_version,
++                          "task_count": len(dataset.tasks), "dataset_hash": dataset.dataset_hash}))
++    else:
++        print(f"valid: {dataset.dataset_id}@{dataset.dataset_version} ({len(dataset.tasks)} tasks)")
++        print(f"dataset_hash: {dataset.dataset_hash}")
++    return 0
+ 
+ 
+-if __name__ == "__main__": main()
++if __name__ == "__main__": sys.exit(main())
+diff --git a/tools/workflow_runner.py b/tools/workflow_runner.py
+index df07437..b908891 100644
+--- a/tools/workflow_runner.py
++++ b/tools/workflow_runner.py
+@@ -1,5 +1,7 @@
+ from pathlib import Path
+ import argparse
++import contextlib
++import json
+ import os
+ import sys
+ import time
+@@ -71,7 +73,7 @@ def save_text(output_path: Path, text: str) -> None:
+     output_path.write_text(text, encoding="utf-8")
+ 
+ 
+-def parse_args() -> argparse.Namespace:
++def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description="Run local engineering generation workflow.")
+     parser.add_argument("--dry-run", action="store_true", help="Assemble and save prompt without calling OpenAI.")
+     paths = get_project_paths(REPO_ROOT)
+@@ -88,7 +90,15 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--model-config", default=str(paths.configs / "models.yaml"),
+                         help="Path to model configuration file.")
+     parser.add_argument("--runs-dir", default=str(paths.runs), help="Directory for run artifact folders.")
+-    return parser.parse_args()
++    parser.add_argument("--json", action="store_true",
++                        help="Print one JSON object; progress messages go to stderr.")
++    return parser.parse_args(argv)
++
++
++def dry_run_prompt_path(args: argparse.Namespace) -> Path:
++    if args.prompt_output:
++        return repo_path(args.prompt_output)
++    return get_project_paths(REPO_ROOT).prompts / f"{task_id_from_path(repo_path(args.task))}_prompt.md"
+ 
+ 
+ def run(args: argparse.Namespace, client_factory: Callable[..., Any] = OpenAI) -> RunRecord | None:
+@@ -98,10 +108,7 @@ def run(args: argparse.Namespace, client_factory: Callable[..., Any] = OpenAI) -
+ 
+     if args.dry_run:
+         prompt = build_prompt(skill_path=skill_path, task_path=task_path)
+-        if args.prompt_output:
+-            prompt_output_path = repo_path(args.prompt_output)
+-        else:
+-            prompt_output_path = get_project_paths(REPO_ROOT).prompts / f"{task_id_from_path(task_path)}_prompt.md"
++        prompt_output_path = dry_run_prompt_path(args)
+         save_text(prompt_output_path, prompt)
+         print("Dry-run complete. Prompt assembled successfully.")
+         print(f"Skill file: {skill_path}")
+@@ -199,17 +206,37 @@ def run(args: argparse.Namespace, client_factory: Callable[..., Any] = OpenAI) -
+     return record
+ 
+ 
+-def main() -> None:
+-    args = parse_args()
++def main(argv: list[str] | None = None) -> int:
++    args = parse_args(argv)
+     load_dotenv()
+     try:
+-        record = run(args)
++        if args.json:
++            with contextlib.redirect_stdout(sys.stderr):
++                record = run(args)
++        else:
++            record = run(args)
++    except OSError as exc:
++        # unreadable skill or task file (dry run): bad input, not a failed run
++        print(f"error: {exc}", file=sys.stderr)
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        return 2
+     except Exception as exc:
+         print(f"Error: unable to persist run record: {type(exc).__name__}: {exc}", file=sys.stderr)
+-        sys.exit(1)
+-    if record is not None and record.status == "failed":
+-        sys.exit(1)
++        if args.json:
++            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
++        return 1
++    failed = record is not None and record.status == "failed"
++    if args.json:
++        if record is None:
++            print(json.dumps({"ok": True, "dry_run": True, "prompt_path": str(dry_run_prompt_path(args)),
++                              "skill": str(repo_path(args.skill)), "task": str(repo_path(args.task))}))
++        else:
++            print(json.dumps({"ok": not failed, "dry_run": False, "run_id": record.run_id,
++                              "status": record.status, "output_path": record.output_path,
++                              "record_path": str(repo_path(args.runs_dir) / record.run_id / "run.json")}))
++    return 1 if failed else 0
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main())

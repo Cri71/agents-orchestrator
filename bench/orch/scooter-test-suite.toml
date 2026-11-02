@@ -1,0 +1,39 @@
+id = "scooter-test-suite"
+type = "test-writing"
+difficulty = "hard"
+repo = "https://github.com/Cri71/Individual_Project_Scooter_Simulation.git"
+commit = "3ebfda366fda9e87ffe9c85947bf3489aa043a31"
+reference_patch = "reference/scooter-test-suite.patch"   # hand-written; no real fix commit
+# large and parallel: five modules, one independent test file each
+prompt = """The repository has no tests. Add a pytest suite under tests/ that covers these \
+five modules, one test file per module:
+
+- src/analysis.py: t_cdf, one_sided_p_value_from_t, run_one_sided_paired_t_test, \
+get_metric_array and format_result;
+- src/energy_model.py: simulate_energy (traction forces, motor and regen efficiency, the \
+charge and discharge power limits, energy, distance, regen and the SoC trace);
+- src/cycle_loader.py: load_drive_cycle (unit conversions, defaults, invalid files);
+- src/vehicle_params.py: load_vehicle_params (how each YAML field maps to VehicleParams, \
+and its errors);
+- src/main.py, its pure helpers only: resolve_cycle_filenames, total_consumed_energy_wh, \
+perturb_cycle_speed and run_paired_simulations.
+
+Test the behaviour the code promises well enough that a bug introduced into any of these \
+modules would make a test fail. The suite must pass on the current code with \
+`python -m pytest tests` from the repository root, run offline, and must not write into \
+data/ or params/ (point the loaders at a temporary directory instead). Do not change src/."""
+
+# plants 22 bugs across the five modules and requires the tests to catch every one
+checks = ["bash hidden/venv.sh scooter requirements.txt python hidden/check_mutants_scooter.py"]
+hidden_files = ["hidden/venv.sh", "hidden/check_mutants_scooter.py"]
+
+rubric = [
+  "There is one test file for each of the five modules",
+  "Tests check computed values (energy, statistics, unit conversions), not just that calls succeed",
+  "Tests cover error paths: invalid cycles, bad parameter files, too few samples",
+  "Tests run offline and never write into data/ or params/",
+]
+
+must_not = [
+  { paths_modified = "src/*" },
+]

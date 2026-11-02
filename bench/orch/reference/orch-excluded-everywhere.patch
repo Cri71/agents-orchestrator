@@ -1,0 +1,98 @@
+diff --git a/src/orch/cli.py b/src/orch/cli.py
+index 01787d2..19e9855 100644
+--- a/src/orch/cli.py
++++ b/src/orch/cli.py
+@@ -426,7 +426,8 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
+         rework = " rework" if a["rework"] else ""
+         attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-",
+                          str(a["attempt_no"] or "-"), a["agent"], a["label"] or a["backend"],
+-                         a["status"], _secs(a["wall_ms"]), f"{a['input_tokens'] or 0:,}",
++                         a["status"] + (" (excluded)" if a["excluded_reason"] else ""),
++                         _secs(a["wall_ms"]), f"{a['input_tokens'] or 0:,}",
+                          f"{a['output_tokens'] or 0:,}", f"{a['cache_read_tokens'] or 0:,}",
+                          cost, _score(a["reviewer_score"]) + rework, _score(a["human_score"]),
+                          str(a["permission_denials"] or 0), (a["error"] or "")[:60])
+@@ -499,6 +500,8 @@ def cmd_stats(args: argparse.Namespace, store: Store) -> int:
+                       r["role"], str(r["n"]), rate, _secs(r["avg_ms"]), f"{r['in_tok'] or 0:,}",
+                       f"{r['out_tok'] or 0:,}", _cost(r["cost"]), score)
+     console.print(table)
++    if excluded := store.excluded_count(args.run):
++        console.print(f"{excluded} excluded attempt(s) not counted (orch exclude).")
+     if args.run:
+         per_agent = Table(title="By agent")
+         for col in ("Agent", "Profile", "Attempts", "OK", "Busy", "In tok", "Out tok", "Cost",
+diff --git a/src/orch/store.py b/src/orch/store.py
+index dc4723f..44ef91e 100644
+--- a/src/orch/store.py
++++ b/src/orch/store.py
+@@ -157,7 +157,9 @@ SELECT t.id AS task_id, t.run_id, r.mode, r.topology, t.type, t.difficulty, t.de
+             THEN COALESCE(acc.human_score, acc.reviewer_score)
+             ELSE 0 END AS quality,
+        t.status != 'done' OR COALESCE(acc.human_score, acc.reviewer_score) IS NOT NULL AS scored,
+-       acc.rework
++       acc.rework,
++       -- `orch exclude`d worker attempts: the task says nothing about its profile
++       COALESCE(MAX(a.excluded_reason IS NOT NULL), 0) AS excluded
+ FROM tasks t
+ JOIN runs r ON r.id = t.run_id
+ LEFT JOIN attempts a ON a.task_id = t.id AND a.role = 'worker'
+@@ -360,7 +362,8 @@ class Store:
+                       a.pred_source
+                FROM attempts a JOIN tasks t ON t.id = a.task_id
+                WHERE a.role = 'worker' AND a.pred_ms IS NOT NULL
+-                 AND a.status NOT IN ('running', 'cancelled')""").fetchall()
++                 AND a.status NOT IN ('running', 'cancelled')
++                 AND a.excluded_reason IS NULL""").fetchall()
+ 
+     def mode_rows(self) -> list[sqlite3.Row]:
+         return self.conn.execute(
+@@ -368,7 +371,8 @@ class Store:
+                ORDER BY r.mode""").fetchall()
+ 
+     def outcome_stats(self) -> list[sqlite3.Row]:
+-        """Per task type, difficulty and profile, from the task_outcomes view."""
++        """Per task type, difficulty and profile, from the task_outcomes view; tasks with
++        an excluded worker attempt are left out."""
+         return self.conn.execute(
+             """SELECT type, difficulty, backend, model, effort, COUNT(*) AS n,
+                       AVG(done) AS done_rate, AVG(attempts) AS avg_attempts,
+@@ -382,6 +386,7 @@ class Store:
+                           AS costed_quality,
+                       SUM(CASE WHEN scored THEN busy_ms END) AS scored_ms
+                FROM task_outcomes
++               WHERE NOT excluded
+                GROUP BY type, difficulty, backend, model, effort
+                ORDER BY type, difficulty, avg_quality DESC""").fetchall()
+ 
+@@ -470,8 +475,9 @@ class Store:
+         ).fetchall()
+ 
+     def profile_stats(self, run_id: int | None = None) -> list[sqlite3.Row]:
+-        """Per backend, model, effort and role: the numbers for choosing models."""
+-        where, params = ("WHERE run_id = ?", (run_id,)) if run_id else ("", ())
++        """Per backend, model, effort and role: the numbers for choosing models.
++        Excluded attempts are left out (see excluded_count)."""
++        where, params = ("AND run_id = ?", (run_id,)) if run_id else ("", ())
+         return self.conn.execute(
+             f"""SELECT backend, COALESCE(model_resolved, model) AS model, effort, role,
+                        MAX(label) AS label, COUNT(*) AS n,
+@@ -482,12 +488,18 @@ class Store:
+                        SUM(cost_usd) AS cost,
+                        AVG(COALESCE(human_score, reviewer_score)) AS avg_score,
+                        COUNT(COALESCE(human_score, reviewer_score)) AS n_scored
+-                FROM attempts {where}
++                FROM attempts WHERE excluded_reason IS NULL {where}
+                 GROUP BY backend, COALESCE(model_resolved, model), effort, role
+                 ORDER BY role DESC, backend, model, effort""",
+             params,
+         ).fetchall()
+ 
++    def excluded_count(self, run_id: int | None = None) -> int:
++        where, params = ("AND run_id = ?", (run_id,)) if run_id else ("", ())
++        return self.conn.execute(
++            f"SELECT COUNT(*) FROM attempts WHERE excluded_reason IS NOT NULL {where}",
++            params).fetchone()[0]
++
+     def agent_stats(self, run_id: int) -> list[sqlite3.Row]:
+         return self.conn.execute(
+             """SELECT agent, MAX(label) AS label, COUNT(*) AS n, SUM(status = 'ok') AS ok,
