@@ -23,6 +23,21 @@ from .profiles import AgentProfile
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
 SKILL_PATH = re.compile(r"([\w.-]+)/SKILL\.md\b")
+# the CLI account's usage cap, e.g. Claude's "You've hit your 5-hour limit · resets 2:40am";
+# every later call fails the same way, so retrying or grading is pointless
+USAGE_LIMIT = re.compile(r"hit your [\w -]{0,30}limit|usage limit reached", re.IGNORECASE)
+
+
+class UsageLimitError(RuntimeError):
+    """An agent CLI refused a call because the account's usage limit was reached."""
+
+
+def usage_limit_error(res: "AgentResult") -> str | None:
+    """The CLI's usage-limit message when this failed call hit the account's limit."""
+    if res.ok:
+        return None
+    text = res.error or res.text or ""
+    return text.strip() if USAGE_LIMIT.search(text) else None
 
 
 @dataclass

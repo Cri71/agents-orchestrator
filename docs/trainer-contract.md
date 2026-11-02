@@ -19,14 +19,15 @@ attempts and cancelled attempts are skipped. Every row has exactly the keys belo
 this order. A value is `null` when orch did not record it, which is the case for older
 runs and for planner and reviewer rows.
 
-`export_format_version` is `3`.
+`export_format_version` is `4`.
 
 - Version 2 added `explored`.
 - Version 3 added `checks_source`, and fills `checks_run`/`checks_passed` from bench hidden checks.
+- Version 4 added the `status` value `no_changes`.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `export_format_version` | int | `3` |
+| `export_format_version` | int | `4` |
 | `orch_version` | string | orch version that ran the attempt (`orch.__version__`) |
 | `cli_version` | string | version of the attempt's CLI from `<cli> --version`, e.g. `2.1.4` |
 | `prompts_hash` | string | hash of orch's prompt files at run time (16 hex chars) |
@@ -44,7 +45,7 @@ runs and for planner and reviewer rows.
 | `planned_files_bucket` | string | files the planner listed for the task: `0`, `1`, `2-3`, `4-7`, `8-15`, `16+` |
 | `depends_on_bucket` | string | the task's dependencies, same buckets |
 | `files_changed_bucket` | string | files the attempt changed (worktree mode), same buckets |
-| `status` | string | `ok`, `failed`, `timeout`, `stalled` or `check_failed` |
+| `status` | string | `ok`, `failed`, `timeout`, `stalled`, `check_failed`, or `no_changes` (reported ok in `edit` mode but changed no files; not for `research` tasks) |
 | `attempt_no` | int | 1 for the first try at a task, 2 for its first retry, and so on |
 | `retries` | int | retries the task needed in total (task attempts − 1) |
 | `retry_reason` | string | why this attempt led to a retry: its status, or `merge_conflict` |

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import gitutil
-from .agents import make_backend, run_agent
+from .agents import UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import run_check
 from .config import TOPOLOGIES, Config
 from .modes import MODES
@@ -346,6 +346,8 @@ class Bench:
             sup = Supervisor(cfg, self.store, log=lambda line: self.log(f"  {line}"))
             self.log(f"{case.id} · {conf.name} · repeat {repeat_no}")
             run_id = await sup.run(case.prompt)
+            if sup.usage_limit:  # the run says nothing about the config: stop the bench
+                raise UsageLimitError(f"run #{run_id} hit the usage limit: {sup.usage_limit}")
             run = self.store.run(run_id)
             if run["budget_stop"]:
                 self.log(f"  {run['budget_stop']}")
@@ -430,6 +432,8 @@ class Bench:
             cost_source = "estimated" if res.cost_usd is not None else None
         self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
                                   cost_source=cost_source, **res.metrics())
+        if limit := usage_limit_error(res):
+            raise UsageLimitError(f"the grader hit the usage limit: {limit}")
         grades = parse_grades(res.text, ids) if res.ok else None
         if grades is None:
             self.log(f"  grader gave no usable GRADES line ({res.error or 'bad reply'})")

@@ -166,6 +166,9 @@ In a git repository (`--workspace auto`, the default) orch isolates every attemp
   one merge per task). Only then is it accepted. A merge conflict counts as a failed try
   (`retry_reason = 'merge_conflict'`) and the retry starts from the current integration
   branch with the conflicting paths in its prompt.
+- In `edit` mode, an attempt that reports success but changed no files also counts as a
+  failed try (`status = 'no_changes'`), and the retry is told why. Tasks tagged
+  `research`, which answer in the reply, are exempt.
 - Tasks whose `files` overlap are never run at the same time. Files many tasks touch for
   unrelated reasons (`README*`, `CHANGELOG*`, `pyproject.toml`, `package.json`, lockfiles,
   `__init__.py`) don't count.
@@ -271,6 +274,12 @@ agent runs:
   or a checkout of `fix_commit`.
 
 Cases without checks (rubric only) are skipped.
+
+When an agent CLI reports that the account's usage limit is reached (Claude: "You've hit
+your 5-hour limit"), the run stops at once without retries, and `orch bench` stops
+without grading or recording that run, because every later call would fail the same way.
+Results recorded before it are kept. orch exits with code 4; rerun the rest with
+`--cases` once the limit resets. `orch run` stops and exits 4 the same way.
 
 ## Agent profiles
 

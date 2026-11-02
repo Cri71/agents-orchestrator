@@ -204,9 +204,10 @@ async def test_grader_is_read_only_and_records_its_cost(cfg, store, suite, tmp_p
     assert grader["cost_usd"] == 0.01 and grader["cost_source"] == "reported"
 
 
-async def test_grader_sees_the_workers_reply(cfg, store, suite, tmp_path):
+async def test_grader_sees_the_workers_reply(cfg, store, suite, tmp_path, monkeypatch):
     """A task that asks a question answers in the reply, not the diff: the grader gets
     the workers' final messages (not the reviewer's verdict)."""
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
     await Bench(store, cfg, CLAUDE, log=lambda _: None).run(suite, [parse_config("solo:claude")], 1)
     prompt = (tmp_path / "grader-prompt.txt").read_text()
     reply = prompt.split("The agent's final reply (for a question, this is the answer):")[1]
@@ -461,3 +462,47 @@ def test_old_bench_results_are_backfilled_as_labels(tmp_path):
         assert [(c["kind"], c["passed"], c["attempt_id"]) for c in s.checks(run)] == \
             [("hidden", 0, None)]
         s.close()
+
+
+@pytest.mark.parametrize("who", ["worker", "grader"])
+async def test_usage_limit_stops_the_bench_without_a_result(cfg, store, suite, monkeypatch, who):
+    """bench #2: after Claude's 5-hour limit, 8 runs were recorded as score 0."""
+    from orch.agents import UsageLimitError
+
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    monkeypatch.setenv("FAKE_LIMIT", who)
+    bench = Bench(store, cfg, CLAUDE, log=lambda _: None)
+    with pytest.raises(UsageLimitError, match="5-hour limit"):
+        await bench.run(suite, [parse_config("solo:claude"), parse_config("fanout:claude*2")], 1)
+    assert store.conn.execute("SELECT COUNT(*) FROM bench_results").fetchone()[0] == 0
+    (run,) = store.conn.execute("SELECT * FROM runs").fetchall()  # the second config never ran
+    workers = [a for a in store.attempts(run["id"]) if a["role"] == "worker"]
+    if who == "worker":  # no retry: every call would fail the same way
+        assert run["status"] == "failed" and len(workers) == 1
+
+
+def test_usage_limit_messages():
+    from orch.agents import AgentResult, usage_limit_error
+
+    for text in ("You've hit your 5-hour limit · resets 2:40am (Asia/Singapore)",
+                 "You've hit your usage limit. Try again later.",
+                 "Claude AI usage limit reached|1762000000"):
+        assert usage_limit_error(AgentResult(status="failed", error=text)) == text
+    assert usage_limit_error(AgentResult(status="failed", error="rate limit, retrying")) is None
+    assert usage_limit_error(AgentResult(status="ok", text="hit your limit")) is None
+
+
+def test_cli_exit_code_on_usage_limit(cfg, suite, tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+
+    import orch.cli
+    from orch.cli import EXIT_USAGE_LIMIT, main
+
+    monkeypatch.setattr(orch.cli, "console", Console(width=300))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    monkeypatch.setenv("FAKE_LIMIT", "all")
+    db = str(tmp_path / "b.db")
+    assert main(["--db", db, "bench", str(suite), "--config", "solo:claude", "--repeat", "1",
+                 "--timeout", "10"]) == EXIT_USAGE_LIMIT == 4
+    assert "bench stopped" in capsys.readouterr().out
+    assert main(["--db", db, "run", "x", "--no-tui", "-C", str(tmp_path)]) == EXIT_USAGE_LIMIT
