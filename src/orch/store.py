@@ -213,6 +213,9 @@ class Store:
             "budget_stop": "TEXT",  # --max-cost stopped dispatch: what was skipped and why
             # what --permissions meant for this run (config.PERMISSION_PROFILES)
             "permission_profile": "TEXT",
+            # JSON: a solo run's agent picked by the mode (bench `route`): the choice and
+            # every candidate's predictions
+            "solo_pick": "TEXT",
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",

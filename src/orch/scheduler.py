@@ -113,7 +113,10 @@ class Predictor:
     so any history replaces them. `k` given here overrides both (debugging)."""
 
     def __init__(self, store: Store, exclude_run: int | None = None,
-                 bundle: Bundle | None = None, k: float | None = None):
+                 bundle: Bundle | None = None, k: float | None = None,
+                 exclude_bench: int | None = None):
+        """`exclude_bench`: skip that bench's runs, so a bench run doesn't learn from the
+        other configs' runs on the same case."""
         self.bundle = bundle
         self.k = k
         self.rows = store.conn.execute(
@@ -123,10 +126,11 @@ class Predictor:
                           + a.cache_write_tokens AS tokens,
                       a.id = t.accepted_attempt_id AS accepted,
                       COALESCE(a.human_score, a.reviewer_score) AS quality
-               FROM attempts a JOIN tasks t ON t.id = a.task_id
+               FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN runs r ON r.id = a.run_id
                WHERE a.role = 'worker' AND a.status NOT IN ('running', 'cancelled')
-                 AND a.excluded_reason IS NULL AND a.run_id IS NOT ?""",
-            (exclude_run,)).fetchall()
+                 AND a.excluded_reason IS NULL AND a.run_id IS NOT ?
+                 AND (? IS NULL OR r.bench_id IS NOT ?)""",
+            (exclude_run, exclude_bench, exclude_bench)).fetchall()
         self._cache: dict[tuple, Prediction] = {}
 
     def profile_summary(self, profile: AgentProfile) -> tuple[float | None, float | None]:
@@ -297,6 +301,17 @@ class Scheduler:
 
     def best_ms(self, task: TaskView) -> float:
         return min(self.predict(task, p).exp_ms for p in self.profiles)
+
+    def candidates_json(self, task: TaskView, candidates: list[AgentProfile]) -> list[dict]:
+        """Every candidate's prediction for a task, as recorded for a solo pick."""
+        out = []
+        for p in dict.fromkeys(candidates):
+            x = self.predict(task, p)
+            out.append({"profile": p.spec, "ms": round(x.ms), "cost": x.cost,
+                        "success": x.success, "quality": x.quality,
+                        "quality_se": x.quality_se, "exp_cost": x.exp_cost, "n": x.n,
+                        "source": x.source})
+        return out
 
     def pick_solo(self, task: TaskView, candidates: list[AgentProfile]) -> AgentProfile:
         """The mode's choice for a solo run (Part 2): low the cheapest profile meeting the
