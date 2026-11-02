@@ -28,6 +28,12 @@ def finish(text, is_error=False, code=0):
 
 model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "claude-opus-5-5"
 emit({"type": "system", "subtype": "init", "session_id": "sess-1", "model": model})
+# FAKE_LIMIT=all|worker|grader: the account's usage limit, as Claude Code reports it
+limit = os.environ.get("FAKE_LIMIT")
+grading = prompt.startswith("You are the grader")
+working = "Your task (" in prompt and not grading and "You are the reviewer" not in prompt
+if limit == "all" or (limit == "grader" and grading) or (limit == "worker" and working):
+    finish("You've hit your 5-hour limit · resets 2:40am (Asia/Singapore)", is_error=True, code=1)
 if "You are the planner" in prompt:
     finish(os.environ.get("FAKE_PLAN") or json.dumps({"tasks": [
         {"id": "t1", "title": "first", "prompt": "do one"},

@@ -9,7 +9,7 @@ from typing import Any, Iterator
 
 from .store import Store
 
-EXPORT_FORMAT_VERSION = 3  # 2: adds `explored`; 3: adds `checks_source`, bench labels
+EXPORT_FORMAT_VERSION = 4  # 2: `explored`; 3: `checks_source`, bench labels; 4: no_changes
 
 FIELDS = (
     "export_format_version", "orch_version", "cli_version", "prompts_hash",

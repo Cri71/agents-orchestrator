@@ -173,7 +173,8 @@ async def test_uncommitted_changes_are_warned_about(cfg, store, repo):
     assert any("uncommitted changes" in line for line in sup.logs)
 
 
-async def test_keep_worktrees(cfg, store, repo):
+async def test_keep_worktrees(cfg, store, repo, monkeypatch):
+    monkeypatch.setenv("FAKE_WRITE", "out-{key}.txt={key}")  # attempts with no edits fail
     cfg.keep_worktrees = True
     run_id = await Supervisor(cfg, store).run("x")
     kept = {p.name for p in (repo / ".orch" / "worktrees" / str(run_id)).iterdir()}
@@ -231,3 +232,28 @@ async def test_bench_grades_the_result_branch(cfg, store, tmp_path, monkeypatch)
     await bench.run_one(bid, "s", case, parse_config("fanout:claude*2"), 1)
     (row,) = store.bench_results(bid)
     assert row["passed"] == 1 and store.run(row["run_id"])["workspace"] == "worktree"
+
+
+@pytest.mark.parametrize("tags, permissions, accepted", [
+    ('{"type": "code", "difficulty": "easy"}', "edit", False),
+    ('{"type": "research", "difficulty": "easy"}', "edit", True),  # answers, edits nothing
+    ('{"type": "code", "difficulty": "easy"}', "commands", True),
+])
+async def test_ok_attempt_with_no_changes_fails_in_edit_mode(cfg, store, repo, tmp_path,
+                                                            monkeypatch, tags, permissions,
+                                                            accepted):
+    """bench #2: Codex reported ok but, "blocked" from reading files, edited nothing."""
+    monkeypatch.setenv("FAKE_TAGS", tags)
+    cfg.topology, cfg.permissions = "solo", permissions
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("change something")
+    (task,) = store.tasks(run_id)
+    workers = [a for a in store.attempts(run_id) if a["role"] == "worker"]
+    if accepted:
+        assert task["status"] == "done" and [a["status"] for a in workers] == ["ok"]
+        return
+    assert task["status"] == "failed" and task["accepted_attempt_id"] is None
+    assert len(workers) == cfg.attempts_limit()
+    assert {(a["status"], a["retry_reason"]) for a in workers} == {("no_changes", "no_changes")}
+    # the retry is told why (the fake records the last prompt it got)
+    assert "changed no files" in (tmp_path / "prompt-t1.txt").read_text()

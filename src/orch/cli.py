@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
+from .agents import UsageLimitError
 from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
                      default_db_path)
 from .modes import DEFAULT_MODE, MODES
@@ -23,6 +24,7 @@ from .store import Store
 
 console = Console()
 EXIT_BUDGET = 3  # --max-cost stopped the run before every task ran
+EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
@@ -290,6 +292,9 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         if sup.final_output:
             console.rule(f"Run #{run_id}: {sup.phase}")
             console.print(Markdown(sup.final_output))
+        if sup.usage_limit:
+            console.print(f"[red]run stopped: usage limit reached: {sup.usage_limit}[/red]")
+            return EXIT_USAGE_LIMIT
         if sup.budget_stop:
             console.print(f"[red]{store.run(run_id)['budget_stop']}[/red]")
             return EXIT_BUDGET
@@ -647,6 +652,10 @@ def cmd_bench(args: argparse.Namespace, store: Store) -> int:
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
+    except UsageLimitError as exc:
+        console.print(f"[red]bench stopped: {exc}. Runs graded before this are kept; "
+                      "rerun the rest with --cases once the limit resets.[/red]")
+        return EXIT_USAGE_LIMIT
     except KeyboardInterrupt:
         console.print("[yellow]cancelled[/yellow]")
         return 130

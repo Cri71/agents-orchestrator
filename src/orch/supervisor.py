@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import __version__, gitutil, predictions
-from .agents import AgentResult, make_backend, run_agent
+from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import CheckResult, run_check
 from .config import Config
 from .metrics import finish_run_metrics
@@ -110,6 +110,7 @@ class Supervisor:
         self.spent = 0.0
         self.unknown_cost_attempts = 0
         self.budget_stop: str | None = None  # why dispatch stopped, once it has
+        self.usage_limit: str | None = None  # the CLI's message, once a call hit the limit
         self.review_skipped_for_budget = False
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
 
@@ -183,6 +184,9 @@ class Supervisor:
         except asyncio.CancelledError:
             self._set_phase("cancelled")
             raise
+        except UsageLimitError as exc:  # every later call would fail the same way
+            self.log(f"run stopped: {exc}")
+            self._set_phase("failed")
         except Exception as exc:  # noqa: BLE001 - record any crash on the run
             self.log(f"run failed: {exc}")
             self._set_phase("failed")
@@ -683,6 +687,16 @@ class Supervisor:
         attempt is accepted; a conflict becomes a failed try with the paths in its error."""
         title = task.planned.title
         files = self.ws.commit(wt, f"orch: {task.key} attempt {task.attempts}: {title}")
+        if not files and self.cfg.permissions == "edit" and task.planned.type != "research":
+            # reported ok but edited nothing (bench #2: Codex "blocked" from reading files);
+            # research tasks answer in the reply and are meant to change nothing
+            task.ok_attempt_id = None
+            self.store.update_attempt(attempt_id, status="no_changes", retry_reason="no_changes",
+                                      files_changed="[]", merge_status="skipped")
+            error = ("you reported success but changed no files; this task needs file edits. "
+                     "Read the files you need and make the change.")
+            self.log(f"{task.key}: attempt changed no files; it counts as failed")
+            return replace(res, status="no_changes", error=error)
         merged = self.ws.merge(task.key, f"orch: merge {task.key}: {title}")
         self.store.update_attempt(attempt_id, files_changed=json.dumps(files),
                                   merge_status=merged.status)
@@ -786,4 +800,7 @@ class Supervisor:
             slot.reserved = 0.0
             slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
             slot.pred_ms = None
+        if limit := usage_limit_error(res):
+            self.usage_limit = limit
+            raise UsageLimitError(f"{profile.backend} usage limit reached: {limit}")
         return res
