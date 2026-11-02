@@ -211,6 +211,8 @@ class Store:
             "orch_version": "TEXT", "cli_versions": "TEXT", "prompts_hash": "TEXT",
             "predictions": "TEXT",  # JSON: which predictions file was the prior
             "budget_stop": "TEXT",  # --max-cost stopped dispatch: what was skipped and why
+            # what --permissions meant for this run (config.PERMISSION_PROFILES)
+            "permission_profile": "TEXT",
         },
         "tasks": {
             "type": "TEXT", "difficulty": "TEXT", "accepted_attempt_id": "INTEGER",
@@ -232,6 +234,12 @@ class Store:
             # so those rows can only become human-only
             self._exec("UPDATE attempts SET reviewer_score = score WHERE score_source = 'reviewer'")
             self._exec("UPDATE attempts SET human_score = score WHERE score_source = 'human'")
+        run_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(runs)")}
+        if "runs.permission_profile" in added_now and "config_json" in run_cols:
+            # `edit` used to give Claude no shell while Codex had a sandboxed one
+            self._exec("""UPDATE runs SET permission_profile = CASE
+                              json_extract(config_json, '$.permissions')
+                              WHEN 'edit' THEN 'edit-asymmetric' WHEN 'commands' THEN 'commands' END""")
         # indexes on added columns go here, after the ALTERs (see the roadmap's schema notes)
         self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
                    "ON attempts(backend, model_resolved, effort)")

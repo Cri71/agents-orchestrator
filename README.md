@@ -99,13 +99,16 @@ would ask about is refused instead. `--permissions` decides what agents may do u
 
 | Mode | Claude Code | Codex |
 | --- | --- | --- |
-| `edit` (default) | `--permission-mode acceptEdits`: edits files in the working directory; shell commands are refused | `--sandbox workspace-write`: edits in the working directory, commands sandboxed, no network |
-| `commands` | adds `--allowedTools=Bash`: may run any shell command | adds `sandbox_workspace_write.network_access=true`: commands in the sandbox may use the network |
+| `edit` (default) | `--permission-mode acceptEdits` plus Claude Code's Bash sandbox (`--settings`): commands run without approval, write only in the working directory and temp, no network, no unsandboxed retry | `--sandbox workspace-write`: edits in the working directory, commands sandboxed, no network |
+| `commands` | adds `--allowedTools=Bash`: may run any shell command, unsandboxed | adds `sandbox_workspace_write.network_access=true`: commands in the sandbox may use the network |
 
-In `edit` mode Claude agents can't run `node`, `python`, test runners or a headless
-browser, so they can't check their own work. Codex agents can, inside the sandbox and
-without network, and their prompt says so: Codex reads files only through its shell. When an agent is refused a tool, orch logs it and
-`orch show` counts it in the **Denied** column.
+In `edit` mode both CLIs can run tests and other checks on their own work, inside a
+sandbox without network, and the worker prompt says so. Claude's sandbox needs
+`bubblewrap` and `socat` on Linux (`apt install bubblewrap socat`); without them Claude
+exits at start rather than running commands unsandboxed. Each run records what its
+permissions meant in `runs.permission_profile` (and the export): `edit-sandbox` now,
+`edit-asymmetric` for `edit` runs before this change, when Claude had no shell. When an
+agent is refused a tool, orch logs it and `orch show` counts it in the **Denied** column.
 
 **Risks of `commands` mode.** Claude agents run shell commands as your user with your
 environment: they can delete or overwrite files, read anything your user can read

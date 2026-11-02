@@ -170,13 +170,32 @@ def test_config_rejects_zero_limits():
 
 def test_permission_flags_default_to_edit_only():
     cfg = Config()
-    assert ClaudeBackend(cfg).command("p", CLAUDE)[-2:] == ["--permission-mode", "acceptEdits"]
-    assert not any("allowedTools" in a for a in ClaudeBackend(cfg).command("p", CLAUDE))
+    claude = ClaudeBackend(cfg).command("p", CLAUDE)
+    assert claude[claude.index("--permission-mode") + 1] == "acceptEdits"
+    assert not any("allowedTools" in a for a in claude)
     codex = CodexBackend(cfg).command("p", CODEX)
     assert codex[codex.index("--sandbox") + 1] == "workspace-write"
     assert "--full-auto" not in codex  # rejected by codex-cli 0.162+
     assert not any("network_access" in a for a in codex)
-    assert not any("dangerously" in a for a in ClaudeBackend(cfg).command("p", CLAUDE) + codex)
+    assert not any("dangerously" in a for a in claude + codex)
+
+
+def _claude_settings(args: list[str]) -> dict | None:
+    found = [json.loads(a.split("=", 1)[1]) for a in args if a.startswith("--settings=")]
+    return found[0] if found else None
+
+
+def test_edit_mode_gives_claude_codex_like_sandbox():
+    """Claude's Bash runs sandboxed like Codex's workspace-write: no network, no
+    unsandboxed retry, and no start at all when the sandbox is unavailable."""
+    sandbox = _claude_settings(ClaudeBackend(Config()).command("p", CLAUDE))["sandbox"]
+    assert sandbox["enabled"] and sandbox["autoAllowBashIfSandboxed"]
+    assert sandbox["allowUnsandboxedCommands"] is False and sandbox["failIfUnavailable"] is True
+    assert sandbox["network"] == {"allowedDomains": [], "strictAllowlist": True}
+    assert "filesystem" not in sandbox  # writes: the working directory and temp only
+    # the reviewer and grader stay read-only; commands mode keeps unsandboxed Bash
+    assert _claude_settings(ClaudeBackend(Config()).command("p", CLAUDE, read_only=True)) is None
+    assert _claude_settings(ClaudeBackend(Config(permissions="commands")).command("p", CLAUDE)) is None
 
 
 def test_permission_flags_commands_mode():
@@ -198,30 +217,54 @@ async def test_denied_tools_are_recorded_and_explained(cfg, store, monkeypatch):
     assert any("--permissions commands" in line for line in sup.logs)
 
 
-def test_worker_prompt_says_whether_commands_are_allowed():
+def test_worker_prompt_says_whether_commands_are_sandboxed():
     from orch.planner import PlannedTask, worker_prompt
 
     t = PlannedTask(key="t1", title="x", prompt="do x")
-    assert "cannot run shell commands" in worker_prompt("g", t, "agent-1", {}, None)
-    assert "test and check your own work" in worker_prompt("g", t, "agent-1", {}, None,
-                                                          can_run_commands=True)
+    edit = worker_prompt("g", t, "agent-1", {}, None)
+    assert "test and check your own work" in edit and "no network access" in edit
+    assert "cannot run shell commands" not in edit
+    assert "no network access" not in worker_prompt("g", t, "agent-1", {}, None, sandboxed=False)
 
 
-
-async def test_codex_in_edit_mode_is_told_it_can_run_commands(cfg, store, monkeypatch):
-    """Codex reads files only through its (sandboxed) shell: told "cannot run shell
-    commands", it refuses to start (bench #2: 8 of 10 solo Codex runs changed nothing)."""
+async def test_every_cli_gets_the_same_worker_prompt_in_edit_mode(cfg, store, monkeypatch):
+    """Both CLIs run commands sandboxed in edit mode, so both are told so (bench #2: Codex
+    told "cannot run shell commands" refused to start; Claude used to have no shell)."""
     from orch import supervisor
 
     seen = []
     real = supervisor.worker_prompt
     monkeypatch.setattr(supervisor, "worker_prompt",
-                        lambda *a, **kw: seen.append(kw["can_run_commands"]) or real(*a, **kw))
+                        lambda *a, **kw: seen.append(kw["sandboxed"]) or real(*a, **kw))
     cfg.profiles = [AgentProfile("codex"), AgentProfile("claude")]
     assert cfg.permissions == "edit"
-    await Supervisor(cfg, store).run("x")
-    assert True in seen and False in seen  # codex slots yes, claude slots no
+    run_id = await Supervisor(cfg, store).run("x")
+    assert seen and all(seen)
+    assert store.run(run_id)["permission_profile"] == "edit-sandbox"
 
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE attempts (id INTEGER PRIMARY KEY, run_id INTEGER, task_id INTEGER,"
+                 " role TEXT, agent TEXT, backend TEXT, status TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, prompt TEXT NOT NULL, status TEXT"
+                 " NOT NULL, workdir TEXT, config_json TEXT, final_output TEXT,"
+                 " created_at REAL NOT NULL, finished_at REAL)")
+    for perms in ("edit", "commands", None):
+        conn.execute("INSERT INTO runs (prompt, status, config_json, created_at) VALUES"
+                     " ('g', 'done', ?, 0)", (json.dumps({"permissions": perms}),))
+    conn.commit()
+    conn.close()
+    s = Store(db)
+    cols = {r["name"] for r in s.conn.execute("PRAGMA table_info(attempts)")}
+    assert "permission_denials" in cols
+    # earlier edit runs gave only Codex a shell
+    assert [r[0] for r in s.conn.execute("SELECT permission_profile FROM runs ORDER BY id")] \
+        == ["edit-asymmetric", "commands", None]
+    s.close()
 def test_old_database_is_migrated(tmp_path):
     import sqlite3
 

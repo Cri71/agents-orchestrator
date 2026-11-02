@@ -184,7 +184,8 @@ async def test_export_has_no_free_text(cfg, store, tmp_path, monkeypatch, capsys
     assert worker["prompt_chars_bucket"] == "500-1999" and worker["checks_run"] == 1
     assert worker["checks_passed"] is True and worker["cost_source"] == "reported"
     assert worker["orch_version"] == "0.1.0" and worker["cli_version"] == "9.8.7"
-    assert worker["prompts_hash"] and worker["export_format_version"] == 5
+    assert worker["prompts_hash"] and worker["export_format_version"] == 6
+    assert worker["permission_profile"] == "edit-sandbox"
     assert worker["checks_source"] == "orch"  # its own --check
     assert worker["explored"] is False  # no untried profile in this run
     assert worker["excluded"] is True

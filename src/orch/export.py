@@ -9,14 +9,14 @@ from typing import Any, Iterator
 
 from .store import Store
 
-EXPORT_FORMAT_VERSION = 5  # 2: `explored`; 3: `checks_source`, bench labels; 4: no_changes;
-#                             5: `excluded`
+EXPORT_FORMAT_VERSION = 6  # 2: `explored`; 3: `checks_source`, bench labels; 4: no_changes;
+#                             5: `excluded`; 6: `permission_profile`
 
 FIELDS = (
     "export_format_version", "orch_version", "cli_version", "prompts_hash",
     "run_id", "task_id", "attempt_id",
     "role", "cli", "model", "model_resolved", "effort", "task_type", "difficulty",
-    "topology", "mode",
+    "topology", "mode", "permission_profile",
     "prompt_chars_bucket", "planned_files_bucket", "depends_on_bucket", "files_changed_bucket",
     "status", "attempt_no", "retries", "retry_reason", "accepted",
     "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -66,7 +66,7 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
                   t.type, t.difficulty, LENGTH(t.prompt) AS prompt_chars, t.files AS t_files,
                   t.depends_on, t.attempts AS task_attempts,
                   a.id = t.accepted_attempt_id AS accepted,
-                  r.orch_version, r.cli_versions, r.prompts_hash, r.topology, r.mode,
+                  r.orch_version, r.cli_versions, r.prompts_hash, r.topology, r.mode, r.permission_profile,
                   (SELECT COUNT(*) FROM checks c WHERE c.attempt_id = a.id) AS checks_run,
                   (SELECT MIN(c.passed) FROM checks c WHERE c.attempt_id = a.id) AS checks_ok,
                   (SELECT COUNT(*) FROM checks c
@@ -98,6 +98,7 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
             "model_resolved": r["model_resolved"], "effort": r["effort"],
             "task_type": r["type"], "difficulty": r["difficulty"],
             "topology": r["topology"], "mode": r["mode"],
+            "permission_profile": r["permission_profile"],
             "prompt_chars_bucket": size_bucket(r["prompt_chars"], PROMPT_CHAR_EDGES),
             "planned_files_bucket": size_bucket(_count(r["t_files"]), COUNT_EDGES),
             "depends_on_bucket": size_bucket(_count(r["depends_on"]), COUNT_EDGES),
