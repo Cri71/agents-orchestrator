@@ -9,7 +9,8 @@ from typing import Any, Iterator
 
 from .store import Store
 
-EXPORT_FORMAT_VERSION = 4  # 2: `explored`; 3: `checks_source`, bench labels; 4: no_changes
+EXPORT_FORMAT_VERSION = 5  # 2: `explored`; 3: `checks_source`, bench labels; 4: no_changes;
+#                             5: `excluded`
 
 FIELDS = (
     "export_format_version", "orch_version", "cli_version", "prompts_hash",
@@ -20,7 +21,7 @@ FIELDS = (
     "status", "attempt_no", "retries", "retry_reason", "accepted",
     "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
     "cost_usd", "cost_source", "checks_run", "checks_passed", "checks_source",
-    "reviewer_score", "human_score", "rework", "explored",
+    "reviewer_score", "human_score", "rework", "explored", "excluded",
 )
 
 PROMPT_CHAR_EDGES = (500, 2000, 8000)
@@ -58,6 +59,7 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
                   a.wall_ms, a.input_tokens, a.output_tokens, a.cache_read_tokens,
                   a.cache_write_tokens, a.cost_usd, a.cost_source, a.reviewer_score,
                   a.human_score, a.rework, a.files_changed,
+                  a.excluded_reason IS NOT NULL AS excluded,
                   json_extract(a.sched_json, '$.explored') AS explored,
                   json_extract(a.sched_json, '$.choice') = json_extract(a.sched_json, '$.dispatched')
                       AS followed,
@@ -114,4 +116,6 @@ def rows(store: Store) -> Iterator[dict[str, Any]]:
             # the attempt ran on a profile picked to explore it (in shadow mode only when
             # first fit happened to dispatch the scheduler's choice)
             "explored": None if r["explored"] is None else bool(r["explored"] and r["followed"]),
+            # `orch exclude`d: not evidence about the profile; the reason is free text
+            "excluded": bool(r["excluded"]),
         }

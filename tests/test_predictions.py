@@ -163,6 +163,7 @@ async def test_export_has_no_free_text(cfg, store, tmp_path, monkeypatch, capsys
     attempt = next(a for a in store.attempts(run_id) if a["role"] == "worker")
     store.set_human_score(attempt["id"], 0.4, f"{SECRET} human note")
     store.set_rework(attempt["id"], "human", f"{SECRET} rework note")
+    store.set_excluded(attempt["id"], f"{SECRET} exclude reason")
     store.update_attempt(attempt["id"], files_changed=json.dumps([f"{SECRET}/a.py"]),
                          error=f"{SECRET} error", result_json=json.dumps({"s": SECRET}))
     out = tmp_path / "export.jsonl"
@@ -183,9 +184,11 @@ async def test_export_has_no_free_text(cfg, store, tmp_path, monkeypatch, capsys
     assert worker["prompt_chars_bucket"] == "500-1999" and worker["checks_run"] == 1
     assert worker["checks_passed"] is True and worker["cost_source"] == "reported"
     assert worker["orch_version"] == "0.1.0" and worker["cli_version"] == "9.8.7"
-    assert worker["prompts_hash"] and worker["export_format_version"] == 4
+    assert worker["prompts_hash"] and worker["export_format_version"] == 5
     assert worker["checks_source"] == "orch"  # its own --check
     assert worker["explored"] is False  # no untried profile in this run
+    assert worker["excluded"] is True
+    assert not any(r["excluded"] for r in rows if r["attempt_id"] != attempt["id"])
     assert next(r for r in rows if r["role"] == "planner")["explored"] is None
 
     assert main(["--db", str(cfg.db_path), "export"]) == 2  # --anonymized is required

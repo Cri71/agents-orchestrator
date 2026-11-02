@@ -200,6 +200,9 @@ class Store:
             "pred_ms": "INTEGER", "pred_tokens": "INTEGER", "pred_cost": "REAL",
             "pred_quality": "REAL", "rank_ms": "INTEGER", "slack_ms": "INTEGER",
             "sched_json": "TEXT", "pred_source": "TEXT",
+            # set by `orch exclude`: the attempt says nothing about its profile (e.g. an
+            # orch bug made it fail), so local history and orch_trainer skip it
+            "excluded_reason": "TEXT",
         },
         "runs": {
             "orch_commit": "TEXT", "topology": "TEXT", "base_commit": "TEXT",
@@ -304,6 +307,12 @@ class Store:
     def set_rework(self, attempt_id: int, source: str, note: str | None = None) -> bool:
         cur = self._exec("UPDATE attempts SET rework = 1, rework_source = ?, rework_note = ? "
                          "WHERE id = ?", (source, note, attempt_id))
+        return cur.rowcount == 1
+
+    def set_excluded(self, attempt_id: int, reason: str | None) -> bool:
+        """Exclude an attempt from local history (reason None includes it again)."""
+        cur = self._exec("UPDATE attempts SET excluded_reason = ? WHERE id = ?",
+                         (reason, attempt_id))
         return cur.rowcount == 1
 
     def add_check(self, run_id: int, attempt_id: int | None, result, concurrent: int = 0) -> int:

@@ -8,6 +8,7 @@ import pytest
 from orch.modes import MODES
 from orch.profiles import AgentProfile
 from orch.scheduler import Predictor, Scheduler, SlotView, TaskView, log_error
+from orch.store import Store
 from orch.supervisor import Supervisor
 
 FAST = AgentProfile("claude", "fast")
@@ -334,3 +335,24 @@ def test_bench_config_mode_and_stats_by_mode(cfg, tmp_path, monkeypatch, capsys)
     assert main(["--db", db, "stats", "--by", "mode"]) == 0
     out = capsys.readouterr().out
     assert "By run mode" in out and "low" in out and "high" in out
+
+
+def test_excluded_attempts_are_not_history(cfg, store):
+    """bench #2: Codex attempts broken by an orch bug (#30) taught it Codex is fast and bad."""
+    from orch.cli import main
+
+    codex = AgentProfile("codex", "gpt-5-codex", "medium")
+    add_history(store, codex, "code", "easy", 5, 600_000, 0.2, quality=0.9)
+    add_history(store, codex, "code", "easy", 5, 20_000, 0.01, quality=0.0)  # the broken ones
+    broken = [r["id"] for r in store.conn.execute(
+        "SELECT id FROM attempts WHERE wall_ms = 20000")]
+    assert Predictor(store).predict(codex, "code", "easy").quality == pytest.approx(0.45)
+    db = ["--db", str(cfg.db_path)]
+    assert main([*db, "exclude", *map(str, broken)]) == 2  # a reason is required
+    assert main([*db, "exclude", *map(str, broken), "--reason", "orch bug #30"]) == 0
+    p = Predictor(Store(cfg.db_path)).predict(codex, "code", "easy")
+    assert (p.n, p.ms, p.quality) == (5, 600_000, pytest.approx(0.9))
+    assert store.conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 10  # kept
+    assert main([*db, "exclude", str(broken[0]), "--undo"]) == 0
+    assert Predictor(Store(cfg.db_path)).predict(codex, "code", "easy").n == 6
+    assert main([*db, "exclude", "99999", "--reason", "x"]) == 1
