@@ -33,7 +33,8 @@ train, validation and test). Ratios that don't sum to 1 are exit 2, and nothing 
 - export_results: keys output, rows (data rows written) and evaluations (evaluations \
 included). A missing run record is exit 2.
 - evaluate_run: keys evaluation_id, status, passed, score and record_path (the persisted \
-evaluation). A failed evaluation is exit 1, as today.
+evaluation). A failed evaluation is exit 1, as today: a run whose output file is \
+missing is a failed evaluation, exit 1, not bad input.
 - workflow_runner: with --dry-run, keys dry_run (true) and prompt_path (where the prompt \
 was saved), skill and task; a missing skill or task file is exit 2. Live runs: keys \
 dry_run (false), run_id, status, output_path and record_path; progress messages go to \
