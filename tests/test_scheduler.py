@@ -18,8 +18,9 @@ WEAK = AgentProfile("claude", "weak")
 
 def add_history(store, profile, kind, difficulty, n, wall_ms, cost, quality=0.9,
                 fail_first=False, resolved=None):
-    """n finished tasks, each with one accepted worker attempt (and a failed one first)."""
-    run = store.create_run("hist", "/", {})
+    """n finished tasks, each with one accepted worker attempt (and a failed one first).
+    Under the default permissions, since the predictor learns only from runs like it."""
+    run = store.create_run("hist", "/", {}, permission_profile="edit-sandbox")
     for i in range(n):
         tid = store.create_task(run, f"h{i}", "h", "p", [], None, type=kind, difficulty=difficulty)
         if fail_first:

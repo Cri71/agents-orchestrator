@@ -128,7 +128,13 @@ class BenchConfig:
     topology: str
     profiles: list[AgentProfile]
     mode: str | None = None  # None: the bench's base mode
+    scheduler: str | None = None  # None: the bench's base scheduler (shadow unless set)
 
+
+# bench-only topology: a fanout run whose tasks the live critical-path scheduler dispatches
+# (per task, the slot with the lowest expected cost + lam * minutes added to the critical
+# path), instead of first fit
+FANOUT_LIVE = "fanout+live"
 
 # bench-only topology: a solo run whose one agent the predictor picks from the listed
 # profiles, by the mode's rule (Scheduler.pick_solo), from history before this bench
@@ -138,11 +144,16 @@ ROUTE = "route"
 def parse_config(text: str) -> BenchConfig:
     """`topology[@mode]:spec[,spec...]`, e.g. `solo:claude:opus`, `fanout:claude:sonnet*4`
     or `fanout@low:claude*3`; `route:claude::medium|codex::medium` (`|` or `,`) for a solo
-    run on the predictor's pick."""
+    run on the predictor's pick; `fanout+live:...` for a fanout run the live scheduler
+    dispatches."""
     head, _, specs = text.partition(":")
     topology, _, mode = head.partition("@")
-    if topology not in (*TOPOLOGIES, ROUTE):
-        raise ValueError(f"config {text!r} must start with one of {(*TOPOLOGIES, ROUTE)}")
+    allowed = (*TOPOLOGIES, ROUTE, FANOUT_LIVE)
+    if topology not in allowed:
+        raise ValueError(f"config {text!r} must start with one of {allowed}")
+    scheduler = None
+    if topology == FANOUT_LIVE:
+        topology, scheduler = "fanout", "live"
     if mode and mode not in MODES:
         raise ValueError(f"config {text!r}: mode must be one of {tuple(MODES)}")
     sep = "|" if topology == ROUTE else ","
@@ -152,7 +163,7 @@ def parse_config(text: str) -> BenchConfig:
         raise ValueError(f"config {text!r}: route needs at least two different profiles")
     if topology not in ("solo", ROUTE) and len(profiles) > 10:
         raise ValueError(f"config {text!r} has more than 10 agents")
-    return BenchConfig(text, topology, profiles, mode or None)
+    return BenchConfig(text, topology, profiles, mode or None, scheduler)
 
 
 def grader_prompt(goal: str, rubric: list[str], rules: list[str], diff: str,
@@ -372,6 +383,7 @@ class Bench:
             cfg = replace(self.base, profiles=list(conf.profiles),
                           topology="solo" if solo else conf.topology,
                           mode=conf.mode or self.base.mode,
+                          scheduler=conf.scheduler or self.base.scheduler,
                           profiles_explicit=conf.topology != ROUTE,  # route: the mode picks
                           agents=1 if solo else len(conf.profiles),
                           cwd=clone, bench_id=bench_id,

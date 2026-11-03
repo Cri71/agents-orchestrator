@@ -114,9 +114,11 @@ class Predictor:
 
     def __init__(self, store: Store, exclude_run: int | None = None,
                  bundle: Bundle | None = None, k: float | None = None,
-                 exclude_bench: int | None = None):
+                 exclude_bench: int | None = None, permission_profile: str | None = None):
         """`exclude_bench`: skip that bench's runs, so a bench run doesn't learn from the
-        other configs' runs on the same case."""
+        other configs' runs on the same case. `permission_profile`: learn only from runs
+        with that profile (what an agent may do changes how long it takes and whether it
+        succeeds)."""
         self.bundle = bundle
         self.k = k
         self.rows = store.conn.execute(
@@ -128,8 +130,10 @@ class Predictor:
                FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN runs r ON r.id = a.run_id
                WHERE a.role = 'worker' AND a.status NOT IN ('running', 'cancelled')
                  AND a.excluded_reason IS NULL AND a.run_id IS NOT ?
-                 AND (? IS NULL OR r.bench_id IS NOT ?)""",
-            (exclude_run, exclude_bench, exclude_bench)).fetchall()
+                 AND (? IS NULL OR r.bench_id IS NOT ?)
+                 AND (? IS NULL OR r.permission_profile IS ?)""",
+            (exclude_run, exclude_bench, exclude_bench, permission_profile,
+             permission_profile)).fetchall()
         self._cache: dict[tuple, Prediction] = {}
 
     def profile_summary(self, profile: AgentProfile) -> tuple[float | None, float | None]:

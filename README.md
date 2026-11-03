@@ -251,7 +251,10 @@ for example `solo:claude:opus` or `fanout:claude:sonnet*4`. `route:claude::mediu
 is a solo run on whichever profile the mode picks for the case (low: the cheapest that
 meets the quality target; medium: best quality per dollar; high: best quality), predicted
 from history before this bench; `runs.solo_pick` records the choice and every candidate's
-predictions. Within a bench, predictions never use that bench's own runs. Each (case, config, repeat)
+predictions. `fanout+live:SPEC` is a fanout run dispatched by the live scheduler
+(`orch run --scheduler live`), which routes each task to a slot by predicted cost and
+critical-path delay; other bench configs dispatch first fit. Within a bench, predictions
+never use that bench's own runs. Each (case, config, repeat)
 is a normal orch run in a throwaway clone at the case's commit, tagged with the bench id.
 The clone holds only the history up to that commit: it is a fresh repository that fetches
 that one commit, with no later commits, branches, tags, remote or reflog. Setup fails if
@@ -338,7 +341,9 @@ than 5 tasks are dim.
 
 At plan time orch predicts, for every task and slot profile, the time, tokens, cost,
 chance of acceptance and quality of an attempt (`src/orch/scheduler.py`). It uses past
-worker attempts bucketed by profile (backend, model, effort), task type and difficulty:
+worker attempts from runs with the same permission profile (`runs.permission_profile`:
+what an agent may do changes how long it takes), bucketed by profile (backend, model,
+effort), task type and difficulty:
 medians for time, tokens and cost, means for success and quality. A bucket with fewer
 than 5 tasks is blended with the profile's numbers at that difficulty, weighted by count.
 That local estimate is blended with a prior, `w × local + (1 − w) × prior` with

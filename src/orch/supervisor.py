@@ -268,7 +268,9 @@ class Supervisor:
             self.store.update_run(self.run_id, predictions=json.dumps(
                 bundle.describe() if bundle else {"source": "hardcoded"}))
             self.sched = Scheduler(Predictor(self.store, exclude_run=self.run_id, bundle=bundle,
-                                             k=self.cfg.prior_k, exclude_bench=self.cfg.bench_id),
+                                             k=self.cfg.prior_k, exclude_bench=self.cfg.bench_id,
+                                             permission_profile=PERMISSION_PROFILES[
+                                                 self.cfg.permissions]),
                                    self.cfg.params, [s.profile for s in self.slots])
         except Exception as exc:  # noqa: BLE001 - predictions must never fail a run
             self.sched = None
