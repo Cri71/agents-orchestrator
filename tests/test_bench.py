@@ -306,6 +306,39 @@ def test_cli_bench_and_report(cfg, suite, tmp_path, monkeypatch, capsys):
     assert "pass^1" in out and "solo:claude" in out and "100%" in out
 
 
+def test_results_record_the_case_version(cfg, suite, tmp_path, monkeypatch, capsys):
+    """Each result stores hashes of the case file and its hidden files, and the report says
+    when the suite's case no longer matches what a bench graded."""
+    from rich.console import Console
+
+    import orch.cli
+    from orch.cli import main
+    from orch.store import Store
+
+    (case,) = load_suite(suite)
+    assert len(case.case_hash) == 16 and len(case.hidden_hash) == 16
+    monkeypatch.setattr(orch.cli, "console", Console(width=300))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    db = str(tmp_path / "b.db")
+    assert main(["--db", db, "bench", str(suite), "--config", "solo:claude", "--repeat", "1",
+                 "--timeout", "10"]) == 0
+    (row,) = Store(Path(db)).conn.execute("SELECT case_hash, hidden_hash FROM bench_results")
+    assert tuple(row) == (case.case_hash, case.hidden_hash)
+    capsys.readouterr()
+    assert main(["--db", db, "bench", "report", str(suite)]) == 0
+    assert "changed since this bench" not in capsys.readouterr().out
+    hidden = suite / "hidden" / "check_hello.py"
+    hidden.write_text(hidden.read_text() + "# stricter\n")
+    (edited,) = load_suite(suite)
+    assert edited.case_hash == case.case_hash and edited.hidden_hash != case.hidden_hash
+    assert main(["--db", db, "bench", "report", str(suite)]) == 0
+    assert "hello changed since this bench" in capsys.readouterr().out
+    toml = suite / "hello.toml"
+    toml.write_text(toml.read_text().replace("containing hi", "containing exactly hi"))
+    assert load_suite(suite)[0].case_hash != case.case_hash
+
+
 def test_bench_max_cost_is_a_per_run_budget(cfg, suite, tmp_path, monkeypatch, capsys):
     from orch import prices
     from orch.cli import main

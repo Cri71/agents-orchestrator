@@ -272,6 +272,9 @@ lines passed. A case passes at 0.8 or above with every check passing and no rule
 The report shows per config the mean score, pass rate, **pass^k** (the share of cases
 that passed on every repeat), median wall time and cost, and a flip table of cases whose
 outcome differs between configs. `--cases a,b` and `--repeat 1` keep smoke runs cheap.
+Each result records `case_hash` (of the case file: prompt, rubric, rules, checks) and
+`hidden_hash` (of its hidden files), so results graded on different versions of a case
+can be told apart; the report warns when the suite's case has changed since the bench.
 
 `orch bench verify SUITE` checks that each case is sound, and spends nothing because no
 agent runs:

@@ -109,7 +109,9 @@ CREATE TABLE IF NOT EXISTS bench_results (
     passed      INTEGER,
     wall_ms     INTEGER,
     cost_usd    REAL,
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    case_hash   TEXT,      -- sha256 prefix of the case file the run was graded on
+    hidden_hash TEXT       -- sha256 prefix of its hidden files
 );
 CREATE TABLE IF NOT EXISTS checks (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -200,6 +202,7 @@ class Store:
 
     # columns added after the first release, so older databases get them too
     _ADDED_COLUMNS = {
+        "bench_results": {"case_hash": "TEXT", "hidden_hash": "TEXT"},
         "attempts": {
             "permission_denials": "INTEGER DEFAULT 0",
             "model": "TEXT", "model_resolved": "TEXT", "effort": "TEXT", "label": "TEXT",
