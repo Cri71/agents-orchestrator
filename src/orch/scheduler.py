@@ -22,7 +22,7 @@ from typing import Iterable
 from .predictions import Bundle
 from .prices import estimate_cost, fallback_attempt_cost
 from .profiles import AgentProfile
-from .store import Store
+from .store import Store, tokens_sql
 from .topology import PRIOR_MINUTES
 
 MIN_BUCKET = 5  # local tasks an exact bucket needs before it is used on its own
@@ -120,10 +120,9 @@ class Predictor:
         self.bundle = bundle
         self.k = k
         self.rows = store.conn.execute(
-            """SELECT a.backend, a.model, a.model_resolved, a.effort, t.type, t.difficulty,
+            f"""SELECT a.backend, a.model, a.model_resolved, a.effort, t.type, t.difficulty,
                       a.task_id, a.wall_ms, a.cost_usd,
-                      a.input_tokens + a.output_tokens + a.cache_read_tokens
-                          + a.cache_write_tokens AS tokens,
+                      {tokens_sql('a')} AS tokens,
                       a.id = t.accepted_attempt_id AS accepted,
                       COALESCE(a.human_score, a.reviewer_score) AS quality
                FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN runs r ON r.id = a.run_id

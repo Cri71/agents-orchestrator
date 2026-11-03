@@ -81,6 +81,9 @@ def test_estimate_cost():
     assert estimate_cost("codex", "m", 1_000_000, 100_000, 400_000, 0, prices) == \
         pytest.approx(0.6 + 1.0 + 0.04)
     assert estimate_cost("claude", "m", 1_000_000, 0, 0, 1_000_000, prices) == pytest.approx(3.0)
+    # ... and cache writes too
+    assert estimate_cost("codex", "m", 1_000_000, 0, 400_000, 100_000, prices) == \
+        pytest.approx(0.5 + 0.04 + 0.2)
     assert estimate_cost("codex", "nope", 1, 1, 0, 0, prices) is None
     assert estimate_cost("codex", None, 1, 1, 0, 0, prices) is None
 

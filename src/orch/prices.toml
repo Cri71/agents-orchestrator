@@ -3,8 +3,8 @@
 # Keys are model ids as the CLI reports them or as passed with -a/--model.
 # Override or extend with ~/.orch/prices.toml (or ORCH_PRICES=path); entries there win.
 #
-# The values below are list prices as given by third-party trackers that cite OpenAI's
-# pricing page (checked 2026-10-31). Verify against https://openai.com/api/pricing.
+# The gpt-5 entries are list prices as given by third-party trackers that cite OpenAI's
+# pricing page (checked 2026-10-31); gpt-6.1-sol is from OpenAI's own table (below).
 # A model missing here is reported as "cost unknown", never as zero.
 
 # --max-cost: what one attempt is assumed to cost when nothing better is known (no local

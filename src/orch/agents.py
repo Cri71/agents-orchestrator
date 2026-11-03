@@ -50,6 +50,7 @@ class AgentResult:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_in_input: bool = False  # Codex: input_tokens already includes the cache tokens
     cost_usd: float | None = None
     session_id: str | None = None
     exit_code: int | None = None
@@ -71,8 +72,8 @@ class AgentResult:
 
     @property
     def total_tokens(self) -> int:
-        return (self.input_tokens + self.output_tokens
-                + self.cache_read_tokens + self.cache_write_tokens)
+        cache = 0 if self.cache_in_input else self.cache_read_tokens + self.cache_write_tokens
+        return self.input_tokens + self.output_tokens + cache
 
     def metrics(self) -> dict:
         return {
@@ -177,6 +178,7 @@ class CodexBackend(Backend):
                 + [prompt])
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
+        res.cache_in_input = True
         kind = obj.get("type")
         if kind == "thread.started":
             res.session_id = obj.get("thread_id")
@@ -192,6 +194,7 @@ class CodexBackend(Backend):
             usage = obj.get("usage") or {}
             res.input_tokens += int(usage.get("input_tokens") or 0)
             res.cache_read_tokens += int(usage.get("cached_input_tokens") or 0)
+            res.cache_write_tokens += int(usage.get("cache_write_input_tokens") or 0)
             res.output_tokens += int(usage.get("output_tokens") or 0)
         elif kind in ("turn.failed", "error"):
             st.is_error = True
@@ -208,6 +211,7 @@ class CodexBackend(Backend):
                 usage = (msg.get("info") or {}).get("total_token_usage") or msg
                 res.input_tokens = int(usage.get("input_tokens") or 0)
                 res.cache_read_tokens = int(usage.get("cached_input_tokens") or 0)
+                res.cache_write_tokens = int(usage.get("cache_write_input_tokens") or 0)
                 res.output_tokens = int(usage.get("output_tokens") or 0)
             elif mtype == "error":
                 st.is_error = True

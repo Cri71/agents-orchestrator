@@ -42,11 +42,12 @@ def estimate_cost(backend: str, model: str | None, input_tokens: int, output_tok
                   prices: dict[str, dict[str, float]] | None = None) -> float | None:
     """USD for one call, or None when the model is not in the table.
 
-    Codex reports cached input as part of input_tokens, so it is subtracted there."""
+    Codex reports cache reads and writes as part of input_tokens, so they are subtracted
+    there (https://developers.openai.com/api/docs/guides/prompt-caching)."""
     price = (prices if prices is not None else load_prices()).get(model or "")
     if not price:
         return None
-    fresh_input = input_tokens - cache_read if backend == "codex" else input_tokens
+    fresh_input = input_tokens - cache_read - cache_write if backend == "codex" else input_tokens
     return (max(fresh_input, 0) * price.get("input", 0)
             + output_tokens * price.get("output", 0)
             + cache_read * price.get("cache_read", 0)

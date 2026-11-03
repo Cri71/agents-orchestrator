@@ -39,6 +39,28 @@ async def test_codex_adapter_metrics(cfg):
     res = await run_agent(CodexBackend(cfg), CODEX, "Your task (t4: x)", cfg.cwd, 10, 5)
     assert res.ok and res.text == "codex did t4"
     assert (res.input_tokens, res.cache_read_tokens, res.output_tokens) == (200, 20, 30)
+    assert res.total_tokens == 230  # the 20 cached tokens are inside the 200
+
+
+def test_codex_cache_writes_are_recorded_and_counted_once(cfg, tmp_path):
+    from orch.agents import AgentResult, _ParseState
+    from orch.metrics import compute_run_metrics
+
+    res = AgentResult()
+    CodexBackend(cfg).handle({"type": "turn.completed", "usage": {
+        "input_tokens": 1000, "cached_input_tokens": 600, "cache_write_input_tokens": 300,
+        "output_tokens": 50, "reasoning_output_tokens": 20}}, _ParseState(), res)
+    assert (res.input_tokens, res.cache_read_tokens, res.cache_write_tokens) == (1000, 600, 300)
+    assert res.total_tokens == 1050
+    s = Store(tmp_path / "t.db")
+    run = s.create_run("g", str(tmp_path), {})
+    for backend, tok in (("codex", (1000, 50, 600, 300)), ("claude", (100, 50, 600, 300))):
+        a = s.start_attempt(run, None, "worker", backend, backend)
+        s.finish_attempt(a, status="ok", input_tokens=tok[0], output_tokens=tok[1],
+                         cache_read_tokens=tok[2], cache_write_tokens=tok[3])
+    stats = {r["backend"]: r for r in s.profile_stats(run)}
+    assert stats["codex"]["in_tok"] == 1000 and stats["claude"]["in_tok"] == 1000
+    assert compute_run_metrics(s, run, slots=1)["total_tokens"] == 2100
 
 
 async def test_missing_binary(cfg):

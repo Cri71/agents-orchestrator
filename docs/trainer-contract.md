@@ -54,7 +54,7 @@ runs and for planner and reviewer rows.
 | `retry_reason` | string | why this attempt led to a retry: its status, or `merge_conflict` |
 | `accepted` | bool | the attempt is the one whose result the task kept |
 | `duration_ms` | int | wall time of the attempt |
-| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | int | as the CLI reported them. Codex counts cached input inside `input_tokens`; Claude does not |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | int | as the CLI reported them. Codex counts cache reads and writes inside `input_tokens`; Claude does not, so a token total adds the cache fields for Claude only |
 | `cost_usd` | number | USD, either reported by the CLI or estimated by orch |
 | `cost_source` | string | `reported`, `estimated`, or `null` when unknown |
 | `checks_run` | int | checks behind `checks_passed`, 0 when there are none |
