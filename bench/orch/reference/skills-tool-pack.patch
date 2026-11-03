@@ -1,0 +1,464 @@
+diff --git a/tests/test_diff_runs.py b/tests/test_diff_runs.py
+new file mode 100644
+index 0000000..c1018d2
+--- /dev/null
++++ b/tests/test_diff_runs.py
+@@ -0,0 +1,15 @@
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_diff_runs_rejects_missing_input(tmp_path):
++    args = {"run_stats": ["--runs-dir", str(tmp_path / "x")],
++            "diff_runs": ["--runs-dir", str(tmp_path), "--a", "a", "--b", "b"],
++            "prune_runs": ["--runs-dir", str(tmp_path / "x"), "--keep-last", "1"],
++            "validate_skill": ["--skill", str(tmp_path / "x")]}["diff_runs"]
++    r = subprocess.run([sys.executable, str(ROOT / "tools" / "diff_runs.py"), *args],
++                       capture_output=True, text=True)
++    assert r.returncode == 2 and "Traceback" not in r.stderr
+diff --git a/tests/test_prune_runs.py b/tests/test_prune_runs.py
+new file mode 100644
+index 0000000..153d9b2
+--- /dev/null
++++ b/tests/test_prune_runs.py
+@@ -0,0 +1,15 @@
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_prune_runs_rejects_missing_input(tmp_path):
++    args = {"run_stats": ["--runs-dir", str(tmp_path / "x")],
++            "diff_runs": ["--runs-dir", str(tmp_path), "--a", "a", "--b", "b"],
++            "prune_runs": ["--runs-dir", str(tmp_path / "x"), "--keep-last", "1"],
++            "validate_skill": ["--skill", str(tmp_path / "x")]}["prune_runs"]
++    r = subprocess.run([sys.executable, str(ROOT / "tools" / "prune_runs.py"), *args],
++                       capture_output=True, text=True)
++    assert r.returncode == 2 and "Traceback" not in r.stderr
+diff --git a/tests/test_run_stats.py b/tests/test_run_stats.py
+new file mode 100644
+index 0000000..c37f6c7
+--- /dev/null
++++ b/tests/test_run_stats.py
+@@ -0,0 +1,15 @@
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_run_stats_rejects_missing_input(tmp_path):
++    args = {"run_stats": ["--runs-dir", str(tmp_path / "x")],
++            "diff_runs": ["--runs-dir", str(tmp_path), "--a", "a", "--b", "b"],
++            "prune_runs": ["--runs-dir", str(tmp_path / "x"), "--keep-last", "1"],
++            "validate_skill": ["--skill", str(tmp_path / "x")]}["run_stats"]
++    r = subprocess.run([sys.executable, str(ROOT / "tools" / "run_stats.py"), *args],
++                       capture_output=True, text=True)
++    assert r.returncode == 2 and "Traceback" not in r.stderr
+diff --git a/tests/test_validate_skill.py b/tests/test_validate_skill.py
+new file mode 100644
+index 0000000..73d6e58
+--- /dev/null
++++ b/tests/test_validate_skill.py
+@@ -0,0 +1,15 @@
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def test_validate_skill_rejects_missing_input(tmp_path):
++    args = {"run_stats": ["--runs-dir", str(tmp_path / "x")],
++            "diff_runs": ["--runs-dir", str(tmp_path), "--a", "a", "--b", "b"],
++            "prune_runs": ["--runs-dir", str(tmp_path / "x"), "--keep-last", "1"],
++            "validate_skill": ["--skill", str(tmp_path / "x")]}["validate_skill"]
++    r = subprocess.run([sys.executable, str(ROOT / "tools" / "validate_skill.py"), *args],
++                       capture_output=True, text=True)
++    assert r.returncode == 2 and "Traceback" not in r.stderr
+diff --git a/tools/diff_runs.py b/tools/diff_runs.py
+new file mode 100644
+index 0000000..b510c6d
+--- /dev/null
++++ b/tools/diff_runs.py
+@@ -0,0 +1,81 @@
++"""Compare two run records, like diff(1): exit 0 when they match, 1 when they differ."""
++
++import argparse
++import difflib
++import json
++from pathlib import Path
++import sys
++from typing import Any
++
++FIELDS = ("task_id", "task_hash", "skill_id", "skill_hash", "model", "prompt_hash", "status")
++
++
++def _num(v: Any) -> bool:
++    return isinstance(v, (int, float)) and not isinstance(v, bool)
++
++
++def _delta(a: Any, b: Any) -> float | None:
++    return b - a if _num(a) and _num(b) else None
++
++
++def _output(record: dict[str, Any]) -> str | None:
++    path = record.get("output_path")
++    if not path:
++        return None
++    try:
++        return Path(path).read_text(encoding="utf-8")
++    except OSError:
++        return None
++
++
++def diff(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
++    out_a, out_b = _output(a), _output(b)
++    lines = None
++    if out_a is not None and out_b is not None:
++        lines = list(difflib.unified_diff(out_a.splitlines(), out_b.splitlines(),
++                                          fromfile=str(a.get("run_id")),
++                                          tofile=str(b.get("run_id")), lineterm=""))
++    return {
++        "changed": sorted(f for f in FIELDS if a.get(f) != b.get(f)),
++        "latency_delta_ms": _delta(a.get("latency_ms"), b.get("latency_ms")),
++        "tokens_delta": _delta(a.get("total_tokens"), b.get("total_tokens")),
++        "cost_delta": _delta(a.get("estimated_cost_usd"), b.get("estimated_cost_usd")),
++        "output_changed": None if lines is None else bool(lines),
++        "output_diff": lines,
++    }
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--runs-dir", required=True, type=Path)
++    parser.add_argument("--a", required=True)
++    parser.add_argument("--b", required=True)
++    parser.add_argument("--json", action="store_true")
++    try:
++        args = parser.parse_args(argv)
++    except SystemExit as exc:
++        return 0 if exc.code == 0 else 2
++    records = []
++    for run_id in (args.a, args.b):
++        path = args.runs_dir / run_id / "run.json"
++        try:
++            records.append(json.loads(path.read_text(encoding="utf-8")))
++        except (OSError, ValueError):
++            message = f"run record not found or unreadable: {path}"
++            if args.json:
++                print(json.dumps({"ok": False, "error": message}))
++            print(f"error: {message}", file=sys.stderr)
++            return 2
++    result = diff(*records)
++    code = 1 if result["changed"] or result["output_changed"] else 0
++    if args.json:
++        print(json.dumps({"ok": code == 0, "a": args.a, "b": args.b, **result}))
++    else:
++        print("identical" if code == 0 else f"changed: {', '.join(result['changed']) or 'output'}")
++        for line in result["output_diff"] or []:
++            print(line)
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/prune_runs.py b/tools/prune_runs.py
+new file mode 100644
+index 0000000..9dbe19c
+--- /dev/null
++++ b/tools/prune_runs.py
+@@ -0,0 +1,90 @@
++"""Delete old or unwanted run directories, never ones an evaluation or benchmark uses."""
++
++import argparse
++import json
++from pathlib import Path
++import shutil
++import sys
++from typing import Any
++
++
++class BadInput(Exception):
++    pass
++
++
++def load_runs(runs_dir: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
++    runs, skipped = {}, []
++    for d in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
++        try:
++            data = json.loads((d / "run.json").read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            skipped.append(d.name)
++            continue
++        if not isinstance(data, dict):
++            skipped.append(d.name)
++            continue
++        runs[d.name] = data
++    return runs, skipped
++
++
++def benchmark_run_ids(bench_dir: Path) -> set[str]:
++    if not bench_dir.is_dir():
++        raise BadInput(f"benchmarks directory not found: {bench_dir}")
++    ids: set[str] = set()
++    for path in sorted(bench_dir.glob("*.json")):
++        try:
++            data = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            raise BadInput(f"benchmark file is not valid JSON: {path}")
++        ids.update(str(r) for r in (data.get("run_ids") or []) if isinstance(data, dict))
++    return ids
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--runs-dir", required=True, type=Path)
++    sel = parser.add_mutually_exclusive_group(required=True)
++    sel.add_argument("--keep-last", type=int)
++    sel.add_argument("--status")
++    parser.add_argument("--benchmarks", type=Path)
++    parser.add_argument("--dry-run", action="store_true")
++    parser.add_argument("--json", action="store_true")
++    try:
++        args = parser.parse_args(argv)
++    except SystemExit as exc:
++        return 0 if exc.code == 0 else 2
++    try:
++        if args.keep_last is not None and args.keep_last < 0:
++            raise BadInput("--keep-last must be 0 or more")
++        if not args.runs_dir.is_dir():
++            raise BadInput(f"runs directory not found: {args.runs_dir}")
++        in_benchmarks = benchmark_run_ids(args.benchmarks) if args.benchmarks else set()
++    except BadInput as exc:
++        if args.json:
++            print(json.dumps({"ok": False, "error": str(exc)}))
++        print(f"error: {exc}", file=sys.stderr)
++        return 2
++    runs, skipped = load_runs(args.runs_dir)
++    if args.keep_last is not None:
++        newest_first = sorted(runs, key=lambda r: str(runs[r].get("started_at") or ""), reverse=True)
++        candidates = set(newest_first[args.keep_last:])
++    else:
++        candidates = {r for r, data in runs.items() if data.get("status") == args.status}
++    protected = sorted(r for r in candidates
++                       if r in in_benchmarks or any((args.runs_dir / r / "evaluations").glob("*.json")))
++    deleted = sorted(candidates - set(protected))
++    if not args.dry_run:
++        for run_id in deleted:
++            shutil.rmtree(args.runs_dir / run_id)
++    kept = sorted(set(runs) - set(deleted))
++    if args.json:
++        print(json.dumps({"ok": True, "deleted": deleted, "protected": protected, "kept": kept,
++                          "skipped": skipped, "dry_run": args.dry_run}))
++    else:
++        verb = "would delete" if args.dry_run else "deleted"
++        print(f"{verb} {len(deleted)} run(s), kept {len(kept)}, protected {len(protected)}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/run_stats.py b/tools/run_stats.py
+new file mode 100644
+index 0000000..7e51db4
+--- /dev/null
++++ b/tools/run_stats.py
+@@ -0,0 +1,95 @@
++"""Summarize the run records in a runs directory."""
++
++import argparse
++import json
++import math
++from pathlib import Path
++import statistics
++import sys
++from typing import Any
++
++GROUP_KEYS = ("model", "skill_id", "task_id", "status")
++
++
++def load_records(runs_dir: Path) -> tuple[list[dict[str, Any]], int]:
++    records, skipped = [], 0
++    for path in sorted(runs_dir.glob("*/run.json")):
++        try:
++            data = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            skipped += 1
++            continue
++        if isinstance(data, dict):
++            records.append(data)
++        else:
++            skipped += 1
++    return records, skipped
++
++
++def _sum(values: list[Any]) -> float | None:
++    known = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
++    return sum(known) if known else None
++
++
++def stats(records: list[dict[str, Any]]) -> dict[str, Any]:
++    by_status: dict[str, int] = {}
++    for r in records:
++        status = str(r.get("status"))
++        by_status[status] = by_status.get(status, 0) + 1
++    latencies = sorted(float(r["latency_ms"]) for r in records
++                       if isinstance(r.get("latency_ms"), (int, float)))
++    latency = None
++    if latencies:
++        latency = {"mean": statistics.mean(latencies), "median": statistics.median(latencies),
++                   "p90": latencies[math.ceil(0.9 * len(latencies)) - 1]}
++    return {
++        "runs": len(records),
++        "by_status": by_status,
++        "success_rate": by_status.get("success", 0) / len(records) if records else None,
++        "latency_ms": latency,
++        "tokens": _sum([r.get("total_tokens") for r in records]),
++        "cost_usd": _sum([r.get("estimated_cost_usd") for r in records]),
++    }
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--runs-dir", required=True, type=Path)
++    parser.add_argument("--group-by", choices=GROUP_KEYS)
++    parser.add_argument("--json", action="store_true")
++    try:
++        args = parser.parse_args(argv)
++    except SystemExit as exc:
++        return 0 if exc.code == 0 else 2
++    if not args.runs_dir.is_dir():
++        return _fail(args, 2, f"runs directory not found: {args.runs_dir}")
++    records, skipped = load_records(args.runs_dir)
++    groups: dict[str, Any] = {}
++    if args.group_by:
++        buckets: dict[str, list[dict[str, Any]]] = {}
++        for r in records:
++            buckets.setdefault(str(r.get(args.group_by)), []).append(r)
++        groups = {k: stats(v) for k, v in sorted(buckets.items())}
++    code = 0 if records else 1
++    if args.json:
++        print(json.dumps({"ok": code == 0, "runs": len(records), "skipped": skipped,
++                          "summary": stats(records), "groups": groups}))
++    else:
++        print(f"runs: {len(records)} ({skipped} skipped)")
++        s = stats(records)
++        if records:
++            print(f"success rate: {s['success_rate']:.0%}")
++        for key, g in groups.items():
++            print(f"{key}: {g['runs']} runs")
++    return code
++
++
++def _fail(args: argparse.Namespace, code: int, message: str) -> int:
++    if args.json:
++        print(json.dumps({"ok": False, "error": message}))
++    print(f"error: {message}", file=sys.stderr)
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/validate_skill.py b/tools/validate_skill.py
+new file mode 100644
+index 0000000..007b80e
+--- /dev/null
++++ b/tools/validate_skill.py
+@@ -0,0 +1,90 @@
++"""Check a skill's SKILL.md for structural problems."""
++
++import argparse
++import json
++from pathlib import Path
++import re
++import sys
++
++HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
++LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
++
++
++def problems(path: Path) -> list[dict]:
++    lines = path.read_text(encoding="utf-8").splitlines()
++    found: list[dict] = []
++    add = lambda code, line, msg: found.append({"code": code, "line": line, "message": msg})
++    headings: list[tuple[int, int, str]] = []  # (line, level, text)
++    in_fence = False
++    content_after: dict[int, bool] = {}  # heading line -> has body before the next heading
++    current = None
++    for no, line in enumerate(lines, 1):
++        if line.lstrip().startswith("```"):
++            in_fence = not in_fence
++            if current is not None:
++                content_after[current] = True
++            continue
++        m = None if in_fence else HEADING.match(line)
++        if m:
++            headings.append((no, len(m.group(1)), m.group(2)))
++            current = no
++            content_after[no] = False
++            continue
++        if line.strip() and current is not None:
++            content_after[current] = True
++        if in_fence:
++            continue
++        for target in LINK.findall(line):
++            if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("#"):
++                continue
++            rel = target.split("#", 1)[0]
++            if rel and not (path.parent / rel).exists():
++                add("broken-link", no, f"link target not found: {rel}")
++    first = next((i for i, l in enumerate(lines, 1) if l.strip()), None)
++    if first is None or not (headings and headings[0][0] == first and headings[0][1] == 1):
++        add("title", first or 1, "the first line must be a level-1 heading")
++    purpose = [h for h in headings if h[1] == 2 and h[2].lower() == "purpose"]
++    if not purpose:
++        add("purpose", 1, "missing a '## Purpose' section")
++    seen: set[tuple[int, str]] = set()
++    for i, (no, level, text) in enumerate(headings):
++        if (level, text.lower()) in seen:
++            add("duplicate-heading", no, f"duplicate heading: {text}")
++        seen.add((level, text.lower()))
++        if level < 2:
++            continue
++        nxt = headings[i + 1] if i + 1 < len(headings) else None
++        has_sub = nxt is not None and nxt[1] > level
++        if not content_after[no] and not has_sub:
++            code = "purpose" if level == 2 and text.lower() == "purpose" else "empty-section"
++            add(code, no, f"section has no content: {text}")
++    return sorted(found, key=lambda p: (p["line"], p["code"]))
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--skill", required=True, type=Path)
++    parser.add_argument("--json", action="store_true")
++    try:
++        args = parser.parse_args(argv)
++    except SystemExit as exc:
++        return 0 if exc.code == 0 else 2
++    path = args.skill / "SKILL.md" if args.skill.is_dir() else args.skill
++    if not path.is_file():
++        message = f"SKILL.md not found: {path}"
++        if args.json:
++            print(json.dumps({"ok": False, "error": message}))
++        print(f"error: {message}", file=sys.stderr)
++        return 2
++    found = problems(path)
++    if args.json:
++        print(json.dumps({"ok": not found, "skill": str(path), "problems": found}))
++    else:
++        for p in found:
++            print(f"{path}:{p['line']}: {p['code']}: {p['message']}")
++        print("valid" if not found else f"{len(found)} problem(s)")
++    return 1 if found else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

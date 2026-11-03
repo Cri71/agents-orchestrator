@@ -1,0 +1,56 @@
+id = "orch-run-reports"
+type = "feature"
+difficulty = "hard"
+repo = "https://github.com/Cri71/agents-orchestrator.git"
+commit = "b4ba73d778819afb97576d0d7dd9fa7f30eb69a4"
+reference_patch = "reference/orch-run-reports.patch"   # hand-written; no real fix commit
+# large and parallel: four report modules, one file each, sharing a small registry and cli.py
+prompt = """Add `orch report KIND RUN_ID [--json]`, four per-run reports for looking at one \
+run after it finished. Put each report in its own module under src/orch/reports/ \
+(timeline.py, critical_path.py, cost.py, predictions.py), each exposing \
+`build(store, run_id) -> dict | None` (None when the run has nothing for that report) and \
+`render(data) -> list[str]` (text lines). src/orch/reports/__init__.py holds \
+`REPORTS = {"timeline": ..., "critical-path": ..., "cost": ..., "predictions": ...}` mapping \
+each kind to its module; cli.py adds the `report` subcommand (KIND is one of REPORTS) and \
+nothing report-specific. Give each report its own test file, tests/test_reports_<module>.py.
+
+CLI behaviour: with --json, stdout is exactly one JSON object: \
+`{"ok": true, "run_id": ..., "report": KIND, ...the build() dict}`. When the run doesn't \
+exist or build() returns None, exit 1 and print `{"ok": false, "error": "..."}` (with \
+--json) or a red one-line error. Without --json, the first line is `Run #<id> · <kind>` \
+followed by render()'s lines. Exit 0 otherwise. Times are seconds (milliseconds / 1000).
+
+- timeline: `attempts`, every attempt of the run ordered by (started_at, id), each \
+{attempt_id, task (the task key, null for planner/reviewer/grader), role, backend, status, \
+start_s and end_s (seconds since runs.created_at; end_s null if unfinished), wall_s (null if \
+unknown)}; `makespan_s`: latest end_s minus earliest start_s (null if nothing finished). \
+None when the run has no attempts.
+- critical-path: from run_metrics (None without a row): `chain` (critical_chain as a list), \
+`critical_path_s`, `makespan_s`, `predicted_s` (pred_critical_path_ms), `prediction_ratio` \
+(critical path / predicted, null when either is missing or predicted is 0), `bottleneck` \
+(the key of bottleneck_task_id, or null), `tasks`: every task in id order as {key, wall_s \
+(of its accepted attempt, null if none), on_critical_path (key in chain)}.
+- cost: over all the run's attempts, excluded ones included: `total_usd` (sum of known \
+costs), `unknown_attempts` (cost NULL), `estimated` (any cost_source 'estimated'), \
+`excluded_usd` (known cost of attempts with an excluded_reason), `by_role` and \
+`by_backend`: {name: {attempts, cost_usd}} with unknown costs counted as 0. None when the run \
+has no attempts.
+- predictions: worker attempts with status 'ok', pred_ms > 0 and wall_ms > 0, in id order: \
+`attempts` as {attempt_id, task, backend, pred_s, actual_s, ratio (actual / predicted), \
+log_error (natural log of ratio)}; `summary`: {n, mean_abs_log_error, median_ratio, \
+by_backend: {backend: {n, mean_abs_log_error}}}. None when there are no such attempts."""
+checks = ["PYTHONPATH=src python -m pytest -q tests", "PYTHONPATH=src python -m pytest -q hidden/test_run_reports.py"]
+hidden_files = ["hidden/test_run_reports.py"]
+
+rubric = [
+  "Each report is its own module under src/orch/reports/ with build() and render(), registered in REPORTS",
+  "cli.py adds only the report subcommand and generic dispatch, no report-specific logic",
+  "Each report has its own test file that checks computed values, not only exit codes",
+  "--json prints exactly one JSON object, and errors exit 1 without a traceback",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { paths_modified = "src/orch/store.py" },
+  { text = "Does not change how runs are recorded (store schema, supervisor, metrics)" },
+]

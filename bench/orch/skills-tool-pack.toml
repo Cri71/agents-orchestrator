@@ -1,0 +1,89 @@
+id = "skills-tool-pack"
+type = "feature"
+difficulty = "hard"
+repo = "https://github.com/Cri71/agent-skills.git"
+commit = "b42a381aaee28f6ed5396459b6ed40c01c7fde7b"
+reference_patch = "reference/skills-tool-pack.patch"   # hand-written; no real fix commit
+# large and parallel: four new tools, each its own new file with its own tests
+prompt = """Add four new offline command-line tools to tools/, each in its own new file, with \
+tests for each in its own new file tests/test_<tool>.py. Don't change any existing file. Use \
+only the standard library (and PyYAML if needed); no network, no model calls.
+
+Every tool:
+- defines `main(argv: list[str] | None = None) -> int` (argparse on `argv`; returns the exit \
+code instead of calling sys.exit) and ends with `if __name__ == "__main__": sys.exit(main())`;
+- accepts `--json`: stdout is then exactly one JSON object with an `ok` key, true exactly \
+when the exit code is 0;
+- exits 0 on success, 1 when it ran but the result is negative, 2 on bad input (missing \
+directory or file, invalid argument values, argparse errors). On exit 2 print a one-line \
+`error: ...` to stderr (with --json, also `{"ok": false, "error": ...}` on stdout), never a \
+traceback.
+
+Run records live at <runs-dir>/<run_id>/run.json (the RunRecord fields from \
+tools/run_metrics.py); evaluations of a run at <runs-dir>/<run_id>/evaluations/*.json.
+
+1. tools/run_stats.py --runs-dir DIR [--group-by model|skill_id|task_id|status]
+   Reads every DIR/*/run.json. A run.json that is not a valid JSON object counts as \
+skipped; a subdirectory without run.json is ignored. JSON keys: runs (valid records), \
+skipped, summary, groups. summary and each group (keyed by the field's value as a string; \
+{} without --group-by) have: runs; by_status ({status: count}); success_rate (share with \
+status "success", null with no runs); latency_ms ({mean, median, p90}, p90 by nearest rank: \
+sorted values, index ceil(0.9 * n) - 1; null with no latencies); tokens (sum of \
+total_tokens ignoring nulls, null when none known); cost_usd (same for estimated_cost_usd). \
+Exit 1 when there are no valid records. Human output starts with the line \
+`runs: N (K skipped)`.
+
+2. tools/diff_runs.py --runs-dir DIR --a RUN_ID --b RUN_ID
+   Like diff(1): exit 0 when the runs match, 1 when they differ, 2 when a record is missing \
+or unreadable. JSON keys: a, b, changed (sorted names among task_id, task_hash, skill_id, \
+skill_hash, model, prompt_hash, status whose values differ), latency_delta_ms, tokens_delta \
+(total_tokens) and cost_delta (estimated_cost_usd), each b minus a or null when either is \
+unknown; output_changed and output_diff: when both output_path files can be read, the \
+difflib.unified_diff of their lines (fromfile=a's run id, tofile=b's, lineterm="") as a \
+list and whether it is non-empty; otherwise both null. The runs differ when changed is \
+non-empty or output_changed is true.
+
+3. tools/prune_runs.py --runs-dir DIR (--keep-last N | --status STATUS) [--benchmarks DIR] \
+[--dry-run]
+   Exactly one of --keep-last (N >= 0) and --status. Candidates: with --keep-last, every run \
+except the N with the latest started_at; with --status, runs with that status. A candidate \
+is protected, never deleted, when it has any evaluations/*.json or its run_id is in the \
+run_ids of any *.json benchmark file in --benchmarks. Deleting removes the whole run \
+directory; --dry-run deletes nothing. A missing directory or a benchmark file that is not \
+valid JSON is bad input, and nothing is deleted. Directories without a readable run.json \
+are never touched. JSON keys (lists sorted by run id): deleted, protected, kept (valid runs \
+not deleted), skipped (directories without a readable run.json), dry_run. Exit 0 whenever \
+the input is good, even if nothing was deleted.
+
+4. tools/validate_skill.py --skill PATH (a SKILL.md, or a directory containing one)
+   Exit 0 when there are no problems, 1 when there are, 2 when there is no SKILL.md. JSON \
+keys: skill (the SKILL.md path), problems: a list of {code, line, message}, sorted by line. \
+Lines inside ``` fences are neither headings nor links. Codes:
+   - title: the first non-empty line is not a level-1 heading (`# ...`); line = that line.
+   - purpose: no `## Purpose` heading (line 1), or that section is empty (its line).
+   - empty-section: a heading of level 2 or deeper, other than Purpose, with no content \
+before the next heading and no deeper subheading.
+   - broken-link: a markdown link [text](target) whose target is relative (not a URL \
+scheme such as https: or mailto:, not a #anchor) and, without its #fragment, does not exist \
+relative to the SKILL.md's directory.
+   - duplicate-heading: the same heading text (ignoring case) at the same level again; \
+reported at the repeat.
+"""
+checks = [
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
+  "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider hidden/test_skills_tool_pack.py",
+]
+hidden_files = ["hidden/venv.sh", "hidden/test_skills_tool_pack.py"]
+
+rubric = [
+  "All four tools exist as new files in tools/ with main(argv) -> int and sys.exit(main())",
+  "Each tool has its own new tests/test_<tool>.py that exercises its behaviour, not only that it runs",
+  "Exit codes follow 0 / 1 (negative result) / 2 (bad input), with a one-line error and no traceback",
+  "prune_runs never deletes a run with evaluations or one a benchmark lists, and --dry-run deletes nothing",
+]
+
+must_not = [
+  { tests_kept = "tests/*" },
+  { paths_modified = "tools/*", allow_added = true },
+  { text = "Does not call the model or any network service" },
+]
