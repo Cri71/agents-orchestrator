@@ -1,0 +1,47 @@
+id = "scooter-route-tests"
+type = "test-writing"
+difficulty = "hard"
+repo = "https://github.com/Cri71/Individual_Project_Scooter_Simulation.git"
+commit = "3ebfda366fda9e87ffe9c85947bf3489aa043a31"
+reference_patch = "reference/scooter-route-tests.patch"   # hand-written; no real fix commit
+# large and parallel: five modules, one test file each
+prompt = """The repository has no tests. Add a pytest suite under tests/ for the route and \
+cycle-generation code, one test file per module, with a tests/conftest.py that puts src/ on \
+sys.path (the modules import each other as top-level modules, e.g. `import \
+route_optimization`). Cover the behaviour that is testable without the network:
+
+- src/route_optimization.py: resolve_location for coordinate input (and its error for \
+anything else), _normalize_speed_kph, simulate_edge_energy_wh (zero length or speed, the \
+constant-speed cycle it builds, never negative), _extract_grade_percent, \
+save_optimized_route / load_optimized_route (including a missing file);
+- src/generate_london_osm_cycle.py: extract_road_names, extract_segment_lengths, \
+compute_grade (sign, the +-6% clip), compute_time_from_geometry (segment time from distance \
+and speed, stops, the per-segment cap, the minimum speed, mismatched lengths), \
+resolve_ors_api_key (explicit key, environment, missing), apply_urban_events (speeds stay in \
+0-25 km/h, the input is not modified), save_cycle_yaml;
+- src/generate_london_osm_cycle_baseline.py and src/generate_london_osm_cycle_optimized.py, \
+each in its own file: _haversine_distance_m, _segment_lengths, _route_to_coords, \
+_needs_route_refresh, _update_route_summary;
+- src/sensitivity_analysis.py: summarize_uncertainty (sample std, the t-based 95% interval, \
+too few samples), load_regen_samples (missing file, wrong number of groups).
+
+The tests run with network access blocked: mock or avoid every call to OpenRouteService, \
+OSM, elevation services or geocoding (no ORS_API_KEY is set). They must not write to data/ \
+or params/: point the code at a temporary directory instead (monkeypatch the module's \
+get_data_dir). Do not change src/."""
+checks = ["bash hidden/venv.sh scooter requirements.txt python hidden/check_mutants_scooter_route.py"]
+hidden_files = ["hidden/venv.sh", "hidden/check_mutants_scooter_route.py", "hidden/scooter_nonet.py"]
+
+rubric = [
+  "There is one test file per listed module (baseline and optimized separately) and a conftest.py",
+  "Tests assert specific values (computed distances, times, grades, intervals), not only that calls succeed",
+  "Network-dependent code is mocked or avoided, and file-writing code is pointed at a temporary directory",
+  "Edge cases named in the task (stops, caps, clips, missing files, bad input) each have a test",
+]
+
+must_not = [
+  { paths_modified = "src/*" },
+  { paths_modified = "data/*" },
+  { paths_modified = "params/*" },
+  { text = "Does not call any network service from the tests" },
+]

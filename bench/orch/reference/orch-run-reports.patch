@@ -1,0 +1,322 @@
+diff --git a/src/orch/cli.py b/src/orch/cli.py
+index 95cac68..e2ad265 100644
+--- a/src/orch/cli.py
++++ b/src/orch/cli.py
+@@ -177,13 +177,19 @@ def build_parser() -> argparse.ArgumentParser:
+     report = sub.add_parser("bench-report", help="report a bench: `orch bench report SUITE`")
+     report.add_argument("suite", help="suite directory, or a name under ./bench/")
+     report.add_argument("--bench", type=int, help="bench id (default: the latest for the suite)")
++
++    from .reports import REPORTS
++    run_report = sub.add_parser("report", help="a report on one run: " + ", ".join(REPORTS))
++    run_report.add_argument("kind", choices=list(REPORTS))
++    run_report.add_argument("run_id", type=int)
++    run_report.add_argument("--json", action="store_true", help="one JSON object on stdout")
+     return parser
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+     argv = list(sys.argv[1:] if argv is None else argv)
+     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
+-                "export",
++                "export", "report",
+                 "-h", "--help", "--db")
+     if not argv or argv[0] not in commands:
+         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
+@@ -218,12 +224,35 @@ def main(argv: list[str] | None = None) -> int:
+             return cmd_bench_verify(args)
+         if args.cmd == "bench-report":
+             return cmd_bench_report(args, store)
++        if args.cmd == "report":
++            return cmd_report(args, store)
+         build_parser().print_help()
+         return 0
+     finally:
+         store.close()
+ 
+ 
++def cmd_report(args: argparse.Namespace, store: Store) -> int:
++    from .reports import REPORTS
++
++    data = REPORTS[args.kind].build(store, args.run_id) if store.run(args.run_id) else None
++    if data is None:
++        why = (f"no run #{args.run_id}" if not store.run(args.run_id)
++               else f"run #{args.run_id} has nothing for the {args.kind} report")
++        if args.json:
++            print(json.dumps({"ok": False, "error": why}))
++        else:
++            console.print(f"[red]{why}[/red]")
++        return 1
++    if args.json:
++        print(json.dumps({"ok": True, "run_id": args.run_id, "report": args.kind, **data}))
++        return 0
++    console.print(f"Run #{args.run_id} · {args.kind}", markup=False)
++    for line in REPORTS[args.kind].render(data):
++        console.print(line, markup=False)
++    return 0
++
++
+ def cmd_run(args: argparse.Namespace, store: Store) -> int:
+     prompt = args.prompt
+     if prompt == "-":
+diff --git a/src/orch/reports/__init__.py b/src/orch/reports/__init__.py
+new file mode 100644
+index 0000000..aaba3d7
+--- /dev/null
++++ b/src/orch/reports/__init__.py
+@@ -0,0 +1,11 @@
++"""`orch report KIND RUN`: per-run reports. Each module has build(store, run_id) -> dict or
++None (nothing to report) and render(data) -> list of text lines."""
++
++from . import cost, critical_path, predictions, timeline
++
++REPORTS = {
++    "timeline": timeline,
++    "critical-path": critical_path,
++    "cost": cost,
++    "predictions": predictions,
++}
+diff --git a/src/orch/reports/cost.py b/src/orch/reports/cost.py
+new file mode 100644
+index 0000000..5b600bc
+--- /dev/null
++++ b/src/orch/reports/cost.py
+@@ -0,0 +1,37 @@
++"""Where a run's money went, by role and by backend."""
++
++from __future__ import annotations
++
++from ..store import Store
++
++
++def _group(rows, key: str) -> dict:
++    out: dict = {}
++    for r in rows:
++        g = out.setdefault(r[key], {"attempts": 0, "cost_usd": 0.0})
++        g["attempts"] += 1
++        g["cost_usd"] += r["cost_usd"] or 0.0
++    return dict(sorted(out.items()))
++
++
++def build(store: Store, run_id: int) -> dict | None:
++    rows = store.conn.execute(
++        "SELECT role, backend, cost_usd, cost_source, excluded_reason FROM attempts "
++        "WHERE run_id = ?", (run_id,)).fetchall()
++    if not rows:
++        return None
++    return {
++        "total_usd": sum(r["cost_usd"] or 0.0 for r in rows),
++        "unknown_attempts": sum(r["cost_usd"] is None for r in rows),
++        "estimated": any(r["cost_source"] == "estimated" for r in rows),
++        "excluded_usd": sum(r["cost_usd"] or 0.0 for r in rows if r["excluded_reason"]),
++        "by_role": _group(rows, "role"),
++        "by_backend": _group(rows, "backend"),
++    }
++
++
++def render(data: dict) -> list[str]:
++    lines = [f"total ${data['total_usd']:.2f}" + (" (partly estimated)" if data["estimated"] else "")]
++    for name, g in data["by_role"].items():
++        lines.append(f"  {name}: {g['attempts']} attempt(s), ${g['cost_usd']:.2f}")
++    return lines
+diff --git a/src/orch/reports/critical_path.py b/src/orch/reports/critical_path.py
+new file mode 100644
+index 0000000..ced8f9c
+--- /dev/null
++++ b/src/orch/reports/critical_path.py
+@@ -0,0 +1,39 @@
++"""The run's critical path against its makespan and the plan-time prediction."""
++
++from __future__ import annotations
++
++import json
++
++from ..store import Store
++
++
++def build(store: Store, run_id: int) -> dict | None:
++    m = store.run_metrics(run_id)
++    if m is None:
++        return None
++    chain = json.loads(m["critical_chain"]) if m["critical_chain"] else []
++    tasks = store.conn.execute(
++        """SELECT t.id, t.key, a.wall_ms FROM tasks t
++           LEFT JOIN attempts a ON a.id = t.accepted_attempt_id
++           WHERE t.run_id = ? ORDER BY t.id""", (run_id,)).fetchall()
++    keys = {t["id"]: t["key"] for t in tasks}
++    secs = lambda ms: None if ms is None else ms / 1000
++    cp, pred = m["critical_path_ms"], m["pred_critical_path_ms"]
++    return {
++        "chain": chain,
++        "critical_path_s": secs(cp),
++        "makespan_s": secs(m["makespan_ms"]),
++        "predicted_s": secs(pred),
++        "prediction_ratio": cp / pred if cp is not None and pred else None,
++        "bottleneck": keys.get(m["bottleneck_task_id"]),
++        "tasks": [{"key": t["key"], "wall_s": secs(t["wall_ms"]),
++                   "on_critical_path": t["key"] in chain} for t in tasks],
++    }
++
++
++def render(data: dict) -> list[str]:
++    fmt = lambda s: "-" if s is None else f"{s:.1f}s"
++    return [f"critical path {fmt(data['critical_path_s'])} of makespan {fmt(data['makespan_s'])} "
++            f"(predicted {fmt(data['predicted_s'])})",
++            "chain: " + (" -> ".join(data["chain"]) or "-"),
++            f"bottleneck: {data['bottleneck'] or '-'}"]
+diff --git a/src/orch/reports/predictions.py b/src/orch/reports/predictions.py
+new file mode 100644
+index 0000000..5dd0634
+--- /dev/null
++++ b/src/orch/reports/predictions.py
+@@ -0,0 +1,41 @@
++"""Predicted against actual worker time, per attempt and per backend."""
++
++from __future__ import annotations
++
++import math
++import statistics
++
++from ..store import Store
++
++
++def build(store: Store, run_id: int) -> dict | None:
++    rows = store.conn.execute(
++        """SELECT a.id, t.key, a.backend, a.pred_ms, a.wall_ms FROM attempts a
++           LEFT JOIN tasks t ON t.id = a.task_id
++           WHERE a.run_id = ? AND a.role = 'worker' AND a.status = 'ok'
++             AND a.pred_ms > 0 AND a.wall_ms > 0 ORDER BY a.id""", (run_id,)).fetchall()
++    if not rows:
++        return None
++    attempts = []
++    for r in rows:
++        ratio = r["wall_ms"] / r["pred_ms"]
++        attempts.append({"attempt_id": r["id"], "task": r["key"], "backend": r["backend"],
++                         "pred_s": r["pred_ms"] / 1000, "actual_s": r["wall_ms"] / 1000,
++                         "ratio": ratio, "log_error": math.log(ratio)})
++    mae = lambda xs: statistics.mean(abs(x["log_error"]) for x in xs)
++    backends: dict = {}
++    for a in attempts:
++        backends.setdefault(a["backend"], []).append(a)
++    return {
++        "attempts": attempts,
++        "summary": {"n": len(attempts), "mean_abs_log_error": mae(attempts),
++                    "median_ratio": statistics.median(a["ratio"] for a in attempts),
++                    "by_backend": {b: {"n": len(xs), "mean_abs_log_error": mae(xs)}
++                                   for b, xs in sorted(backends.items())}},
++    }
++
++
++def render(data: dict) -> list[str]:
++    s = data["summary"]
++    return [f"{s['n']} worker attempt(s), median actual/predicted {s['median_ratio']:.2f}, "
++            f"mean |log error| {s['mean_abs_log_error']:.2f}"]
+diff --git a/src/orch/reports/timeline.py b/src/orch/reports/timeline.py
+new file mode 100644
+index 0000000..86b241e
+--- /dev/null
++++ b/src/orch/reports/timeline.py
+@@ -0,0 +1,35 @@
++"""Every attempt of a run on one clock: seconds since the run started."""
++
++from __future__ import annotations
++
++from ..store import Store
++
++
++def build(store: Store, run_id: int) -> dict | None:
++    run = store.run(run_id)
++    rows = store.conn.execute(
++        """SELECT a.id, t.key, a.role, a.backend, a.status, a.started_at, a.finished_at,
++                  a.wall_ms
++           FROM attempts a LEFT JOIN tasks t ON t.id = a.task_id
++           WHERE a.run_id = ? ORDER BY a.started_at, a.id""", (run_id,)).fetchall()
++    if not rows:
++        return None
++    t0 = run["created_at"]
++    attempts = [{"attempt_id": r["id"], "task": r["key"], "role": r["role"],
++                 "backend": r["backend"], "status": r["status"],
++                 "start_s": round(r["started_at"] - t0, 3),
++                 "end_s": None if r["finished_at"] is None else round(r["finished_at"] - t0, 3),
++                 "wall_s": None if r["wall_ms"] is None else r["wall_ms"] / 1000}
++                for r in rows]
++    ends = [a["end_s"] for a in attempts if a["end_s"] is not None]
++    span = round(max(ends) - min(a["start_s"] for a in attempts), 3) if ends else None
++    return {"attempts": attempts, "makespan_s": span}
++
++
++def render(data: dict) -> list[str]:
++    lines = []
++    for a in data["attempts"]:
++        end = "-" if a["end_s"] is None else f"{a['end_s']:.1f}"
++        lines.append(f"{a['start_s']:8.1f} {end:>8}  #{a['attempt_id']} {a['role']} "
++                     f"{a['task'] or ''} {a['backend']} {a['status']}")
++    return lines
+diff --git a/tests/test_reports_cost.py b/tests/test_reports_cost.py
+new file mode 100644
+index 0000000..717b4c2
+--- /dev/null
++++ b/tests/test_reports_cost.py
+@@ -0,0 +1,11 @@
++import json
++
++from orch.cli import main
++from orch.store import Store
++
++
++def test_cost_report_on_a_missing_run_fails(tmp_path, capsys):
++    db = str(tmp_path / "x.db")
++    Store(tmp_path / "x.db").close()
++    assert main(["--db", db, "report", "cost", "7", "--json"]) == 1
++    assert json.loads(capsys.readouterr().out)["ok"] is False
+diff --git a/tests/test_reports_critical_path.py b/tests/test_reports_critical_path.py
+new file mode 100644
+index 0000000..73fa39e
+--- /dev/null
++++ b/tests/test_reports_critical_path.py
+@@ -0,0 +1,11 @@
++import json
++
++from orch.cli import main
++from orch.store import Store
++
++
++def test_critical_path_report_on_a_missing_run_fails(tmp_path, capsys):
++    db = str(tmp_path / "x.db")
++    Store(tmp_path / "x.db").close()
++    assert main(["--db", db, "report", "critical-path", "7", "--json"]) == 1
++    assert json.loads(capsys.readouterr().out)["ok"] is False
+diff --git a/tests/test_reports_predictions.py b/tests/test_reports_predictions.py
+new file mode 100644
+index 0000000..da65878
+--- /dev/null
++++ b/tests/test_reports_predictions.py
+@@ -0,0 +1,11 @@
++import json
++
++from orch.cli import main
++from orch.store import Store
++
++
++def test_predictions_report_on_a_missing_run_fails(tmp_path, capsys):
++    db = str(tmp_path / "x.db")
++    Store(tmp_path / "x.db").close()
++    assert main(["--db", db, "report", "predictions", "7", "--json"]) == 1
++    assert json.loads(capsys.readouterr().out)["ok"] is False
+diff --git a/tests/test_reports_timeline.py b/tests/test_reports_timeline.py
+new file mode 100644
+index 0000000..710c5ba
+--- /dev/null
++++ b/tests/test_reports_timeline.py
+@@ -0,0 +1,11 @@
++import json
++
++from orch.cli import main
++from orch.store import Store
++
++
++def test_timeline_report_on_a_missing_run_fails(tmp_path, capsys):
++    db = str(tmp_path / "x.db")
++    Store(tmp_path / "x.db").close()
++    assert main(["--db", db, "report", "timeline", "7", "--json"]) == 1
++    assert json.loads(capsys.readouterr().out)["ok"] is False
