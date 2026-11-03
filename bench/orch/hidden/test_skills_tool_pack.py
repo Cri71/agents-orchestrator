@@ -18,8 +18,10 @@ def cli(tool: str, *args: str, json_flag: bool = True) -> tuple[int, dict | None
     r = subprocess.run([sys.executable, str(TOOLS / f"{tool}.py"), *args,
                         *(["--json"] if json_flag else [])],
                        cwd=ROOT, capture_output=True, text=True, timeout=60)
-    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
-    obj = json.loads(lines[0]) if json_flag and len(lines) == 1 else None
+    obj = None
+    if json_flag and r.stdout.strip():  # one JSON object; pretty-printed is fine
+        obj = json.loads(r.stdout)
+        assert isinstance(obj, dict), r.stdout
     if obj is not None:
         assert obj["ok"] is (r.returncode == 0), (r.returncode, obj)
     assert "Traceback" not in r.stderr, r.stderr
