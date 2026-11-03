@@ -770,6 +770,16 @@ def cmd_bench_report(args: argparse.Namespace, store: Store) -> int:
         console.print(flips)
     else:
         console.print("No flips: every case has the same outcome under every config.")
+    for case_id in sorted({r["case_id"] for r in rows}):
+        ran = {(r["case_hash"], r["hidden_hash"]) for r in rows if r["case_id"] == case_id}
+        now = cases.get(case_id)
+        if len(ran) > 1:
+            console.print(f"[yellow]{case_id}: this bench graded more than one version of the "
+                          f"case: {', '.join(f'{a}/{b}' for a, b in sorted(ran, key=str))}[/yellow]")
+        elif now and ran != {(None, None)} and ran != {(now.case_hash, now.hidden_hash)}:
+            (a, b), = ran
+            console.print(f"[yellow]{case_id} changed since this bench: graded {a}/{b}, the suite "
+                          f"now has {now.case_hash}/{now.hidden_hash}[/yellow]")
     for m in rep["missed_skills"]:
         console.print(f"[yellow]{m['case']} · {m['config']} · repeat {m['repeat']} did not load "
                       f"{', '.join(m['skills'])}[/yellow]")

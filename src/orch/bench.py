@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import json
 import re
 import shutil
@@ -61,6 +62,10 @@ class Case:
     # the reference solution for `orch bench verify`, a patch in the suite directory;
     # without one, verify checks out fix_commit
     reference_patch: str | None = None
+    # what was graded, so a result says which version of the case it came from: the case
+    # file (prompt, rubric, rules, checks) and the hidden files the checks run
+    case_hash: str | None = None
+    hidden_hash: str | None = None
 
     def repo_source(self) -> str:
         if "://" in self.repo or self.repo.startswith("git@"):
@@ -81,8 +86,23 @@ def load_case(path: Path) -> Case:
         if not isinstance(rule, dict) or not (RULE_KINDS & rule.keys()):
             raise ValueError(f"{path.name}: each must_not rule needs one of "
                              f"{', '.join(sorted(RULE_KINDS))}")
-    known = Case.__dataclass_fields__.keys() - {"dir"}
-    return Case(dir=path.parent, **{k: v for k, v in data.items() if k in known})
+    known = Case.__dataclass_fields__.keys() - {"dir", "case_hash", "hidden_hash"}
+    case = Case(dir=path.parent, **{k: v for k, v in data.items() if k in known})
+    case.case_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    case.hidden_hash = hidden_files_hash(path.parent, case.hidden_files)
+    return case
+
+
+def hidden_files_hash(suite_dir: Path, rels: list[str]) -> str | None:
+    """sha256 over the hidden files, by path; None when the case has none. A missing file
+    hashes as empty, so verify (not this) reports it."""
+    if not rels:
+        return None
+    h = hashlib.sha256()
+    for rel in sorted(rels):
+        p = suite_dir / rel
+        h.update(rel.encode() + b"\0" + (p.read_bytes() if p.is_file() else b"") + b"\0")
+    return h.hexdigest()[:16]
 
 
 def resolve_suite(name: str, root: Path | None = None) -> Path:
@@ -377,7 +397,8 @@ class Bench:
                 rubric_json=json.dumps(grade["rubric"]), rules_json=json.dumps(grade["rules"]),
                 score=score, passed=passed,
                 wall_ms=int(((run["finished_at"] or time.time()) - run["created_at"]) * 1000),
-                cost_usd=self.store.run_cost(run_id, exclude_roles=("grader",)))
+                cost_usd=self.store.run_cost(run_id, exclude_roles=("grader",)),
+                case_hash=case.case_hash, hidden_hash=case.hidden_hash)
         finally:
             if not self.keep:
                 shutil.rmtree(tmp, ignore_errors=True)
