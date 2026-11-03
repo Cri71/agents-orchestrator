@@ -148,6 +148,30 @@ def test_parse_route_config():
         parse_config("route:claude")  # nothing to choose between
 
 
+def test_parse_fanout_live_config():
+    c = parse_config("fanout+live:claude::medium*2,codex::medium*2")
+    assert (c.topology, c.scheduler, len(c.profiles)) == ("fanout", "live", 4)
+    assert parse_config("fanout:claude*2").scheduler is None
+    assert parse_config("fanout+live@high:claude,codex").mode == "high"
+
+
+async def test_fanout_live_is_dispatched_by_the_scheduler(cfg, store, suite, monkeypatch):
+    """fanout+live runs dispatch through the live scheduler; plain fanout in the same bench
+    stays first fit, and each attempt records which it was."""
+    monkeypatch.setenv("FAKE_WRITE", "hello.txt=hi")
+    bench_id = await Bench(store, cfg, CLAUDE, log=lambda _: None).run(
+        suite, [parse_config("fanout:claude,codex"), parse_config("fanout+live:claude,codex")], 1)
+    modes = {}
+    for r in store.bench_results(bench_id):
+        run = store.run(r["run_id"])
+        assert run["topology"] == "fanout"
+        modes[r["config"]] = {json.loads(a["sched_json"])["mode"]
+                              for a in store.attempts(r["run_id"]) if a["role"] == "worker"}
+        assert json.loads(run["config_json"])["scheduler"] == (
+            "live" if r["config"].startswith("fanout+live") else "shadow")
+    assert modes == {"fanout:claude,codex": {"shadow"}, "fanout+live:claude,codex": {"live"}}
+
+
 async def test_route_runs_solo_on_the_predicted_pick(cfg, store, suite):
     """A route run is solo on the mode's pick, and records the pick with every candidate's
     predictions. History comes from before the bench, never from its own runs."""
@@ -173,6 +197,17 @@ async def test_route_runs_solo_on_the_predicted_pick(cfg, store, suite):
     own = Predictor(store, exclude_bench=bench_id).rows
     assert own and all(r["backend"] == "codex" for r in own)
     assert first != bench_id
+
+
+async def test_predictor_learns_only_from_runs_with_the_same_permission_profile(cfg, store, suite):
+    from orch.scheduler import Predictor
+
+    await Bench(store, cfg, CLAUDE, log=lambda _: None).run(suite, [parse_config("solo:codex")], 1)
+    profile = store.conn.execute("SELECT permission_profile FROM runs").fetchone()[0]
+    every = Predictor(store).rows
+    assert every and len(Predictor(store, permission_profile=profile).rows) == len(every)
+    assert Predictor(store, permission_profile="commands" if profile != "commands"
+                     else "edit-sandbox").rows == []
 
 
 @pytest.fixture
