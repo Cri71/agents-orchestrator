@@ -80,7 +80,8 @@ def compute_run_metrics(store: Store, run_id: int, slots: int,
         "reworks": sum(1 for a in workers if a["id"] in accepted and a["rework"]),
         "total_cost": sum(costs) if costs else None,
         "total_tokens": sum((a["input_tokens"] or 0) + (a["output_tokens"] or 0)
-                            + (a["cache_read_tokens"] or 0) + (a["cache_write_tokens"] or 0)
+                            + (0 if a["backend"] == "codex" else
+                               (a["cache_read_tokens"] or 0) + (a["cache_write_tokens"] or 0))
                             for a in attempts),
         "cost_estimated": int(any(a["cost_source"] == "estimated" for a in attempts)),
         "avg_quality": sum(scored) / len(scored) if scored else None,

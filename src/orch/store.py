@@ -8,6 +8,20 @@ import time
 from pathlib import Path
 from typing import Any
 
+
+def in_tokens_sql(alias: str = "") -> str:
+    """Input tokens counted once: Codex reports cached reads and cache writes inside
+    input_tokens, Claude reports them beside it."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}input_tokens + CASE WHEN {p}backend = 'codex' THEN 0 "
+            f"ELSE {p}cache_read_tokens + {p}cache_write_tokens END)")
+
+
+def tokens_sql(alias: str = "") -> str:
+    p = f"{alias}." if alias else ""
+    return f"({in_tokens_sql(alias)} + {p}output_tokens)"
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,14 +157,14 @@ CREATE TABLE IF NOT EXISTS run_metrics (
 
 # one definition of "how good is this profile at this kind of task", read by `orch stats`
 # and later by the scheduler. Recreated on every start (see _migrate).
-TASK_OUTCOMES_VIEW = """
+TASK_OUTCOMES_VIEW = f"""
 CREATE VIEW task_outcomes AS
 SELECT t.id AS task_id, t.run_id, r.mode, r.topology, t.type, t.difficulty, t.depth,
        acc.backend, COALESCE(acc.model_resolved, acc.model) AS model, acc.effort,
        t.status = 'done' AS done,
        COUNT(a.id) AS attempts,
        SUM(a.wall_ms) AS busy_ms,
-       SUM(a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens) AS tokens,
+       SUM({tokens_sql('a')}) AS tokens,
        SUM(a.cost_usd) AS cost,
        SUM(a.cost_usd IS NULL) AS cost_unknown_attempts,
        CASE WHEN t.status = 'done'
@@ -352,10 +366,9 @@ class Store:
     def prediction_rows(self) -> list[sqlite3.Row]:
         """Worker attempts that stored a prediction, for predicted-vs-actual reports."""
         return self.conn.execute(
-            """SELECT a.backend, COALESCE(a.model_resolved, a.model) AS model, a.effort,
+            f"""SELECT a.backend, COALESCE(a.model_resolved, a.model) AS model, a.effort,
                       t.type, a.wall_ms, a.pred_ms,
-                      a.input_tokens + a.output_tokens + a.cache_read_tokens
-                          + a.cache_write_tokens AS tokens, a.pred_tokens,
+                      {tokens_sql('a')} AS tokens, a.pred_tokens,
                       json_extract(a.sched_json, '$.choice') AS would_pick, a.agent,
                       a.pred_source
                FROM attempts a JOIN tasks t ON t.id = a.task_id
@@ -444,8 +457,8 @@ class Store:
     # queries
     def runs(self, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute(
-            """SELECT r.*, COUNT(a.id) AS n_attempts,
-                      COALESCE(SUM(a.input_tokens + a.cache_read_tokens + a.cache_write_tokens), 0) AS in_tok,
+            f"""SELECT r.*, COUNT(a.id) AS n_attempts,
+                      COALESCE(SUM({in_tokens_sql('a')}), 0) AS in_tok,
                       COALESCE(SUM(a.output_tokens), 0) AS out_tok,
                       SUM(a.cost_usd) AS cost
                FROM runs r LEFT JOIN attempts a ON a.run_id = r.id
@@ -477,7 +490,7 @@ class Store:
                        MAX(label) AS label, COUNT(*) AS n,
                        SUM(status = 'ok') AS ok,
                        AVG(wall_ms) AS avg_ms,
-                       SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
+                       SUM({in_tokens_sql()}) AS in_tok,
                        SUM(output_tokens) AS out_tok,
                        SUM(cost_usd) AS cost,
                        AVG(COALESCE(human_score, reviewer_score)) AS avg_score,
@@ -490,9 +503,9 @@ class Store:
 
     def agent_stats(self, run_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
-            """SELECT agent, MAX(label) AS label, COUNT(*) AS n, SUM(status = 'ok') AS ok,
+            f"""SELECT agent, MAX(label) AS label, COUNT(*) AS n, SUM(status = 'ok') AS ok,
                       SUM(wall_ms) AS busy_ms,
-                      SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS in_tok,
+                      SUM({in_tokens_sql()}) AS in_tok,
                       SUM(output_tokens) AS out_tok, SUM(cost_usd) AS cost,
                       AVG(COALESCE(human_score, reviewer_score)) AS avg_score
                FROM attempts WHERE run_id = ? GROUP BY agent ORDER BY agent""",
