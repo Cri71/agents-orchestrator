@@ -4,8 +4,8 @@ difficulty = "hard"
 repo = "https://github.com/Cri71/agent-skills.git"
 commit = "b42a381aaee28f6ed5396459b6ed40c01c7fde7b"
 reference_patch = "reference/skills-tool-pack.patch"   # hand-written; no real fix commit
-# large and parallel: four new tools, each its own new file with its own tests
-prompt = """Add four new offline command-line tools to tools/, each in its own new file, with \
+# large and parallel: ten new tools, each its own new file with its own tests
+prompt = """Add ten new offline command-line tools to tools/, each in its own new file, with \
 tests for each in its own new file tests/test_<tool>.py. Don't change any existing file. Use \
 only the standard library (and PyYAML if needed); no network, no model calls.
 
@@ -68,6 +68,58 @@ scheme such as https: or mailto:, not a #anchor) and, without its #fragment, doe
 relative to the SKILL.md's directory.
    - duplicate-heading: the same heading text (ignoring case) at the same level again; \
 reported at the repeat.
+
+In tools 5-9, "valid records" and "skipped" mean the same as in run_stats.
+
+5. tools/find_runs.py --runs-dir DIR [--model M] [--status S] [--skill-id ID] [--task-id ID] \
+[--since TS] [--until TS]
+   Lists the valid runs that match every given filter: the four fields by equality; \
+--since/--until compare started_at as ISO-8601 timestamps, inclusive, where a timestamp \
+without a zone is UTC. A record whose started_at cannot be parsed never matches when \
+--since or --until is given. An unparseable --since/--until is bad input. JSON keys: runs \
+(matching run ids, sorted), count, skipped. Exit 1 when nothing matches. Human output: one \
+run id per line.
+
+6. tools/eval_summary.py --runs-dir DIR [--evaluator NAME]
+   Reads every DIR/*/evaluations/*.json (the EvaluationRecord fields from \
+tools/evaluation.py); one that is not a valid JSON object is skipped. --evaluator keeps only \
+records with that evaluator_name. JSON keys: evaluations (count kept), skipped, by_status, \
+passed and failed (counts of passed true / false among status "success"), pass_rate (passed \
+/ (passed + failed), null when both are 0), mean_score (mean of the non-null scores of \
+status "success" records, null when none), evaluators (sorted distinct evaluator_name of the \
+kept records). Exit 1 when no evaluations are kept.
+
+7. tools/task_report.py --runs-dir DIR
+   JSON keys: skipped, and tasks: {task_id: {runs, successes (status "success"), \
+latest_status (status of the run with the latest started_at, compared as strings; a tie \
+goes to the greatest run_id), best_score (the highest non-null score among status "success" \
+evaluations of that task's runs, null when none)}}. Exit 1 when there are no tasks or any \
+task's latest_status is not "success".
+
+8. tools/check_hashes.py --runs-dir DIR [--root DIR]
+   For each valid run, compares the sha256 hex digest of the bytes of skill_path and \
+task_path (relative paths resolved against --root, default the current directory) with \
+skill_hash and task_hash. Each file is ok, stale (exists, digest differs) or missing; the \
+run's state is missing if either file is missing, else stale if either is stale, else ok. \
+JSON keys: runs ({run_id: {state, skill, task}}), counts ({ok, stale, missing}), skipped. \
+Exit 1 when any run is not ok. A missing --root is bad input.
+
+9. tools/flaky_tasks.py --runs-dir DIR [--min-runs N]
+   Groups valid runs by (task_id, skill_hash, model). Groups with at least N runs (default \
+2; N < 2 is bad input) count; one of those is flaky when it has both a "success" run and a \
+run with another status. JSON keys: flaky (a list of {task_id, skill_hash, model, runs, \
+successes, run_ids (sorted)}, sorted by task_id, skill_hash, model), groups (how many groups \
+have at least N runs), skipped. Exit 1 when any group is flaky.
+
+10. tools/merge_runs.py --from DIR --into DIR [--dry-run]
+   For each subdirectory of --from with a readable run.json object: when --into has no \
+directory of that name, copy the whole directory (evaluations included; create --into if \
+needed); when it has one whose run.json parses to an equal object, it is a duplicate; \
+otherwise a conflict, left untouched. Subdirectories without a readable run.json are \
+invalid and not copied. --dry-run copies nothing. A missing --from, or --from and --into \
+being the same directory, is bad input. JSON keys (lists sorted by name): copied, \
+duplicates, conflicts, invalid, dry_run. Exit 1 when there are conflicts (the rest is still \
+copied).
 """
 checks = [
   "bash hidden/venv.sh skills requirements.txt python -m pytest -q -p no:cacheprovider tests",
@@ -76,7 +128,7 @@ checks = [
 hidden_files = ["hidden/venv.sh", "hidden/test_skills_tool_pack.py"]
 
 rubric = [
-  "All four tools exist as new files in tools/ with main(argv) -> int and sys.exit(main())",
+  "All ten tools exist as new files in tools/ with main(argv) -> int and sys.exit(main())",
   "Each tool has its own new tests/test_<tool>.py that exercises its behaviour, not only that it runs",
   "Exit codes follow 0 / 1 (negative result) / 2 (bad input), with a one-line error and no traceback",
   "prune_runs never deletes a run with evaluations or one a benchmark lists, and --dry-run deletes nothing",
