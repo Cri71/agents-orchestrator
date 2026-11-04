@@ -1,6 +1,7 @@
 """Hidden check for skills-tool-pack. Copied into the result tree only for grading.
 
-Four new offline tools in tools/: run_stats, diff_runs, prune_runs, validate_skill. Each has
+Ten new offline tools in tools/: run_stats, diff_runs, prune_runs, validate_skill, find_runs,
+eval_summary, task_report, check_hashes, flaky_tasks, merge_runs. Each has
 `main(argv) -> int`, `--json` (exactly one JSON object with `ok`, true exactly on exit 0),
 and exits 0 / 1 (negative result) / 2 (bad input) with no traceback."""
 import json
@@ -281,6 +282,236 @@ def test_validate_skill_missing_sections(skill):
     assert code == 2 and obj["ok"] is False
 
 
+def evaluation(run_dir: Path, eval_id: str, **over) -> None:
+    rec = {"evaluation_id": eval_id, "run_id": run_dir.name, "evaluator_type": "objective",
+           "evaluator_name": "rules", "evaluator_version": "1", "started_at": "x",
+           "finished_at": "x", "latency_ms": 1.0, "status": "success", "passed": True,
+           "score": 1.0, "score_min": 0.0, "score_max": 1.0, "metrics": {}, "reference_id": None,
+           "rubric_id": None, "notes": None, "error_type": None, "error_message": None, **over}
+    (run_dir / "evaluations").mkdir(exist_ok=True)
+    (run_dir / "evaluations" / f"{eval_id}.json").write_text(json.dumps(rec))
+
+
+# find_runs
+
+@pytest.fixture
+def findable(tmp_path):
+    r = tmp_path / "runs"
+    record(r, "r3", model="m1", status="success", started_at="2026-01-03T00:00:00.000Z")
+    record(r, "r1", model="m1", status="failed", started_at="2026-01-01T00:00:00.000Z")
+    record(r, "r2", model="m2", status="success", started_at="2026-01-02T00:00:00.000Z",
+           skill_id="other")
+    record(r, "r4", model="m1", started_at="not a time")
+    (r / "broken").mkdir()
+    (r / "broken" / "run.json").write_text("[1, 2]")
+    return r
+
+
+def test_find_runs_filters(findable):
+    code, obj, err = cli("find_runs", "--runs-dir", str(findable), "--model", "m1")
+    assert code == 0, err
+    assert obj["runs"] == ["r1", "r3", "r4"] and obj["count"] == 3 and obj["skipped"] == 1
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--model", "m1", "--status", "success")
+    assert obj["runs"] == ["r3", "r4"]
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--skill-id", "other")
+    assert obj["runs"] == ["r2"]
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--task-id", "t1")
+    assert obj["count"] == 4
+    assert in_process("find_runs", "--runs-dir", str(findable), "--model", "m2") == 0
+
+
+def test_find_runs_time_window(findable):
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--since", "2026-01-02T00:00:00Z")
+    assert obj["runs"] == ["r2", "r3"]  # inclusive; an unparseable started_at never matches
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--since", "2026-01-01T12:00:00",
+                    "--until", "2026-01-02T00:00:00+00:00")
+    assert obj["runs"] == ["r2"]  # no zone means UTC
+    _, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--since", "2026-01-02T08:00:00+08:00")
+    assert obj["runs"] == ["r2", "r3"]
+
+
+def test_find_runs_no_match_and_bad_input(findable):
+    code, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--model", "zzz")
+    assert code == 1 and obj["runs"] == [] and obj["count"] == 0
+    code, obj, _ = cli("find_runs", "--runs-dir", str(findable), "--since", "yesterday")
+    assert code == 2 and obj["ok"] is False
+    assert cli("find_runs", "--runs-dir", str(findable.parent / "nope"))[0] == 2
+    r = subprocess.run([sys.executable, str(TOOLS / "find_runs.py"), "--runs-dir", str(findable),
+                        "--model", "m1"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout.split() == ["r1", "r3", "r4"]
+
+
+# eval_summary
+
+def test_eval_summary(tmp_path):
+    r = tmp_path / "runs"
+    a, b = record(r, "a"), record(r, "b")
+    evaluation(a, "e1", passed=True, score=0.8)
+    evaluation(a, "e2", passed=False, score=0.2, evaluator_name="judge")
+    evaluation(b, "e3", passed=None, score=None)
+    evaluation(b, "e4", status="failed", passed=True, score=5.0)
+    (b / "evaluations" / "bad.json").write_text("nope")
+    code, obj, err = cli("eval_summary", "--runs-dir", str(r))
+    assert code == 0, err
+    assert obj["evaluations"] == 4 and obj["skipped"] == 1
+    assert obj["by_status"] == {"success": 3, "failed": 1}
+    assert obj["passed"] == 1 and obj["failed"] == 1 and obj["pass_rate"] == pytest.approx(0.5)
+    assert obj["mean_score"] == pytest.approx(0.5)
+    assert obj["evaluators"] == ["judge", "rules"]
+    _, obj, _ = cli("eval_summary", "--runs-dir", str(r), "--evaluator", "judge")
+    assert obj["evaluations"] == 1 and obj["pass_rate"] == pytest.approx(0.0)
+    assert in_process("eval_summary", "--runs-dir", str(r)) == 0
+
+
+def test_eval_summary_empty_and_missing(tmp_path):
+    r = tmp_path / "runs"
+    evaluation(record(r, "a"), "e1", status="failed", passed=None, score=None)
+    code, obj, _ = cli("eval_summary", "--runs-dir", str(r))
+    assert code == 0 and obj["pass_rate"] is None and obj["mean_score"] is None
+    code, obj, _ = cli("eval_summary", "--runs-dir", str(r), "--evaluator", "zzz")
+    assert code == 1 and obj["evaluations"] == 0
+    assert cli("eval_summary", "--runs-dir", str(tmp_path / "nope"))[0] == 2
+
+
+# task_report
+
+def test_task_report(tmp_path):
+    r = tmp_path / "runs"
+    evaluation(record(r, "a1", task_id="A", status="failed", started_at="2026-01-01T00:00:00Z"),
+               "e1", score=0.9, status="failed")
+    evaluation(record(r, "a2", task_id="A", started_at="2026-01-02T00:00:00Z"), "e2", score=0.4)
+    evaluation(r / "a2", "e3", score=0.7)
+    record(r, "b1", task_id="B", started_at="2026-01-02T00:00:00Z")
+    record(r, "b2", task_id="B", status="failed", started_at="2026-01-02T00:00:00Z")
+    code, obj, err = cli("task_report", "--runs-dir", str(r))
+    assert code == 1, err  # B's latest run (tie on started_at -> greatest run_id) failed
+    assert obj["tasks"]["A"] == {"runs": 2, "successes": 1, "latest_status": "success",
+                                 "best_score": pytest.approx(0.7)}
+    assert obj["tasks"]["B"] == {"runs": 2, "successes": 1, "latest_status": "failed",
+                                 "best_score": None}
+    assert obj["skipped"] == 0
+    (r / "b2").rename(r / "b0")
+    (r / "b0" / "run.json").write_text((r / "b0" / "run.json").read_text().replace('"b2"', '"b0"'))
+    assert cli("task_report", "--runs-dir", str(r))[0] == 0
+    assert in_process("task_report", "--runs-dir", str(r)) == 0
+
+
+def test_task_report_empty_and_missing(tmp_path):
+    (tmp_path / "none").mkdir()
+    code, obj, _ = cli("task_report", "--runs-dir", str(tmp_path / "none"))
+    assert code == 1 and obj["tasks"] == {}
+    assert cli("task_report", "--runs-dir", str(tmp_path / "nope"))[0] == 2
+
+
+# check_hashes
+
+def test_check_hashes(tmp_path):
+    import hashlib
+    root = tmp_path / "repo"
+    (root / "skills").mkdir(parents=True)
+    skill, task = root / "skills" / "SKILL.md", root / "task.md"
+    skill.write_text("skill v1\n")
+    task.write_text("task\n")
+    h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    r = tmp_path / "runs"
+    record(r, "ok", skill_path="skills/SKILL.md", skill_hash=h(skill), task_path="task.md",
+           task_hash=h(task))
+    record(r, "abs", skill_path=str(skill), skill_hash=h(skill), task_path=str(task),
+           task_hash=h(task))
+    record(r, "stale", skill_path="skills/SKILL.md", skill_hash="0" * 64, task_path="task.md",
+           task_hash=h(task))
+    record(r, "gone", skill_path="skills/SKILL.md", skill_hash="0" * 64, task_path="nope.md",
+           task_hash=h(task))
+    code, obj, err = cli("check_hashes", "--runs-dir", str(r), "--root", str(root))
+    assert code == 1, err
+    assert obj["runs"]["ok"] == {"state": "ok", "skill": "ok", "task": "ok"}
+    assert obj["runs"]["abs"]["state"] == "ok"
+    assert obj["runs"]["stale"] == {"state": "stale", "skill": "stale", "task": "ok"}
+    assert obj["runs"]["gone"] == {"state": "missing", "skill": "stale", "task": "missing"}
+    assert obj["counts"] == {"ok": 2, "stale": 1, "missing": 1}
+    for name in ("stale", "gone"):
+        __import__("shutil").rmtree(r / name)
+    assert in_process("check_hashes", "--runs-dir", str(r), "--root", str(root)) == 0
+    rr = subprocess.run([sys.executable, str(TOOLS / "check_hashes.py"), "--runs-dir", str(r),
+                         "--json"], cwd=root, capture_output=True, text=True, timeout=60)
+    assert rr.returncode == 0, rr.stdout  # --root defaults to the current directory
+    assert cli("check_hashes", "--runs-dir", str(r), "--root", str(tmp_path / "nope"))[0] == 2
+
+
+# flaky_tasks
+
+def test_flaky_tasks(tmp_path):
+    r = tmp_path / "runs"
+    record(r, "a1", task_id="A", status="success")
+    record(r, "a2", task_id="A", status="failed")
+    record(r, "a3", task_id="A", status="failed", skill_hash="other")
+    record(r, "b1", task_id="B", status="success")
+    record(r, "b2", task_id="B", status="success")
+    record(r, "c1", task_id="C", status="failed", model="m2")
+    record(r, "c2", task_id="C", status="success", model="m3")
+    code, obj, err = cli("flaky_tasks", "--runs-dir", str(r))
+    assert code == 1, err
+    assert obj["flaky"] == [{"task_id": "A", "skill_hash": "sh", "model": "m1", "runs": 2,
+                             "successes": 1, "run_ids": ["a1", "a2"]}]
+    assert obj["groups"] == 2
+    record(r, "a4", task_id="A", status="success")
+    code, obj, _ = cli("flaky_tasks", "--runs-dir", str(r), "--min-runs", "4")
+    assert code == 0 and obj["flaky"] == [] and obj["groups"] == 0
+    assert in_process("flaky_tasks", "--runs-dir", str(r), "--min-runs", "3") == 1
+
+
+def test_flaky_tasks_bad_input(tmp_path):
+    assert cli("flaky_tasks", "--runs-dir", str(tmp_path), "--min-runs", "1")[0] == 2
+    assert cli("flaky_tasks", "--runs-dir", str(tmp_path / "nope"))[0] == 2
+    code, obj, _ = cli("flaky_tasks", "--runs-dir", str(tmp_path))
+    assert code == 0 and obj["flaky"] == [] and obj["groups"] == 0
+
+
+# merge_runs
+
+@pytest.fixture
+def two_dirs(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    evaluation(record(src, "new"), "e1")
+    record(src, "same")
+    record(src, "clash", model="m2")
+    (src / "junk").mkdir()
+    record(dst, "same")
+    record(dst, "clash")
+    return src, dst
+
+
+def test_merge_runs(two_dirs):
+    src, dst = two_dirs
+    code, obj, err = cli("merge_runs", "--from", str(src), "--into", str(dst))
+    assert code == 1, err
+    assert obj["copied"] == ["new"] and obj["duplicates"] == ["same"]
+    assert obj["conflicts"] == ["clash"] and obj["invalid"] == ["junk"] and obj["dry_run"] is False
+    assert (dst / "new" / "evaluations" / "e1.json").is_file()
+    assert json.loads((dst / "clash" / "run.json").read_text())["model"] == "m1"
+    assert not (dst / "junk").exists()
+
+
+def test_merge_runs_dry_run_and_new_target(two_dirs, tmp_path):
+    src, dst = two_dirs
+    code, obj, _ = cli("merge_runs", "--from", str(src), "--into", str(dst), "--dry-run")
+    assert code == 1 and obj["copied"] == ["new"] and obj["dry_run"] is True
+    assert not (dst / "new").exists()
+    fresh = tmp_path / "fresh" / "runs"
+    assert in_process("merge_runs", "--from", str(src), "--into", str(fresh)) == 0
+    assert sorted(p.name for p in fresh.iterdir()) == ["clash", "new", "same"]
+
+
+def test_merge_runs_bad_input(two_dirs, tmp_path):
+    src, dst = two_dirs
+    code, obj, _ = cli("merge_runs", "--from", str(tmp_path / "nope"), "--into", str(dst))
+    assert code == 2 and obj["ok"] is False
+    assert cli("merge_runs", "--from", str(src), "--into", str(src))[0] == 2
+    assert cli("merge_runs", "--from", str(src))[0] == 2
+    assert sorted(p.name for p in dst.iterdir()) == ["clash", "same"]
+
+
 def test_tools_have_tests():
-    for tool in ("run_stats", "diff_runs", "prune_runs", "validate_skill"):
+    for tool in ("run_stats", "diff_runs", "prune_runs", "validate_skill", "find_runs",
+                 "eval_summary", "task_report", "check_hashes", "flaky_tasks", "merge_runs"):
         assert (ROOT / "tests" / f"test_{tool}.py").is_file(), tool
