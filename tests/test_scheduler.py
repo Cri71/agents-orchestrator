@@ -1,6 +1,7 @@
 """Phase 4: predictions from history and the scheduler (shadow and live)."""
 
 import json
+import math
 import time
 
 import pytest
@@ -17,7 +18,7 @@ WEAK = AgentProfile("claude", "weak")
 
 
 def add_history(store, profile, kind, difficulty, n, wall_ms, cost, quality=0.9,
-                fail_first=False, resolved=None):
+                fail_first=False, resolved=None, pred_ms=None):
     """n finished tasks, each with one accepted worker attempt (and a failed one first).
     Under the default permissions, since the predictor learns only from runs like it."""
     run = store.create_run("hist", "/", {}, permission_profile="edit-sandbox")
@@ -31,6 +32,8 @@ def add_history(store, profile, kind, difficulty, n, wall_ms, cost, quality=0.9,
                                 profile.effort)
         store.finish_attempt(a, status="ok", wall_ms=wall_ms, cost_usd=cost, input_tokens=1000,
                              output_tokens=100, model_resolved=resolved)
+        if pred_ms:
+            store.update_attempt(a, pred_ms=pred_ms)
         store.update_task(tid, accepted_attempt_id=a, status="done")
         store.set_reviewer_score(a, quality, None)
 
@@ -158,6 +161,54 @@ def test_budget_forces_cheapest(two_speeds):
     c = sched.choose(tasks["a"], slots(FAST, CHEAP), set(), tasks, time.time(), spent=0.5,
                      max_cost=1.0)
     assert c.slot == "s1" and c.reason.startswith("budget")
+
+
+CODEX = AgentProfile("codex", "cx")
+
+
+def test_speed_is_corrected_from_this_runs_tasks(two_speeds):
+    sched = Scheduler(two_speeds, MODES["medium"], [FAST, CHEAP])
+    task = views(a=[])["a"]
+    assert sched.speed(FAST) == 1.0 and sched.predict(task, FAST).ms == 60_000  # no pred_ms
+    sched.observe(FAST, "code", "medium", 180_000)  # 3x the predicted minute
+    sched.observe(FAST, "code", "medium", 180_000)
+    f = 3 ** (2 / 3)  # two run tasks against a prior of no correction worth one
+    assert sched.speed(FAST) == pytest.approx(f)
+    assert sched.predict(task, FAST).ms == pytest.approx(60_000 * f)
+    assert sched.pred.predict(FAST, "code", "medium").ms == 60_000  # the predictor's own
+    assert sched.predict(task, CHEAP).ms == 600_000  # other profiles are untouched
+    sched.observe(CHEAP, "code", "medium", 1)  # a near-instant attempt is clamped
+    assert sched.speed(CHEAP) == pytest.approx(4 ** -0.5)
+
+
+def test_speed_prior_from_history(store):
+    add_history(store, FAST, "code", "medium", 5, 120_000, 1.0, pred_ms=60_000)
+    pred = Predictor(store)
+    log_prior, n = pred.speed_prior(FAST)
+    assert n == 5 and log_prior == pytest.approx(5 * math.log(2) / 10)  # shrunk, k = 5
+    sched = Scheduler(pred, MODES["medium"], [FAST])
+    assert sched.speed(FAST) == pytest.approx(2 ** 0.5)
+    sched.observe(FAST, "code", "medium", 120_000)  # this run: as predicted (120 s median)
+    assert sched.speed(FAST) == pytest.approx(math.exp(0.5 * math.log(2) / 2))
+
+
+def test_first_wave_measures_every_cli(store):
+    add_history(store, FAST, "code", "medium", 5, 60_000, 0.1)
+    add_history(store, CODEX, "code", "medium", 5, 600_000, 1.0)  # slower and pricier
+    sched = Scheduler(Predictor(store), MODES["medium"], [FAST, CODEX])
+    tasks = views(a=[], b=[], c=[])
+    now = time.time()
+    first = sched.choose(tasks["a"], slots(FAST, CODEX), set(), tasks, now)
+    assert first.slot == "s0"  # nothing started yet: every backend is unseen
+    sched.dispatched(FAST)
+    second = sched.choose(tasks["b"], slots(FAST, CODEX, busy=(0,)), set(), tasks, now)
+    assert second.slot == "s1" and second.reason.startswith("first codex task")
+    sched.dispatched(CODEX)
+    third = sched.choose(tasks["c"], slots(FAST, CODEX), set(), tasks, now)
+    assert third.slot == "s0"
+    # a one-CLI lineup is never forced
+    one = Scheduler(Predictor(store), MODES["medium"], [FAST])
+    assert one.choose(tasks["a"], slots(FAST), set(), tasks, now).reason.startswith("meets")
 
 
 def test_log_error():

@@ -429,15 +429,20 @@ class Supervisor:
         slot = self._budget_gate(task, slot)
         if slot is None:
             return None
-        p = self.sched.predict(views[task.key], slot.profile)
+        # pred_* stay the predictor's own numbers (history compares them with actuals);
+        # the run's speed correction is recorded beside them and used for busy_until
+        p = self.sched.pred.predict(slot.profile, task.planned.type, task.planned.difficulty)
+        speed = self.sched.speed(slot.profile)
         task.sched = {
             "pred_ms": int(p.ms), "pred_tokens": int(p.tokens) if p.tokens else None,
             "pred_cost": p.cost, "pred_quality": p.quality, "pred_source": p.source,
             "rank_ms": choice.rank_ms,
             "slack_ms": choice.slack_ms,
             "sched_json": json.dumps({"mode": "live" if self.live else "shadow",
-                                      "dispatched": slot.name, **choice.sched_json()})}
-        slot.pred_ms = p.ms
+                                      "dispatched": slot.name, "speed": round(speed, 3),
+                                      **choice.sched_json()})}
+        slot.pred_ms = p.ms * speed
+        self.sched.dispatched(slot.profile)
         return slot
 
     @staticmethod
@@ -719,6 +724,9 @@ class Supervisor:
         task.tokens += res.total_tokens
         if res.ok:
             slot.completed += 1
+            if self.sched and res.wall_ms:
+                self.sched.observe(slot.profile, task.planned.type, task.planned.difficulty,
+                                   res.wall_ms)
             task.output = res.text
             self.store.update_task(task.id, accepted_attempt_id=task.ok_attempt_id)
             self._finish_task(task, "done")

@@ -383,6 +383,11 @@ that was used.
 With `--scheduler live`, the scheduler decides who runs what in fanout runs.
 Every time a slot frees up or a task becomes ready it:
 
+0. corrects each profile's predicted durations by how long its tasks actually take: the
+   geometric mean of actual / predicted over its tasks finished in this run, blended
+   with the same ratio over its history (worth one task; itself shrunk toward no
+   correction with weight n / (n + 5)), each ratio clamped to 4× either way. `pred_ms`
+   keeps the predictor's own number and `sched_json.speed` the factor used;
 1. ranks unfinished tasks by their best expected duration (including retries) plus the
    largest rank among the tasks that depend on them, so tasks on or near the critical
    path come first;
@@ -398,6 +403,9 @@ Every time a slot frees up or a task becomes ready it:
    keeps it in reach, but it isn't preferred either, because scores decide among those
    that pass. History narrows the error until a profile that is confidently below the
    target drops out;
+   Until every CLI in a mixed lineup has started a task in this run, an idle slot of a
+   CLI that hasn't takes the task (`first codex task in this run`), so both are measured
+   in the first wave;
 4. may hold a critical-path task back for a busy, better slot that frees up sooner than
    the time the task would lose on an idle one (not in `low` mode);
 5. with `--max-cost`, gives a task the cheapest slot when this attempt plus the cheapest

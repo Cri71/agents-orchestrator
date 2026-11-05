@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import random
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from .predictions import Bundle
@@ -35,6 +35,12 @@ PRIOR_SUCCESS = 0.85
 EFFORT_FACTOR = {"minimal": 0.5, "low": 0.7, "medium": 1.0, "high": 1.4, "xhigh": 1.8,
                  "max": 2.2}
 CRITICAL_SLACK_MS = 1000  # a task with less slack than this is on the critical path
+# speed correction: actual / predicted duration per profile, from this run's finished tasks
+# (each counts 1) blended with the history's ratio (worth SPEED_RUN_K tasks), which is
+# itself shrunk toward no correction with weight n / (n + SPEED_HISTORY_K)
+SPEED_RUN_K = 1.0
+SPEED_HISTORY_K = 5.0
+SPEED_CLAMP = 4.0  # one attempt moves the ratio by at most this factor either way
 # a slot meets the mode's quality target when quality + TARGET_Z * its standard error does
 TARGET_Z = 1.0
 
@@ -123,7 +129,7 @@ class Predictor:
         self.k = k
         self.rows = store.conn.execute(
             f"""SELECT a.backend, a.model, a.model_resolved, a.effort, t.type, t.difficulty,
-                      a.task_id, a.wall_ms, a.cost_usd,
+                      a.task_id, a.wall_ms, a.cost_usd, a.status, a.pred_ms,
                       {tokens_sql('a')} AS tokens,
                       a.id = t.accepted_attempt_id AS accepted,
                       COALESCE(a.human_score, a.reviewer_score) AS quality
@@ -135,6 +141,19 @@ class Predictor:
             (exclude_run, exclude_bench, exclude_bench, permission_profile,
              permission_profile)).fetchall()
         self._cache: dict[tuple, Prediction] = {}
+
+    def speed_prior(self, profile: AgentProfile) -> tuple[float, int]:
+        """(log of the profile's typical actual / predicted duration, attempts behind it):
+        the geometric mean over its finished attempts that recorded a prediction, shrunk
+        toward 0 (no correction) with weight n / (n + SPEED_HISTORY_K)."""
+        key = ("speed", profile)
+        if key in self._cache:
+            return self._cache[key]
+        logs = [_clamped_log(r["wall_ms"] / r["pred_ms"]) for r in self.rows
+                if _matches(r, profile) and r["status"] == "ok" and r["pred_ms"]
+                and r["wall_ms"]]
+        self._cache[key] = (sum(logs) / (len(logs) + SPEED_HISTORY_K), len(logs))
+        return self._cache[key]
 
     def profile_summary(self, profile: AgentProfile) -> tuple[float | None, float | None]:
         """(median cost per attempt, mean quality of accepted attempts) over all types."""
@@ -298,9 +317,30 @@ class Scheduler:
         self.params = params
         self.profiles = list(dict.fromkeys(profiles))
         self.rng = rng or random.Random()
+        self.run_logs: dict[AgentProfile, list[float]] = {}  # log(actual / raw predicted)
+        self.started_backends: set[str] = set()
+
+    def speed(self, profile: AgentProfile) -> float:
+        """How much longer (> 1) or shorter than predicted this profile's tasks take:
+        this run's finished tasks, blended with the history's ratio."""
+        prior, _ = self.pred.speed_prior(profile)
+        logs = self.run_logs.get(profile, [])
+        return math.exp((sum(logs) + SPEED_RUN_K * prior) / (len(logs) + SPEED_RUN_K))
 
     def predict(self, task: TaskView, profile: AgentProfile) -> Prediction:
-        return self.pred.predict(profile, task.type, task.difficulty)
+        p = self.pred.predict(profile, task.type, task.difficulty)
+        f = self.speed(profile)
+        return p if f == 1.0 else replace(p, ms=p.ms * f)
+
+    def observe(self, profile: AgentProfile, kind: str | None, difficulty: str | None,
+                wall_ms: float) -> None:
+        """A worker attempt on `profile` finished ok in `wall_ms`: correct its speed."""
+        raw = self.pred.predict(profile, kind, difficulty).ms
+        if raw > 0 and wall_ms > 0:
+            self.run_logs.setdefault(profile, []).append(_clamped_log(wall_ms / raw))
+
+    def dispatched(self, profile: AgentProfile) -> None:
+        self.started_backends.add(profile.backend)
 
     def best_ms(self, task: TaskView) -> float:
         return min(self.predict(task, p).exp_ms for p in self.profiles)
@@ -389,7 +429,9 @@ class Scheduler:
             value = cost + lam * extend_min
             if task.agent_hint and s.profile.backend == task.agent_hint:
                 value *= 0.95  # the planner's hint is a small bonus, not a rule
-            return {"slot": s.name, "score": value, "exp_ms": p.exp_ms, "exp_cost": p.exp_cost,
+            return {"slot": s.name, "backend": s.profile.backend,
+                    "speed": round(self.speed(s.profile), 3),
+                    "score": value, "exp_ms": p.exp_ms, "exp_cost": p.exp_cost,
                     "quality": p.quality, "quality_se": p.quality_se,
                     "meets": p.meets(self.params["quality_target"]),
                     "extend_min": extend_min, "source": p.source,
@@ -430,8 +472,20 @@ class Scheduler:
                 reason = (f"budget: predicted total ${projected:.2f} > ${max_cost:.2f}, "
                           "cheapest slot")
 
+        # measure every CLI early: until each backend in the lineup has started a task in
+        # this run, an idle slot of an unstarted one takes the task, so its speed is
+        # corrected from this run's tasks before most of the work is assigned
+        unseen = {s.profile.backend for s in slots} - self.started_backends
+        measuring = False
+        if len({s.profile.backend for s in slots}) > 1 and unseen and not reason.startswith("budget"):
+            first = [c for c in ranked if c["backend"] in unseen]
+            if first:
+                ranked = [first[0]] + [c for c in ranked if c is not first[0]]
+                reason, measuring = f"first {first[0]['backend']} task in this run", True
+
         # hold back: wait for a busy, better slot when it frees up sooner than the time lost
-        if critical and self.params.get("hold_back") and untried_busy and not reason.startswith("budget"):
+        if (critical and self.params.get("hold_back") and untried_busy and not measuring
+                and not reason.startswith("budget")):
             lost = ranked[0]["exp_ms"] - best
             for s in untried_busy:
                 p = self.predict(task, s.profile)
@@ -442,7 +496,7 @@ class Scheduler:
                                   ranked[0]["score"], f"hold back for {s.name}", cands)
 
         explored = False
-        if not critical and not reason.startswith("budget"):
+        if not critical and not measuring and not reason.startswith("budget"):
             pick = self._explore(ranked, task, tasks, spent, max_cost)
             if pick is not None:
                 ranked = [pick] + [c for c in ranked if c is not pick]
@@ -481,6 +535,10 @@ class Scheduler:
         """Cheapest conservative attempt cost of every other unstarted task."""
         return sum(min((self.budget_cost(t, p) for p in self.profiles), default=0.0)
                    for t in tasks.values() if t.key != task.key and t.status == "pending")
+
+
+def _clamped_log(ratio: float) -> float:
+    return max(min(math.log(ratio), math.log(SPEED_CLAMP)), -math.log(SPEED_CLAMP))
 
 
 def log_error(actual: float | None, predicted: float | None) -> float | None:
