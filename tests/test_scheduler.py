@@ -279,6 +279,20 @@ async def test_live_scheduler_puts_fast_on_the_critical_path(cfg, store, history
     assert json.loads(run["config_json"])["resolved"]["max_attempts"] == 3
 
 
+async def test_hold_back_counts_a_reserved_slot_as_busy(cfg, store, monkeypatch):
+    """A slot reserved earlier in the same dispatch pass has not started yet. Hold-back
+    must count its whole predicted run, not treat it as free now (runs 110-111)."""
+    cfg.scheduler = "live"
+    add_history(store, FAST, None, None, 5, 60_000, 0.5, quality=0.95)
+    add_history(store, CHEAP, None, None, 5, 100_000, 0.1, quality=0.95)
+    monkeypatch.setenv("FAKE_PLAN", plan(("a", []), ("b", [])))
+    cfg.profiles, cfg.agents = [FAST, CHEAP], 2
+    run_id = await Supervisor(cfg, store).run("x")
+    by_task = {a["task_key"]: a for a in store.attempts(run_id) if a["role"] == "worker"}
+    # waiting 60 s for the fast slot costs more than the 40 s the cheap one loses
+    assert {by_task["a"]["model"], by_task["b"]["model"]} == {"fast", "cheap"}
+
+
 @pytest.mark.parametrize("mode, model", [("low", "cheap"), ("medium", "cheap"), ("high", "fast")])
 async def test_mode_picks_the_solo_profile(cfg, store, history, mode, model, monkeypatch):
     monkeypatch.setenv("FAKE_TAGS", "{}")  # untagged, like the history

@@ -325,8 +325,11 @@ class Supervisor:
                 for k, t in self.tasks.items()}
 
     def _slot_views(self) -> list[SlotView]:
+        # a slot reserved in this dispatch pass has not started yet: it starts now
+        now = time.time()
         return [SlotView(s.name, s.profile, s.status == "idle",
-                         (s.started + s.pred_ms / 1000) if s.started and s.pred_ms else None)
+                         ((s.started or now) + s.pred_ms / 1000)
+                         if s.status != "idle" and s.pred_ms else None)
                 for s in self.slots]
 
     # budget (--max-cost)
