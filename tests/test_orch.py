@@ -21,6 +21,17 @@ def test_parse_plan_fenced_and_deps():
     assert tasks[1].agent == "codex"
 
 
+def test_parse_plan_appends_clarifications_to_every_task():
+    text = json.dumps({"clarifications": ["--dry-run reports the same lists", " "],
+                       "tasks": [{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y"}]})
+    tasks = parse_plan(text, 10)
+    for t, p in zip(tasks, "xy"):
+        assert t.prompt == p + "\n\nClarifications of the goal (for every task):\n" \
+                               "- --dry-run reports the same lists"
+    plain = parse_plan(json.dumps({"clarifications": [], "tasks": [{"prompt": "x"}]}), 10)
+    assert plain[0].prompt == "x"
+
+
 def test_parse_plan_rejects_cycles():
     text = json.dumps({"tasks": [{"id": "a", "prompt": "x", "depends_on": ["b"]},
                                  {"id": "b", "prompt": "y", "depends_on": ["a"]}]})

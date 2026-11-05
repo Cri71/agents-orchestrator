@@ -217,6 +217,10 @@ def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:
     raw = data.get("tasks") if isinstance(data, dict) else data
     if not isinstance(raw, list) or not raw:
         raise ValueError("plan has no tasks")
+    notes = data.get("clarifications") if isinstance(data, dict) else None
+    notes = [str(n).strip() for n in notes if str(n).strip()] if isinstance(notes, list) else []
+    suffix = ("\n\nClarifications of the goal (for every task):\n"
+              + "\n".join(f"- {n}" for n in notes)) if notes else ""
     tasks: list[PlannedTask] = []
     seen: set[str] = set()
     for i, item in enumerate(raw[:max_tasks], 1):
@@ -231,7 +235,7 @@ def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:
         tasks.append(PlannedTask(
             key=key,
             title=str(item.get("title") or key)[:120],
-            prompt=str(item["prompt"]),
+            prompt=str(item["prompt"]) + suffix,
             depends_on=[str(d) for d in item.get("depends_on") or []],
             agent=agent if agent in BACKENDS else None,
             type=normalize_type(item.get("type")),
