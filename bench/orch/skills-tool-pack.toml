@@ -49,7 +49,8 @@ non-empty or output_changed is true.
 except the N with the latest started_at; with --status, runs with that status. A candidate \
 is protected, never deleted, when it has any evaluations/*.json or its run_id is in the \
 run_ids of any *.json benchmark file in --benchmarks. Deleting removes the whole run \
-directory; --dry-run deletes nothing. A missing directory or a benchmark file that is not \
+directory; --dry-run deletes nothing but reports the same lists a real run would (deleted \
+lists what would be deleted). A missing directory or a benchmark file that is not \
 valid JSON is bad input, and nothing is deleted. Directories without a readable run.json \
 are never touched. JSON keys (lists sorted by run id): deleted, protected, kept (valid runs \
 not deleted), skipped (directories without a readable run.json), dry_run. Exit 0 whenever \
@@ -116,7 +117,8 @@ have at least N runs), skipped. Exit 1 when any group is flaky.
 directory of that name, copy the whole directory (evaluations included; create --into if \
 needed); when it has one whose run.json parses to an equal object, it is a duplicate; \
 otherwise a conflict, left untouched. Subdirectories without a readable run.json are \
-invalid and not copied. --dry-run copies nothing. A missing --from, or --from and --into \
+invalid and not copied. --dry-run copies nothing but reports the same lists a real run would \
+(copied lists what would be copied). A missing --from, or --from and --into \
 being the same directory, is bad input. JSON keys (lists sorted by name): copied, \
 duplicates, conflicts, invalid, dry_run. Exit 1 when there are conflicts (the rest is still \
 copied).
