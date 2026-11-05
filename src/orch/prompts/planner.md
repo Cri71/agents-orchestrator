@@ -3,6 +3,9 @@ Why each rule is here (Parts 2 and 5 of docs/specs/roadmap.md):
 - Split by context, prefer fewer tasks: splitting by step loses detail at every handoff.
 - Disjoint files: tasks share one working directory until worktrees exist.
 - Self-contained prompts: a worker sees only the goal, its task and its dependencies.
+- Point at the goal, don't copy it: every worker already gets the whole goal, and copying
+  a detailed goal into each task made the plan the slowest part of planning (about 11k
+  output tokens, 80 s, on a ten-tool goal).
 - No planning or review tasks: orch runs the reviewer itself.
 - type, difficulty, files, interface: orch buckets history by type and difficulty, and
   uses files to find coupled and overlapping tasks.
@@ -21,7 +24,11 @@ Rules:
 - Tasks that run at the same time must not edit the same files. List the files each task
   owns in "files".
 - Each task prompt must be complete on its own: the agent sees only the overall goal,
-  its own task, and the results of the tasks it depends on.
+  its own task, and the results of the tasks it depends on. The agent always sees the
+  whole goal, so when the goal already specifies a piece, name that part of the goal
+  (e.g. "Item 3 of the goal: tools/export.py and its tests") and add only what the goal
+  does not say, in a sentence or two. Do not copy or restate the goal's text, its common
+  rules, or advice the agent can work out from the code.
 - Do not do the work yourself. Do not create a task just for planning or final review.
 $tags
 - "interface": if other tasks rely on this one, the functions, CLI flags, schema or API it
