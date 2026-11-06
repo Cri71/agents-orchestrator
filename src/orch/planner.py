@@ -21,6 +21,8 @@ class PlannedTask:
     agent: str | None = None  # preferred backend, or None for any
     type: str | None = None  # see TASK_TYPES
     difficulty: str | None = None  # easy | medium | hard
+    size: str | None = None  # expected change size, see SIZES
+    tags_source: str | None = None  # planner | tagger: who set type, difficulty and size
     files: list[str] = field(default_factory=list)  # files the task owns
     interface: str = ""  # what other tasks may rely on
     depth: int = 1  # tasks on the longest dependency chain ending here, roots are 1
@@ -43,22 +45,27 @@ def shared_files(a: list[str], b: list[str]) -> set[str]:
     return {f for f in common
             if f and not any(fnmatch.fnmatch(Path(f).name, pat) for pat in IGNORED_FILES)}
 DIFFICULTIES = ("easy", "medium", "hard")
+# expected change size: lines added plus removed, tests included (the rubric in _tags.md),
+# with each size's upper bound; the actual size is attempts.lines_added + lines_removed
+SIZE_MAX_LINES = {"xs": 10, "s": 50, "m": 200, "l": 500, "xl": None}
+SIZES = tuple(SIZE_MAX_LINES)
 
 
 def tagger_prompt(goal: str) -> str:
     return render("tagger", goal=goal, tags=body("_tags").strip())
 
 
-def parse_tags(text: str) -> tuple[str | None, str | None]:
-    """(type, difficulty) from the tagger's reply. An unknown type becomes 'other';
-    an unusable reply gives (None, None)."""
+def parse_tags(text: str) -> tuple[str | None, str | None, str | None]:
+    """(type, difficulty, size) from the tagger's reply. An unknown type becomes 'other';
+    an unknown difficulty or size is None; an unusable reply gives (None, None, None)."""
     try:
         data = _extract_json(text)
     except ValueError:
-        return None, None
+        return None, None, None
     if not isinstance(data, dict):
-        return None, None
-    return normalize_type(data.get("type")), normalize_difficulty(data.get("difficulty"))
+        return None, None, None
+    return (normalize_type(data.get("type")), normalize_difficulty(data.get("difficulty")),
+            normalize_size(data.get("size")))
 
 
 def normalize_type(value) -> str | None:
@@ -71,6 +78,22 @@ def normalize_type(value) -> str | None:
 def normalize_difficulty(value) -> str | None:
     value = str(value or "").strip().lower()
     return value if value in DIFFICULTIES else None
+
+
+def normalize_size(value) -> str | None:
+    value = str(value or "").strip().lower()
+    return value if value in SIZES else None
+
+
+def combined_size(sizes: list[str | None]) -> str | None:
+    """The size of tasks done as one: their upper bounds added up. None if any part is
+    untagged, so a merge never guesses."""
+    if not sizes or None in sizes:
+        return None
+    if "xl" in sizes:
+        return "xl"
+    total = sum(SIZE_MAX_LINES[s] for s in sizes)
+    return next(s for s, top in SIZE_MAX_LINES.items() if top is None or total <= top)
 
 
 def planner_prompt(goal: str, max_tasks: int, agents: int, backends: list[str]) -> str:
@@ -236,6 +259,7 @@ def parse_plan(text: str, max_tasks: int) -> list[PlannedTask]:
             agent=agent if agent in BACKENDS else None,
             type=normalize_type(item.get("type")),
             difficulty=normalize_difficulty(item.get("difficulty")),
+            size=normalize_size(item.get("size")), tags_source="planner",
             files=[str(f) for f in files] if isinstance(files, list) else [],
             interface=str(item.get("interface") or ""),
         ))

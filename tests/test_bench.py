@@ -33,9 +33,12 @@ def make_repo(path: Path) -> str:
 
 
 def test_parse_tags():
-    assert parse_tags('{"type": "fix", "difficulty": "HARD"}') == ("fix", "hard")
-    assert parse_tags('{"type": "poetry", "difficulty": "trivial"}') == ("other", None)
-    assert parse_tags("no json") == (None, None)
+    assert parse_tags('{"type": "fix", "difficulty": "HARD", "size": " M "}') == ("fix", "hard", "m")
+    assert parse_tags('{"type": "poetry", "difficulty": "trivial", "size": "huge"}') \
+        == ("other", None, None)
+    assert parse_tags('{"type": "fix", "difficulty": "easy"}') == ("fix", "easy", None)
+    assert parse_tags('{"type": "fix", "difficulty": "easy", "size": 3}') == ("fix", "easy", None)
+    assert parse_tags("no json") == (None, None, None)
 
 
 async def test_solo_run_is_one_tagged_task_on_one_slot(cfg, store, tmp_path, monkeypatch):
@@ -258,6 +261,7 @@ async def test_bench_end_to_end(cfg, store, suite, monkeypatch):
     assert roles[-1] == "grader"
     bench = store.bench("suite")
     assert bench["id"] == bench_id and bench["repeats"] == 2 and bench["prompts_hash"]
+    assert bench["cohort"] == "post-round-d"
     assert json.loads(bench["configs_json"]) == ["solo:claude", "fanout:claude*2"]
     rep = summarize(rows, {c.id: c for c in load_suite(suite)},
                     {x["run_id"]: set() for x in rows})

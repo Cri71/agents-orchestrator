@@ -7,8 +7,8 @@ Why each rule is here (Parts 2 and 5 of docs/specs/roadmap.md):
   a detailed goal into each task made the plan the slowest part of planning (about 11k
   output tokens, 80 s, on a ten-tool goal).
 - No planning or review tasks: orch runs the reviewer itself.
-- type, difficulty, files, interface: orch buckets history by type and difficulty, and
-  uses files to find coupled and overlapping tasks.
+- type, difficulty, size, files, interface: orch buckets history by type and difficulty,
+  records size for training, and uses files to find coupled and overlapping tasks.
 - The JSON shape is the output contract parsed by planner.parse_plan.
 -->
 You are the planner of a team of up to $agents coding agents that work in parallel
@@ -37,7 +37,7 @@ $tags
 
 Reply with JSON only, no prose, in exactly this shape:
 {"tasks": [{"id": "t1", "title": "short title", "prompt": "full instructions",
-  "depends_on": [], "agent": "claude", "type": "code", "difficulty": "medium",
+  "depends_on": [], "agent": "claude", "type": "code", "difficulty": "medium", "size": "s",
   "files": ["src/app.py"], "interface": ""}]}
 
 User goal:

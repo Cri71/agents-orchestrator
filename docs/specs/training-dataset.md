@@ -111,8 +111,9 @@ attempts get a queue wait (mean 39 s, max 220 s); 278 get `files_changed_n`; 24 
 become `through-round-d`.
 
 `size` (planner prompt, PR 2) is the expected size of the change, independent of how
-hard it is to get right: `xs` ≤ ~10 changed lines, `s` ≤ ~50, `m` ≤ ~200, `l` ≤ ~800,
-`xl` above. `lines_added + lines_removed` and `files_changed_n` are the actual size per
+hard it is to get right, in lines added plus removed with tests and docs: `xs` < 10,
+`s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merges from several gets their
+upper bounds summed (`s` + `s` → `m`); an invalid or missing size is NULL. `lines_added + lines_removed` and `files_changed_n` are the actual size per
 attempt (from the attempt's diff), so the labels can be checked.
 
 `pred_source` keeps its four values (`hardcoded`/`bundled` = prior, `local` = history,
@@ -133,8 +134,8 @@ worker attempts; `span_ms` (first start to accepted finish); `attempts`, `retrie
 
 The planner prompt change in PR 2 changes `prompts_hash`, so benches after it are not
 directly comparable with reportD. PR 2 makes `orch bench` write
-`cohort = 'post-round-d'`, and `orch bench report` shows the cohort and warns when one
-report mixes cohorts.
+`cohort = 'post-round-d'`, and `orch bench report` shows it in its title (a report covers
+one bench, so it never mixes cohorts; comparisons across benches should group by it).
 
 ## Export (format 7, PR 3)
 

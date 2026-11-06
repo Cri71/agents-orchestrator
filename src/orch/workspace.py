@@ -18,6 +18,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import gitutil
 from .gitutil import git
 
 ORCH_IDENTITY = ["-c", "user.name=orch", "-c", "user.email=orch@localhost"]
@@ -51,6 +52,7 @@ class Workspace:
         self.dir = root / ".orch" / "worktrees" / str(run_id)
         self.branch = f"orch/run-{run_id}/integration"
         self.integration = self.dir / "integration"
+        self._starts: dict[Path, str] = {}  # attempt worktree -> the commit it started from
         self._task_branches: set[str] = set()
 
     # setup and teardown
@@ -94,7 +96,15 @@ class Workspace:
         branch = self.task_branch(key)
         self._task_branches.add(branch)
         git(self.root, "worktree", "add", "-q", "-B", branch, str(path), self.branch)
+        self._starts[path] = git(path, "rev-parse", "HEAD").strip()
         return path
+
+    def attempt_size(self, worktree: Path) -> tuple[int, int, int]:
+        """(lines added, lines removed, files changed) by the attempt since its worktree was
+        made: committed, staged, unstaged and untracked (not ignored) changes, lockfiles
+        and other generated files left out (gitutil.diff_size)."""
+        git(worktree, "add", "-A")
+        return gitutil.diff_size(worktree, "--cached", self._starts[worktree])
 
     def commit(self, worktree: Path, message: str) -> list[str]:
         """Commit everything the attempt changed; returns the changed paths."""

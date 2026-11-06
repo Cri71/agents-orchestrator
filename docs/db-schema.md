@@ -32,8 +32,9 @@ of a fresh database is missing from this file.
 | 1 | the schema at main `70cf96b`: `SCHEMA` plus `Store._ADDED_COLUMNS` (frozen) | score split, `permission_profile`, bench hidden checks copied into `checks` |
 | 2 | `tasks.size`, `tasks.tags_source`; attempts `pred_success`, `pred_quality_se`, `pred_n`, `pred_w`, `queue_wait_ms`, `lines_added`, `lines_removed`, `files_changed_n`; run_metrics `queue_wait_mean_ms`, `queue_wait_max_ms`; runs `human_score`, `human_note`, `human_rated_at`; `benches.cohort`; index `idx_tasks_size` | `tags_source` from the run's topology for tagged tasks; `queue_wait_ms` from `started_at − ready_at` for worker attempts; `files_changed_n` from `files_changed`; the run_metrics queue aggregates from those; `cohort = 'through-round-d'` for every existing bench. The v2 prediction, diff-line and rating columns stay NULL for old rows |
 
-In v2 the new columns exist but orch does not write them yet. They get filled by later
-PRs (see [specs/training-dataset.md](specs/training-dataset.md)).
+Written since v2 was added: `size`, `tags_source`, `lines_added`, `lines_removed`,
+`files_changed_n` and `cohort`. The prediction columns, queue wait and run rating are
+filled by later PRs (see [specs/training-dataset.md](specs/training-dataset.md)).
 
 ## Tables
 
@@ -83,8 +84,8 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | `started_at`, `finished_at` | 1 | |
 | `type` | 1 | planner/tagger tag: code, fix, refactor, test, docs, ... |
 | `difficulty` | 1 | `easy`, `medium`, `hard` |
-| `size` | 2 | planner-assigned size of the change: `xs`, `s`, `m`, `l`, `xl` |
-| `tags_source` | 2 | who set type/difficulty/size: `planner` (fanout) or `tagger` (solo) |
+| `size` | 2 | expected size of the change, from the planner or tagger: lines added plus removed, tests and docs included, `xs` < 10, `s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merged from several gets their upper bounds summed; NULL when any part, or the reply, has no valid size. Not used by the scheduler |
+| `tags_source` | 2 | who set type/difficulty/size: `planner` (also when `auto` collapsed the plan to solo) or `tagger` (solo); NULL when the task has none of the three |
 | `accepted_attempt_id` | 1 | the attempt whose result the task kept |
 | `files` | 1 | JSON list of planned files. Local only (exported as a count) |
 | `interface` | 1 | Local only |
@@ -126,6 +127,14 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | `files_changed` | 1 | JSON paths. Local only (exported as a count) |
 | `files_changed_n` | 2 | files the attempt's diff changed |
 | `lines_added`, `lines_removed` | 2 | lines in the attempt's diff |
+
+The three diff columns are measured when a worker attempt ends, failed ones included,
+against the commit its worktree started from: the agent's own commits, staged, unstaged
+and untracked files, minus `.gitignore`d files, lockfiles and Python bytecode
+(`gitutil.GENERATED_FILES`). A
+binary file counts as a file with no lines. Worktree mode only; NULL in a shared
+directory, where a diff can't be told apart by attempt. Unlike `files_changed`, which
+lists what orch committed, `files_changed_n` also sees the agent's own commits.
 | `merge_status` | 1 | how the attempt's branch merged |
 | `pred_ms`, `pred_tokens`, `pred_cost`, `pred_quality` | 1 | the predictor's numbers at this attempt's dispatch (retries too) |
 | `pred_source` | 1 | `hardcoded`, `bundled` (prior), `local` (history), `blended` |
@@ -181,7 +190,7 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | `id`, `suite` | 1 | |
 | `orch_commit`, `prompts_hash`, `grader_profile` | 1 | |
 | `configs_json`, `repeats`, `created_at` | 1 | |
-| `cohort` | 2 | benches that can be compared directly. `through-round-d`: every bench before the planner's size tag changed the prompts |
+| `cohort` | 2 | benches that can be compared directly. `through-round-d`: every bench before the planner's size tag changed the prompts; `post-round-d`: written by `orch bench` since (`bench.BENCH_COHORT`) |
 
 ### `bench_results`
 

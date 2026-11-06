@@ -156,7 +156,11 @@ class Supervisor:
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
-                                             difficulty=t.difficulty, files=json.dumps(t.files),
+                                             difficulty=t.difficulty, size=t.size,
+                                             # NULL when the task carries no tag at all
+                                             tags_source=t.tags_source
+                                             if (t.type or t.difficulty or t.size) else None,
+                                             files=json.dumps(t.files),
                                              interface=t.interface, depth=t.depth,
                                              merged_from=json.dumps(t.merged_from)
                                              if t.merged_from else None)
@@ -467,14 +471,14 @@ class Supervisor:
                      f"agents; they start from {self.base_commit[:8]}")
 
     async def _tag_solo(self) -> list[PlannedTask]:
-        """Solo: no split, one cheap call so the task gets a type and difficulty."""
+        """Solo: no split, one cheap call so the task gets a type, difficulty and size."""
         res = await self._attempt("planner", self.special, tagger_prompt(self.goal), None)
-        kind, difficulty = parse_tags(res.text) if res.ok else (None, None)
+        kind, difficulty, size = parse_tags(res.text) if res.ok else (None, None, None)
         if not res.ok:
             self.log(f"tagger failed: {res.error}")
-        self.log(f"solo task tagged {kind or '?'} / {difficulty or '?'}")
+        self.log(f"solo task tagged {kind or '?'} / {difficulty or '?'} / {size or '?'}")
         return [PlannedTask(key="t1", title="Whole goal", prompt=self.goal, type=kind,
-                            difficulty=difficulty)]
+                            difficulty=difficulty, size=size, tags_source="tagger")]
 
     # reviewer
     async def _review(self) -> str:
@@ -677,8 +681,10 @@ class Supervisor:
         # a clean worktree for every attempt, from the integration branch
         wt = self.ws.new_attempt(task.key, task.attempts) if self.ws else None
         cwd = self.ws.cwd_in(wt) if wt else self.cfg.cwd
+        attempt_id = None
         try:
             res = await self._attempt("worker", slot, prompt, task, cwd=cwd, worktree=wt)
+            attempt_id = slot.attempt_id
             if res.ok:
                 _, result = split_result(res.text)
                 task.result = result
@@ -692,8 +698,21 @@ class Supervisor:
                 res = self._merge(task, slot.attempt_id, wt, res)
         finally:
             if wt:
+                if attempt_id is not None:
+                    self._record_size(attempt_id, wt)
                 self.ws.release(wt)
         return res
+
+    def _record_size(self, attempt_id: int, wt: Path) -> None:
+        """The attempt's actual size, from its worktree: only worktree mode has a diff
+        that belongs to one attempt."""
+        try:
+            added, removed, files = self.ws.attempt_size(wt)
+        except RuntimeError as e:  # e.g. the agent broke its worktree
+            self.log(f"attempt #{attempt_id}: no diff size ({e})")
+            return
+        self.store.update_attempt(attempt_id, lines_added=added, lines_removed=removed,
+                                  files_changed_n=files)
 
     def _merge(self, task: TaskState, attempt_id: int, wt: Path, res: AgentResult) -> AgentResult:
         """Commit the attempt and merge it into the integration branch. Only a merged
