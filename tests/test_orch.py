@@ -265,7 +265,7 @@ async def test_every_cli_gets_the_same_worker_prompt_in_edit_mode(cfg, store, mo
     assert store.run(run_id)["permission_profile"] == "edit-sandbox"
 
 
-def test_old_database_is_migrated(tmp_path):
+def test_old_database_gets_columns_and_permission_profile(tmp_path):
     import sqlite3
 
     db = tmp_path / "old.db"
@@ -286,19 +286,6 @@ def test_old_database_is_migrated(tmp_path):
     # earlier edit runs gave only Codex a shell
     assert [r[0] for r in s.conn.execute("SELECT permission_profile FROM runs ORDER BY id")] \
         == ["edit-asymmetric", "commands", None]
-    s.close()
-def test_old_database_is_migrated(tmp_path):
-    import sqlite3
-
-    db = tmp_path / "old.db"
-    conn = sqlite3.connect(db)
-    conn.execute("CREATE TABLE attempts (id INTEGER PRIMARY KEY, run_id INTEGER, task_id INTEGER,"
-                 " role TEXT, agent TEXT, backend TEXT, status TEXT, started_at REAL)")
-    conn.commit()
-    conn.close()
-    s = Store(db)
-    cols = {r["name"] for r in s.conn.execute("PRAGMA table_info(attempts)")}
-    assert "permission_denials" in cols
     s.close()
 
 
