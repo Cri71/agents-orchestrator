@@ -548,19 +548,23 @@ async def test_hidden_checks_are_the_exported_label(cfg, store, suite, monkeypat
 
 
 def test_old_bench_results_are_backfilled_as_labels(tmp_path):
-    from orch.store import Store
+    import sqlite3
 
-    s = Store(tmp_path / "o.db")
-    run = s.create_run("g", "/", {})
-    bench_id = s.conn.execute("INSERT INTO benches (suite, created_at) VALUES ('s', 0)").lastrowid
-    s.conn.execute(
+    from orch.store import SCHEMA, Store
+
+    conn = sqlite3.connect(tmp_path / "o.db")  # unversioned: from before schema versions
+    conn.executescript(SCHEMA)
+    run = conn.execute("INSERT INTO runs (prompt, status, created_at) VALUES ('g', 'done', 0)"
+                       ).lastrowid
+    bench_id = conn.execute("INSERT INTO benches (suite, created_at) VALUES ('s', 0)").lastrowid
+    conn.execute(
         "INSERT INTO bench_results (bench_id, suite, case_id, config, repeat_no, run_id, "
         "checks_json, created_at) VALUES (?, 's', 'c', 'solo', 1, ?, ?, 0)",
         (bench_id, run, json.dumps([{"command": "pytest hidden/t.py", "kind": "test",
                                      "exit_code": 1, "passed": False, "wall_ms": 5,
                                      "output_tail": "x"}])))
-    s.conn.commit()
-    s.close()
+    conn.commit()
+    conn.close()
     for _ in range(2):  # once only
         s = Store(tmp_path / "o.db")
         assert [(c["kind"], c["passed"], c["attempt_id"]) for c in s.checks(run)] == \

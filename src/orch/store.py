@@ -183,24 +183,172 @@ LEFT JOIN attempts acc ON acc.id = COALESCE(
 GROUP BY t.id
 """
 
+# one row per task: the first dispatch's prediction next to what the task actually took.
+# Every attempt's own prediction stays on attempts (pred_*), retries included.
+TASK_ROWS_VIEW = f"""
+CREATE VIEW task_rows AS
+SELECT t.id AS task_id, t.run_id, t.type, t.difficulty, t.size, t.tags_source, t.depth,
+       t.on_critical_path,
+       acc.backend, COALESCE(acc.model_resolved, acc.model) AS model, acc.effort,
+       first.pred_ms AS first_pred_ms, first.pred_tokens AS first_pred_tokens,
+       first.pred_cost AS first_pred_cost, first.pred_success AS first_pred_success,
+       first.pred_source AS first_pred_source,
+       first.queue_wait_ms,
+       (SELECT SUM(a.wall_ms) FROM attempts a
+        WHERE a.task_id = t.id AND a.role = 'worker') AS busy_ms,
+       (SELECT SUM({tokens_sql('a')}) FROM attempts a
+        WHERE a.task_id = t.id AND a.role = 'worker') AS tokens,
+       (SELECT SUM(a.cost_usd) FROM attempts a
+        WHERE a.task_id = t.id AND a.role = 'worker') AS cost,
+       (SELECT SUM(a.cost_usd IS NULL) FROM attempts a
+        WHERE a.task_id = t.id AND a.role = 'worker') AS cost_unknown_attempts,
+       CASE WHEN t.status = 'done' THEN CAST(ROUND((acc.finished_at - first.started_at) * 1000)
+                                             AS INTEGER) END AS span_ms,
+       (SELECT COUNT(*) FROM attempts a WHERE a.task_id = t.id AND a.role = 'worker') AS attempts,
+       MAX((SELECT COUNT(*) FROM attempts a
+            WHERE a.task_id = t.id AND a.role = 'worker') - 1, 0) AS retries,
+       acc.rework, t.status = 'done' AS done, acc.excluded_reason IS NOT NULL AS excluded,
+       acc.lines_added, acc.lines_removed, acc.files_changed_n,
+       (SELECT COUNT(*) FROM checks c WHERE c.attempt_id = acc.id) AS checks_run,
+       (SELECT MIN(c.passed) FROM checks c WHERE c.attempt_id = acc.id) AS checks_passed,
+       acc.reviewer_score, acc.human_score
+FROM tasks t
+LEFT JOIN attempts first ON first.id = (
+    SELECT id FROM attempts WHERE task_id = t.id AND role = 'worker' ORDER BY id LIMIT 1)
+LEFT JOIN attempts acc ON acc.id = COALESCE(
+    t.accepted_attempt_id,
+    (SELECT id FROM attempts WHERE task_id = t.id AND role = 'worker' ORDER BY id DESC LIMIT 1))
+"""
+
+VIEWS = {"task_outcomes": TASK_OUTCOMES_VIEW, "task_rows": TASK_ROWS_VIEW}
+
+# The DB schema version (PRAGMA user_version), a contract: docs/db-schema.md. v1 is the
+# schema before versioning (Store._migrate). Each later step only adds tables, columns,
+# indexes or backfills, runs once in one transaction, and is listed in docs/db-schema.md.
+SCHEMA_VERSION = 2
+
+_V2 = (
+    # planner-assigned size of the change, and who assigned type/difficulty/size
+    "ALTER TABLE tasks ADD COLUMN size TEXT",
+    "ALTER TABLE tasks ADD COLUMN tags_source TEXT",
+    # the rest of each attempt's dispatch-time prediction
+    "ALTER TABLE attempts ADD COLUMN pred_success REAL",
+    "ALTER TABLE attempts ADD COLUMN pred_quality_se REAL",
+    "ALTER TABLE attempts ADD COLUMN pred_n INTEGER",
+    "ALTER TABLE attempts ADD COLUMN pred_w REAL",
+    # ready (dependencies done, or the previous try failed) to started
+    "ALTER TABLE attempts ADD COLUMN queue_wait_ms INTEGER",
+    # actual size of the attempt's diff
+    "ALTER TABLE attempts ADD COLUMN lines_added INTEGER",
+    "ALTER TABLE attempts ADD COLUMN lines_removed INTEGER",
+    "ALTER TABLE attempts ADD COLUMN files_changed_n INTEGER",
+    "ALTER TABLE run_metrics ADD COLUMN queue_wait_mean_ms INTEGER",
+    "ALTER TABLE run_metrics ADD COLUMN queue_wait_max_ms INTEGER",
+    # your rating of the whole run's result (`orch rate` rates attempts)
+    "ALTER TABLE runs ADD COLUMN human_score REAL",
+    "ALTER TABLE runs ADD COLUMN human_note TEXT",
+    "ALTER TABLE runs ADD COLUMN human_rated_at REAL",
+    # which comparable group of benches this one belongs to
+    "ALTER TABLE benches ADD COLUMN cohort TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_size ON tasks(type, size)",
+    # backfills from what v1 recorded
+    """UPDATE tasks SET tags_source = (
+           SELECT CASE r.topology WHEN 'solo' THEN 'tagger' WHEN 'fanout' THEN 'planner' END
+           FROM runs r WHERE r.id = tasks.run_id)
+       WHERE type IS NOT NULL OR difficulty IS NOT NULL""",
+    """UPDATE attempts SET queue_wait_ms = MAX(CAST(ROUND((started_at - ready_at) * 1000)
+                                                    AS INTEGER), 0)
+       WHERE role = 'worker' AND ready_at IS NOT NULL""",
+    """UPDATE attempts SET files_changed_n = json_array_length(files_changed)
+       WHERE json_valid(files_changed) AND json_type(files_changed) = 'array'""",
+    """UPDATE run_metrics SET
+           queue_wait_mean_ms = (SELECT CAST(ROUND(AVG(a.queue_wait_ms)) AS INTEGER)
+                                 FROM attempts a WHERE a.run_id = run_metrics.run_id
+                                 AND a.role = 'worker'),
+           queue_wait_max_ms = (SELECT MAX(a.queue_wait_ms) FROM attempts a
+                                WHERE a.run_id = run_metrics.run_id AND a.role = 'worker')""",
+    "UPDATE benches SET cohort = 'through-round-d'",
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2),)
+
 
 def _check_score(score: float) -> None:
     if not 0 <= score <= 1:
         raise ValueError("score must be between 0 and 1")
 
 
+class SchemaTooNew(RuntimeError):
+    """The database was written by a newer orch than this one."""
+
+
 class Store:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, read_only_if_newer: bool = False):
+        """Opens the database and migrates it to SCHEMA_VERSION (docs/db-schema.md),
+        backing up an existing file first. A database newer than this orch raises
+        SchemaTooNew, or with `read_only_if_newer` is opened read-only, unmigrated."""
         path = Path(path)
-        if str(path) != ":memory:":
+        memory = str(path) == ":memory:"
+        if not memory:
             path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
+        self.read_only = False
+        version = self.schema_version()
+        if version > SCHEMA_VERSION:
+            self.conn.close()
+            if not read_only_if_newer:
+                raise SchemaTooNew(f"{path} has schema version {version}; this orch "
+                                   f"knows up to {SCHEMA_VERSION}. Upgrade orch to write to it.")
+            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+            self.read_only = True
+            return
+        existing = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone()
+        if existing and version < SCHEMA_VERSION and not memory:
+            self._backup(path, version)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
-        self._migrate()
+        if version < 1:
+            self._migrate()  # unversioned: bring it to v1
+            self.conn.execute("PRAGMA user_version = 1")
+        for target, step in MIGRATIONS:
+            if version < target:
+                self._step(target, step)
+        with self.conn:
+            for name, sql in VIEWS.items():
+                self.conn.execute(f"DROP VIEW IF EXISTS {name}")
+                self.conn.execute(sql)
 
-    # columns added after the first release, so older databases get them too
+    def schema_version(self) -> int:
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def _backup(self, path: Path, version: int) -> None:
+        """One copy per version jump, next to the database; an existing copy is kept."""
+        dest = path.with_name(f"{path.name}.bak-v{version}")
+        if dest.exists():
+            return
+        out = sqlite3.connect(str(dest))
+        try:
+            self.conn.backup(out)
+        finally:
+            out.close()
+
+    def _step(self, target: int, statements: tuple[str, ...]) -> None:
+        """One migration in one transaction, ending with the new user_version."""
+        self.conn.execute("BEGIN")
+        try:
+            for sql in statements:
+                self.conn.execute(sql)
+            self.conn.execute(f"PRAGMA user_version = {int(target)}")
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    # columns added before schema versioning (v1), so unversioned databases get them too.
+    # Frozen: a later change is a new step in MIGRATIONS.
     _ADDED_COLUMNS = {
         "bench_results": {"case_hash": "TEXT", "hidden_hash": "TEXT"},
         "attempts": {
@@ -242,6 +390,7 @@ class Store:
     }
 
     def _migrate(self) -> None:
+        """Unversioned → v1: the column additions and backfills made before versioning."""
         added_now: set[str] = set()
         for table, added in self._ADDED_COLUMNS.items():
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -276,9 +425,6 @@ class Store:
                       FROM bench_results br, json_each(br.checks_json) j
                       WHERE br.run_id IS NOT NULL AND NOT EXISTS (
                           SELECT 1 FROM checks c WHERE c.run_id = br.run_id AND c.kind = 'hidden')""")
-        with self.conn:
-            self.conn.execute("DROP VIEW IF EXISTS task_outcomes")
-            self.conn.execute(TASK_OUTCOMES_VIEW)
 
     def close(self) -> None:
         self.conn.close()

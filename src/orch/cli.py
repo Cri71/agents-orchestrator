@@ -20,7 +20,7 @@ from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, 
                      default_db_path)
 from .modes import DEFAULT_MODE, MODES
 from .profiles import parse_spec
-from .store import Store
+from .store import SchemaTooNew, Store
 
 console = Console()
 EXIT_BUDGET = 3  # --max-cost stopped the run before every task ran
@@ -180,6 +180,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
@@ -192,7 +195,13 @@ def main(argv: list[str] | None = None) -> int:
             argv[i:i + 2] = [f"bench-{argv[i + 1]}"]
             break
     args = build_parser().parse_args(argv)
-    store = Store(args.db or default_db_path())
+    try:
+        # a database from a newer orch can still be read, not written
+        store = Store(args.db or default_db_path(),
+                      read_only_if_newer=args.cmd in READ_ONLY_COMMANDS)
+    except SchemaTooNew as e:
+        print(f"orch: {e}", file=sys.stderr)
+        return 2
     try:
         if args.cmd == "run":
             return cmd_run(args, store)
