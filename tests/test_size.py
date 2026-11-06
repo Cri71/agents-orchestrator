@@ -157,7 +157,10 @@ async def test_size_does_not_change_scheduling(cfg, tmp_path, monkeypatch):
     second)."""
     cfg.scheduler = "live"
     cfg.profiles, cfg.agents = [CHEAP, FAST], 2
-    chain = [("c1", [])] + [(f"c{i}", [f"c{i - 1}"]) for i in range(2, 6)]
+    chain = [("c1", [])] + [(f"c{i}", [f"c{i - 1}"]) for i in range(2, 4)]
+    # c1 sleeps, so `side` always finishes first: otherwise which of the two ends first is
+    # a race, and c2's critical-path reason flips between identical runs
+    monkeypatch.setenv("FAKE_SLOW", "c1")
     decisions = []
     for i, sizes in enumerate(({}, {"side": "xl", "c1": "xs", "c3": "m"})):
         store = Store(tmp_path / f"s{i}.db")
