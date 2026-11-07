@@ -52,6 +52,11 @@ def test_plan_size_valid_invalid_and_missing():
     (["m"], "m"),
     (["s", None], None),        # an untagged part: not guessed
     ([], None),
+    (["xl", "invalid"], None),
+    (["xs"] * 5, "s"),  # bound total 50
+    (["s"] * 4, "m"),   # bound total 200
+    (["s"] * 10, "l"),  # bound total 500
+    (["s"] * 11, "xl"),
 ])
 def test_combined_size(sizes, size):
     assert combined_size(sizes) == size
@@ -151,18 +156,16 @@ async def test_shared_directory_records_no_diff_size(cfg, store):
 
 
 # scheduling ignores size
-async def test_size_does_not_change_scheduling(cfg, tmp_path, monkeypatch):
+async def test_size_does_not_change_scheduling(cfg, tmp_path, monkeypatch, ordered_fake_agents):
     """The live scheduler decides the same with and without size tags, from the same
     history (each run gets its own database, so the first run is not history for the
     second)."""
     cfg.scheduler = "live"
     cfg.profiles, cfg.agents = [CHEAP, FAST], 2
     chain = [("c1", [])] + [(f"c{i}", [f"c{i - 1}"]) for i in range(2, 4)]
-    # c1 sleeps, so `side` always finishes first: otherwise which of the two ends first is
-    # a race, and c2's critical-path reason flips between identical runs
-    monkeypatch.setenv("FAKE_SLOW", "c1")
     decisions = []
     for i, sizes in enumerate(({}, {"side": "xl", "c1": "xs", "c3": "m"})):
+        ordered_fake_agents()
         store = Store(tmp_path / f"s{i}.db")
         add_history(store, FAST, "code", "easy", 5, 60_000, 1.0, quality=0.95)
         add_history(store, CHEAP, "code", "easy", 5, 600_000, 0.1, quality=0.9)
@@ -171,15 +174,41 @@ async def test_size_does_not_change_scheduling(cfg, tmp_path, monkeypatch):
                  for k, d in [("side", []), *chain]]
         monkeypatch.setenv("FAKE_PLAN", plan(*tasks))
         run_id = await Supervisor(cfg, store).run("x")
-        decisions.append({a["task_key"]: (a["model"], a["pred_ms"], a["pred_source"],
+        decisions.append({a["task_key"]: (a["model"], a["pred_ms"], a["pred_source"], a["pred_tokens"],
+                                          a["pred_cost"], a["pred_quality"],
                                           a["rank_ms"], json.loads(a["sched_json"])["reason"],
                                           a["slack_ms"])
                           for a in store.attempts(run_id) if a["role"] == "worker"})
         if sizes:
             assert {t["key"]: t["size"] for t in store.tasks(run_id)}["side"] == "xl"
         store.close()
-    # slack is measured against the clock, so it moves by a few ms between identical runs
-    assert {k: v[:-1] for k, v in decisions[0].items()} \
-        == {k: v[:-1] for k, v in decisions[1].items()}
-    assert all(abs(decisions[0][k][-1] - decisions[1][k][-1]) <= 1000 for k in decisions[0])
+    assert decisions[0] == decisions[1]
     assert decisions[0]["c1"][0] == "fast" and decisions[0]["side"][0] == "cheap"
+
+
+@pytest.mark.parametrize("sizes, expected", [
+    (["s", "s", "s"], "m"), (["s", None, "s"], None),
+    (["s", "invalid", "s"], None), (["s", "xl", "s"], "xl"),
+    (["xl", None, "s"], None), (["xs", "xs", "s"], "m"),
+])
+def test_repeated_merges_preserve_original_sizes(sizes, expected):
+    from itertools import permutations
+
+    from orch.planner import PlannedTask
+    from orch.topology import _merge_pair, decide, merge_coupled
+
+    originals = [PlannedTask(k, k, k, size=size, files=["x.py"], depends_on=deps)
+                 for k, size, deps in zip("abc", sizes, ([], ["a"], ["b"]))]
+    a, b, c = originals
+    assert _merge_pair(_merge_pair(a, b), c).size == expected
+    assert _merge_pair(a, _merge_pair(b, c)).size == expected
+    for order in permutations(originals):
+        merged, notes = merge_coupled(list(order))
+        assert len(notes) == 2 and len(merged) == 1
+        assert merged[0].size == expected
+        assert solo_task("g", merged).size == expected
+        assert decide("g", list(order))[2][0].size == expected
+    side = [PlannedTask(k, k, k, size="s") for k in ("d", "e", "f")]
+    topology, _, tasks = decide("g", originals + side)
+    assert topology == "fanout"
+    assert next(t for t in tasks if t.key == "a").size == expected

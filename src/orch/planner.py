@@ -22,6 +22,7 @@ class PlannedTask:
     type: str | None = None  # see TASK_TYPES
     difficulty: str | None = None  # easy | medium | hard
     size: str | None = None  # expected change size, see SIZES
+    size_parts: tuple[str | None, ...] = ()  # original sizes retained across merges
     tags_source: str | None = None  # planner | tagger: who set type, difficulty and size
     files: list[str] = field(default_factory=list)  # files the task owns
     interface: str = ""  # what other tasks may rely on
@@ -85,10 +86,11 @@ def normalize_size(value) -> str | None:
     return value if value in SIZES else None
 
 
-def combined_size(sizes: list[str | None]) -> str | None:
+def combined_size(sizes: list[str | None] | tuple[str | None, ...]) -> str | None:
     """The size of tasks done as one: their upper bounds added up. None if any part is
-    untagged, so a merge never guesses."""
-    if not sizes or None in sizes:
+    invalid or untagged, so a merge never guesses. Finite bounds are exclusive; a sum
+    equal to a bucket boundary still fits that bucket."""
+    if not sizes or any(s not in SIZES for s in sizes):
         return None
     if "xl" in sizes:
         return "xl"

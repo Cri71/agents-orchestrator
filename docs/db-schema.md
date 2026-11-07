@@ -84,7 +84,7 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | `started_at`, `finished_at` | 1 | |
 | `type` | 1 | planner/tagger tag: code, fix, refactor, test, docs, ... |
 | `difficulty` | 1 | `easy`, `medium`, `hard` |
-| `size` | 2 | expected size of the change, from the planner or tagger: lines added plus removed, tests and docs included, `xs` < 10, `s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merged from several gets their upper bounds summed; NULL when any part, or the reply, has no valid size. Not used by the scheduler |
+| `size` | 2 | expected size of the change, from the planner or tagger: lines added plus removed, tests and docs included, `xs` < 10, `s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merged from several gets their original exclusive upper bounds summed without intermediate rounding; NULL when any part, or the reply, has no valid size. Not used by the scheduler |
 | `tags_source` | 2 | who set type/difficulty/size: `planner` (also when `auto` collapsed the plan to solo) or `tagger` (solo); NULL when the task has none of the three |
 | `accepted_attempt_id` | 1 | the attempt whose result the task kept |
 | `files` | 1 | JSON list of planned files. Local only (exported as a count) |

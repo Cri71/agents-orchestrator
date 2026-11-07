@@ -113,7 +113,7 @@ become `through-round-d`.
 `size` (planner prompt, PR 2) is the expected size of the change, independent of how
 hard it is to get right, in lines added plus removed with tests and docs: `xs` < 10,
 `s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merges from several gets their
-upper bounds summed (`s` + `s` → `m`); an invalid or missing size is NULL. `lines_added + lines_removed` and `files_changed_n` are the actual size per
+original exclusive upper bounds summed without intermediate rounding (`s` + `s` → `m`); an invalid or missing size is NULL. `lines_added + lines_removed` and `files_changed_n` are the actual size per
 attempt (from the attempt's diff), so the labels can be checked.
 
 `pred_source` keeps its four values (`hardcoded`/`bundled` = prior, `local` = history,
