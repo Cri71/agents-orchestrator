@@ -107,8 +107,14 @@ class Workspace:
         return gitutil.diff_size(worktree, "--cached", self._starts[worktree])
 
     def commit(self, worktree: Path, message: str) -> list[str]:
-        """Commit everything the attempt changed; returns the changed paths."""
+        """Commit attempt edits except newly added Python bytecode. Already tracked
+        bytecode and agent-created commits are preserved; returns committed paths."""
         git(worktree, "add", "-A")
+        added = git(worktree, "diff", "--cached", "--name-only", "--diff-filter=A", "-z")
+        bytecode = [p for p in added.split("\0") if Path(p).suffix in (".pyc", ".pyo")]
+        if bytecode:
+            # Unstage only: leave agent output on disk and never rewrite its commits.
+            git(worktree, "restore", "--staged", "--", *bytecode)
         files = git(worktree, "diff", "--cached", "--name-only").splitlines()
         if files:
             git(worktree, *ORCH_IDENTITY, "commit", "-q", "--no-verify", "-m", message)
