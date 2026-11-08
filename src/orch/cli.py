@@ -125,10 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "prediction: predicted vs actual time and tokens. mode: runs "
                             "compared by --mode")
 
-    rate = sub.add_parser("rate", help="record your own 0-1 quality score for an attempt")
-    rate.add_argument("attempt_id", type=int, help="the # column of `orch show`")
+    rate = sub.add_parser("rate", help="record a 0-1 quality score for an attempt or whole run")
+    rate.add_argument("attempt_id", type=int, metavar="ID", help="attempt ID from `orch show`, or run ID with --run")
     rate.add_argument("score", type=float)
     rate.add_argument("--note")
+    rate.add_argument("--run", action="store_true", help="rate the whole run instead of an attempt")
 
     apply = sub.add_parser("apply", help="merge a worktree run's result branch into the "
                                          "current branch")
@@ -137,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="apply even if the run had no final checks or they failed")
 
     rework = sub.add_parser("rework", help="mark an accepted attempt's result as needing rework")
-    rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
+    rework.add_argument("attempt_id", type=int, metavar="ID", help="attempt ID from `orch show`, or run ID with --run")
     rework.add_argument("--note")
 
     exclude = sub.add_parser("exclude", help="leave attempts out of local history and the "
@@ -472,13 +473,14 @@ def _print_schedule(store: Store, run_id: int) -> None:
     console.print(
         f"wall {_secs(m['wall_ms'])} · plan {_secs(m['plan_ms'])} · review {_secs(m['review_ms'])}"
         f" · checks {_secs(m['check_ms'])}\n"
-        f"makespan {_secs(m['makespan_ms'])} · critical path {_secs(m['critical_path_ms'])} · "
-        f"schedule overhead {_secs(m['schedule_overhead_ms'])} · retries {m['retries']} "
+        f"execution makespan {_secs(m['execution_makespan_ms'])} · "
+        f"legacy worker makespan {_secs(m['makespan_ms'])} · busy-time critical path {_secs(m['critical_path_ms'])} · "
+        f"legacy composite gap {_secs(m['schedule_overhead_ms'])} · retries {m['retries']} "
         f"({_secs(m['retry_ms'])})\n"
-        f"critical chain {' → '.join(json.loads(m['critical_chain'] or '[]')) or '-'} · "
-        f"bottleneck {bottleneck}\n"
-        f"slots {m['slots']} · utilization {ratio(m['utilization'])} · parallelism "
-        f"{ratio(m['parallelism'])} · max parallelism {ratio(m['max_parallelism'])}\n"
+        f"latest-finish critical chain {' → '.join(json.loads(m['critical_chain'] or '[]')) or '-'} · "
+        f"largest busy task on that chain {bottleneck}\n"
+        f"slots {m['slots']} · execution agent utilization {ratio(m['execution_utilization'])} · average active agents "
+        f"{ratio(m['execution_parallelism'])} · dependency average-parallelism bound {ratio(m['max_parallelism'])}\n"
         f"tasks {m['tasks_done']}/{m['tasks']} done · reworks {m['reworks']} · quality "
         f"{_score(m['avg_quality'])} ({m['unscored']} unscored) · cost "
         f"{_cost(m['total_cost'])}{' (partly estimated)' if m['cost_estimated'] else ''} · "
@@ -556,8 +558,8 @@ def _stats_by_mode(store: Store) -> int:
     for r in store.mode_rows():
         groups.setdefault(r["mode"] or "(before modes)", []).append(r)
     table = Table(title="By run mode (everyday runs; compare modes on a bench for a fair test)")
-    for col in ("Mode", "Runs", "Median wall", "Median makespan", "Median cost", "Mean quality",
-                "Check pass rate", "Mean utilization"):
+    for col in ("Mode", "Runs", "Median wall", "Median execution makespan", "Median cost", "Mean quality",
+                "Check pass rate", "Mean execution agent utilization"):
         table.add_column(col)
     med = lambda xs: statistics.median(xs) if xs else None
     mean = lambda xs: statistics.mean(xs) if xs else None
@@ -565,10 +567,10 @@ def _stats_by_mode(store: Store) -> int:
         col = lambda k: [r[k] for r in rows if r[k] is not None]
         checks = col("final_check_passed")
         table.add_row(mode, str(len(rows)), _secs(med(col("wall_ms"))),
-                      _secs(med(col("makespan_ms"))), _cost(med(col("total_cost"))),
+                      _secs(med(col("execution_makespan_ms"))), _cost(med(col("total_cost"))),
                       _score(mean(col("avg_quality"))),
                       f"{100 * sum(checks) / len(checks):.0f}%" if checks else "-",
-                      _score(mean(col("utilization"))),
+                      _score(mean(col("execution_utilization"))),
                       style="dim" if len(rows) < MIN_BUCKET else None)
     console.print(table)
     return 0
@@ -647,14 +649,15 @@ def cmd_exclude(args: argparse.Namespace, store: Store) -> int:
 
 def cmd_rate(args: argparse.Namespace, store: Store) -> int:
     try:
-        found = store.set_human_score(args.attempt_id, args.score, args.note)
+        found = (store.set_run_human_score(args.attempt_id, args.score, args.note) if args.run
+                 else store.set_human_score(args.attempt_id, args.score, args.note))
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         return 2
     if not found:
-        console.print(f"[red]no attempt #{args.attempt_id}[/red]")
+        console.print(f"[red]no {'run' if args.run else 'attempt'} #{args.attempt_id}[/red]")
         return 1
-    console.print(f"attempt #{args.attempt_id} scored {args.score:.2f}")
+    console.print(f"{'run' if args.run else 'attempt'} #{args.attempt_id} scored {args.score:.2f}")
     return 0
 
 

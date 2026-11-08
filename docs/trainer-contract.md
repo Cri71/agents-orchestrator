@@ -11,6 +11,23 @@ orch export --anonymized -o attempts.jsonl   →  orch_trainer  →  predictions
                                                      src/orch/data/predictions.json
 ```
 
+## Collection status (schema v3)
+
+The local database now durably records all dispatch prediction fields, worker queue
+waits (retries included), queue aggregates, original-size merge labels, attempt/task
+execution spans and execution-phase boundaries. `orch rate --run RUN_ID SCORE`
+records a whole-deliverable human rating independently of task scores. See
+[db-schema.md](db-schema.md) for precise boundaries, NULLs and historical limitations.
+Raw `pred_*` snapshots exclude the scheduler's speed correction; `pred_w` is the actual
+weight returned by the predictor, not recomputed from `pred_n` after the run.
+
+This does **not** change the export below: format 6 and its exact key set remain
+compatible. Full prediction/size/queue and run-row export (proposed format 7), richer
+`task_rows` training projections and grouped prediction reports remain deferred.
+Execution spans and run ratings are available locally, not in format 6. Cancelled
+attempts remain excluded from that legacy export even though their local rows retain
+partial telemetry. No new predictions-file features or selection policy are introduced.
+
 ## 1. Export: `orch export --anonymized`
 
 The export is JSON Lines with one object per finished attempt (planner, worker, reviewer and

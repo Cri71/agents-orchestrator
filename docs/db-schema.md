@@ -1,7 +1,7 @@
 # orch.db schema (a versioned contract)
 
 The database (`~/.orch/orch.db`, or `--db`) records every run, task and agent attempt. Its
-schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 2.
+schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 3.
 
 `tests/test_schema.py::test_schema_doc_lists_every_column` fails if a table, view or column
 of a fresh database is missing from this file.
@@ -32,9 +32,10 @@ of a fresh database is missing from this file.
 | 1 | the schema at main `70cf96b`: `SCHEMA` plus `Store._ADDED_COLUMNS` (frozen) | score split, `permission_profile`, bench hidden checks copied into `checks` |
 | 2 | `tasks.size`, `tasks.tags_source`; attempts `pred_success`, `pred_quality_se`, `pred_n`, `pred_w`, `queue_wait_ms`, `lines_added`, `lines_removed`, `files_changed_n`; run_metrics `queue_wait_mean_ms`, `queue_wait_max_ms`; runs `human_score`, `human_note`, `human_rated_at`; `benches.cohort`; index `idx_tasks_size` | `tags_source` from the run's topology for tagged tasks; `queue_wait_ms` from `started_at − ready_at` for worker attempts; `files_changed_n` from `files_changed`; the run_metrics queue aggregates from those; `cohort = 'through-round-d'` for every existing bench. The v2 prediction, diff-line and rating columns stay NULL for old rows |
 
-Written since v2 was added: `size`, `tags_source`, `lines_added`, `lines_removed`,
-`files_changed_n` and `cohort`. The prediction columns, queue wait and run rating are
-filled by later PRs (see [specs/training-dataset.md](specs/training-dataset.md)).
+| 3 | runs `execution_started_at`, `execution_finished_at`; tasks `execution_span_ms`; attempts `execution_started_at`, `execution_finished_at`, `execution_span_ms`; run_metrics `execution_makespan_ms`, `execution_parallelism`, `execution_utilization` | None: historical execution boundaries were not recorded and cannot be reconstructed exactly. Legacy metrics are unchanged |
+
+Runtime collection now writes v2 size, prediction, queue-wait and rating columns.
+Export remains format 6; expanded exports and prediction dashboards are deferred.
 
 ## Tables
 
@@ -66,7 +67,8 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | `predictions` | 1 | JSON: which prior the run's predictions used |
 | `budget_stop` | 1 | `--max-cost` stopped dispatch: what and why. Local only |
 | `solo_pick` | 1 | JSON: the solo run's agent choice and each candidate's predictions |
-| `human_score` | 2 | your rating of the run's whole result |
+| `human_score` | 2 | whole-result rating via `orch rate --run RUN_ID SCORE [--note TEXT]`; independent of attempt ratings |
+| `execution_started_at`, `execution_finished_at` | 3 | first task ready through execution-phase completion, including retry handling and integration; excludes final run checks and review. NULL if execution never reached a ready task |
 | `human_note` | 2 | Local only |
 | `human_rated_at` | 2 | |
 
@@ -81,7 +83,8 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | `status` | 1 | pending, running, done, failed, ... |
 | `attempts` | 1 | worker attempts made |
 | `output` | 1 | Local only |
-| `started_at`, `finished_at` | 1 | |
+| `started_at`, `finished_at` | 1 | first execution start and terminal task settlement, including checks, retries and integration |
+| `execution_span_ms` | 3 | terminal task finish minus first execution start, retries and waiting between them included; NULL for tasks never started and historical rows |
 | `type` | 1 | planner/tagger tag: code, fix, refactor, test, docs, ... |
 | `difficulty` | 1 | `easy`, `medium`, `hard` |
 | `size` | 2 | expected size of the change, from the planner or tagger: lines added plus removed, tests and docs included, `xs` < 10, `s` < 50, `m` < 200, `l` < 500, `xl` ≥ 500. A task orch merged from several gets their original exclusive upper bounds summed without intermediate rounding; NULL when any part, or the reply, has no valid size. Not used by the scheduler |
@@ -90,7 +93,7 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | `files` | 1 | JSON list of planned files. Local only (exported as a count) |
 | `interface` | 1 | Local only |
 | `depth` | 1 | depth in the dependency graph |
-| `on_critical_path` | 1 | the task is on the run's critical chain |
+| `on_critical_path` | 1 | membership in the latest-finish dependency chain; not necessarily the longest busy-time path |
 | `merged_from` | 1 | JSON keys of planned tasks merged into this one. Local only |
 
 ### `attempts`
@@ -106,7 +109,7 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | `model`, `model_resolved`, `effort` | 1 | requested model, reported model, effort |
 | `label` | 1 | display name |
 | `status` | 1 | running, ok, failed, timeout, stalled, cancelled |
-| `started_at`, `finished_at`, `wall_ms` | 1 | |
+| `started_at`, `finished_at`, `wall_ms` | 1 | attempt timestamps surround the CLI adapter; monotonic `wall_ms` counts CLI process startup/shutdown, excluding orch checks/commit/merge |
 | `ready_at` | 1 | when this attempt could have started (deps done, or the previous try failed) |
 | `queue_wait_ms` | 2 | `started_at − ready_at`, workers only |
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | 1 | as the CLI reports them (Codex counts cache inside `input_tokens`) |
@@ -128,6 +131,18 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | `files_changed_n` | 2 | files the attempt's diff changed |
 | `lines_added`, `lines_removed` | 2 | lines in the attempt's diff |
 
+| `execution_started_at`, `execution_finished_at`, `execution_span_ms` | 3 | attempt execution start (before worktree setup) through checks, commit/merge and worktree release; CLI timestamps remain separate. NULL for historical/non-worker attempts |
+| `merge_status` | 1 | how the attempt's branch merged; NULL if not reached |
+| `pred_ms`, `pred_tokens`, `pred_cost`, `pred_quality` | 1 | the predictor's numbers at this attempt's dispatch (retries too) |
+| `pred_source` | 1 | `hardcoded`, `bundled` (prior), `local` (history), `blended` |
+| `pred_success` | 2 | predicted chance this attempt is accepted |
+| `pred_quality_se` | 2 | standard error of `pred_quality` |
+| `pred_n` | 2 | local tasks in the exact bucket behind the prediction |
+| `pred_w` | 2 | actual local-history weight used at dispatch; n/(n+k) uses the effective (possibly wider) local bucket count, which can differ from `pred_n`; 0 = prior only |
+| `rank_ms`, `slack_ms`, `sched_json` | 1 | the scheduler's view at dispatch |
+| `excluded_reason` | 1 | `orch exclude`. Local only (exported as a flag) |
+
+
 The three diff columns are measured when a worker attempt ends, failed ones included,
 against the commit its worktree started from: the agent's own commits, staged, unstaged
 and untracked files, minus `.gitignore`d files, lockfiles and Python bytecode
@@ -135,15 +150,6 @@ and untracked files, minus `.gitignore`d files, lockfiles and Python bytecode
 binary file counts as a file with no lines. Worktree mode only; NULL in a shared
 directory, where a diff can't be told apart by attempt. Unlike `files_changed`, which
 lists what orch committed, `files_changed_n` also sees the agent's own commits.
-| `merge_status` | 1 | how the attempt's branch merged |
-| `pred_ms`, `pred_tokens`, `pred_cost`, `pred_quality` | 1 | the predictor's numbers at this attempt's dispatch (retries too) |
-| `pred_source` | 1 | `hardcoded`, `bundled` (prior), `local` (history), `blended` |
-| `pred_success` | 2 | predicted chance this attempt is accepted |
-| `pred_quality_se` | 2 | standard error of `pred_quality` |
-| `pred_n` | 2 | local tasks in the exact bucket behind the prediction |
-| `pred_w` | 2 | weight of local history, n/(n+k); 0 = prior only |
-| `rank_ms`, `slack_ms`, `sched_json` | 1 | the scheduler's view at dispatch |
-| `excluded_reason` | 1 | `orch exclude`. Local only (exported as a flag) |
 
 ### `attempt_skills`
 
@@ -171,12 +177,15 @@ lists what orch committed, `files_changed_n` also sees the agent's own commits.
 | `run_id`, `slots` | 1 | |
 | `wall_ms`, `plan_ms`, `review_ms`, `check_ms` | 1 | |
 | `makespan_ms` | 1 | first task ready to last worker finish |
-| `critical_path_ms`, `pred_critical_path_ms` | 1 | actual, and predicted at plan time |
-| `schedule_overhead_ms` | 1 | makespan − critical path |
+| `critical_path_ms`, `pred_critical_path_ms` | 1 | longest dependency path weighted by summed worker CLI time (retries included), and the predicted length at plan time |
+| `schedule_overhead_ms` | 1 | legacy makespan minus busy-time critical path: a composite gap, not directly scheduler waste |
 | `retry_ms` | 1 | worker time spent on attempts that were not accepted |
-| `critical_chain` | 1 | JSON task keys. Local only |
-| `bottleneck_task_id` | 1 | |
-| `utilization`, `parallelism`, `max_parallelism` | 1 | |
+| `critical_chain` | 1 | latest-finish dependency chain: walk back from the latest terminal task via the latest-finishing dependency. May differ from the longest busy-time path. JSON task keys, local only |
+| `bottleneck_task_id` | 1 | largest summed CLI busy time on the latest-finish chain; not a causal diagnosis |
+| `utilization`, `parallelism` | 1 | legacy worker CLI busy sum divided by slots × legacy makespan, or legacy makespan respectively |
+| `max_parallelism` | 1 | summed task CLI busy time / busy-time critical path: a dependency-based average-parallelism upper bound with unlimited slots, fixed task weights and only dependency constraints; not peak concurrency or evidence of insufficient slots |
+| `execution_makespan_ms` | 3 | persisted execution finish minus first-ready timestamp, including checks, retry handling and integration; NULL if boundaries unavailable |
+| `execution_parallelism`, `execution_utilization` | 3 | worker CLI busy sum divided by execution makespan, or slots × execution makespan; NULL for zero/unavailable denominator |
 | `tasks`, `tasks_done`, `retries`, `reworks` | 1 | |
 | `total_cost`, `total_tokens`, `cost_estimated` | 1 | |
 | `avg_quality`, `unscored` | 1 | |
@@ -216,10 +225,50 @@ One row per task, for training: the first dispatch's prediction next to what the
 took. Each attempt keeps its own prediction in `attempts`.
 
 `task_id`, `run_id`, `type`, `difficulty`, `size`, `tags_source`, `depth`,
-`on_critical_path`; `backend`, `model`, `effort` (accepted, else last, worker attempt);
+`on_critical_path`, `execution_span_ms` (new execution span, distinct from legacy `span_ms`); `backend`, `model`, `effort` (accepted, else last, worker attempt);
 `first_pred_ms`, `first_pred_tokens`, `first_pred_cost`, `first_pred_success`,
 `first_pred_source` (the first worker attempt); `queue_wait_ms` (the first worker
 attempt's); `busy_ms`, `tokens`, `cost`, `cost_unknown_attempts` (all worker attempts);
 `span_ms` (first start to accepted finish, done tasks only); `attempts`, `retries`,
 `rework`, `done`, `excluded`; `lines_added`, `lines_removed`, `files_changed_n`,
 `checks_run`, `checks_passed`, `reviewer_score`, `human_score` (accepted attempt).
+
+## Timing and collection interpretation
+
+Agent timestamps on attempts surround the adapter call; `wall_ms` uses its monotonic
+clock. Worker `queue_wait_ms` is max(0, rounded (started_at - ready_at) × 1000),
+rounded to the nearest millisecond (half up, matching the v2 backfill), including
+worktree setup before the CLI. Every retry gets a new ready timestamp after
+settlement of the previous try; non-workers and unavailable readiness remain NULL.
+Run queue aggregates use only non-NULL worker waits, retries included, and stay NULL
+when there are no observations.
+
+`runs.created_at` through `finished_at` is run wall time: CLI-version probing, planning, execution, final
+checks, review and cleanup. The run row exists before version probing. Task spans use task timestamps; attempt execution spans
+use their separate v3 timestamps. Execution finishes after all workers are settled,
+remaining tasks are skipped, and interrupted workers are cancelled/collected. A phase
+that reached readiness but dispatched nothing (e.g. budget stop) has a recorded duration;
+a run failing before readiness has NULL execution boundaries. Unstarted tasks have
+NULL spans; failed/cancelled tasks that started have spans through terminal settlement.
+Zero durations are possible; ratios with zero denominator are NULL.
+
+Final run checks and review follow the execution boundary. `check_ms` is the sum of
+completed check durations, including per-attempt and final checks; `plan_ms` and
+`review_ms` are role CLI sums. These are not additive wall-time phases: work can overlap.
+A status of done means task execution completed, not that the final checks passed;
+read `final_check_passed` and whole-deliverable acceptance separately.
+
+Missing CLI usage is NULL, while reported zero remains zero. Graceful cancellation
+retains partial streamed usage/model/cost and CLI time when available. Completed check
+rows survive interruption; a check interrupted before returning has no completed row.
+A hard kill/power loss cannot execute finalizers: unfinished rows remain unfinished;
+no terminal timestamp, cost or acceptance is fabricated. There is no crash-recovery
+tracing service. Execution timestamps use wall clocks; clock adjustments can affect
+spans (durations are clamped at zero).
+
+Historical legacy makespan, critical-path and composite-gap metrics can be recomputed
+from retained rows. V3 execution fields cannot be inferred from worker CLI finishes:
+checks and merges occurred later. No v3 backfill is attempted. Dispatch predictions
+are stored before execution, never rebuilt from later history; raw values remain
+separate from the scheduler speed correction in `sched_json`. Prediction keys and
+selection rules are unchanged; size is recorded only.

@@ -12,6 +12,13 @@ from orch.store import SCHEMA_VERSION, SchemaTooNew, Store
 
 DOC = Path(__file__).parent.parent / "docs" / "db-schema.md"
 
+V3_COLUMNS = {
+    "runs": {"execution_started_at", "execution_finished_at"},
+    "tasks": {"execution_span_ms"},
+    "attempts": {"execution_started_at", "execution_finished_at", "execution_span_ms"},
+    "run_metrics": {"execution_makespan_ms", "execution_parallelism", "execution_utilization"},
+}
+
 V2_COLUMNS = {
     "tasks": {"size", "tags_source"},
     "attempts": {"pred_success", "pred_quality_se", "pred_n", "pred_w", "queue_wait_ms",
@@ -42,6 +49,9 @@ def unversioned_db(path: Path) -> None:
     for name in ("task_outcomes", "task_rows"):
         conn.execute(f"DROP VIEW {name}")
     conn.execute("DROP INDEX idx_tasks_size")
+    for table, names in V3_COLUMNS.items():
+        for name in names:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
     for table, names in V2_COLUMNS.items():
         for name in names:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
@@ -68,7 +78,7 @@ def unversioned_db(path: Path) -> None:
 def test_fresh_database_is_current(tmp_path):
     db = tmp_path / "new.db"
     s = Store(db)
-    assert s.schema_version() == SCHEMA_VERSION == 2
+    assert s.schema_version() == SCHEMA_VERSION == 3
     for table, names in V2_COLUMNS.items():
         assert names <= cols(s, table)
     views = {r[0] for r in s.conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'")}
@@ -81,7 +91,7 @@ def test_unversioned_database_migrates_to_v2_with_backfills(tmp_path):
     db = tmp_path / "orch.db"
     unversioned_db(db)
     s = Store(db)
-    assert s.schema_version() == 2
+    assert s.schema_version() == 3
     q = lambda sql: [tuple(r) for r in s.conn.execute(sql)]
     assert q("SELECT tags_source FROM tasks ORDER BY id") == [("tagger",), ("planner",), (None,)]
     assert q("SELECT queue_wait_ms, files_changed_n FROM attempts ORDER BY id") \
@@ -101,7 +111,7 @@ def test_reopening_is_a_no_op_and_keeps_the_first_backup(tmp_path):
     backup = tmp_path / "orch.db.bak-v0"
     before = backup.stat().st_mtime_ns
     s = Store(db)
-    assert s.schema_version() == 2
+    assert s.schema_version() == 3
     s.close()
     assert backup.stat().st_mtime_ns == before
     assert [p.name for p in tmp_path.glob("*.bak-*")] == ["orch.db.bak-v0"]
@@ -117,7 +127,7 @@ def test_v1_database_migrates_and_is_backed_up(tmp_path, monkeypatch):
     s.close()
     monkeypatch.undo()
     s = Store(db)
-    assert s.schema_version() == 2 and "size" in cols(s, "tasks")
+    assert s.schema_version() == 3 and "size" in cols(s, "tasks")
     s.close()
     assert version(tmp_path / "orch.db.bak-v1") == 1
 
@@ -155,7 +165,7 @@ def test_newer_database_is_read_only(tmp_path, capsys):
     s.close()
     assert main(["--db", str(db), "runs"]) == 0
     assert main(["--db", str(db), "rate", "1", "0.5"]) == 2
-    assert "schema version 3" in capsys.readouterr().err
+    assert f"schema version {SCHEMA_VERSION + 1}" in capsys.readouterr().err
     assert version(db) == SCHEMA_VERSION + 1
 
 
@@ -195,3 +205,23 @@ def test_schema_doc_lists_every_column():
         missing = {c for c in cols(s, name) if f"`{c}`" not in m.group(1)}
         assert not missing, f"{name}: {sorted(missing)} not documented"
     s.close()
+
+
+def test_v2_migration_preserves_legacy_metrics_and_has_no_guessed_execution_times(tmp_path, monkeypatch):
+    db = tmp_path / "v2.db"
+    monkeypatch.setattr(store_mod, "MIGRATIONS", ((2, store_mod._V2),))
+    monkeypatch.setattr(store_mod, "SCHEMA_VERSION", 2)
+    s = Store(db)
+    run = s.create_run("x", "/", {})
+    s.save_run_metrics(run, {"makespan_ms": 1234, "schedule_overhead_ms": 234})
+    s.close()
+    monkeypatch.undo()
+    s = Store(db)
+    assert s.schema_version() == 3
+    assert version(tmp_path / "v2.db.bak-v2") == 2
+    m = s.run_metrics(run)
+    assert (m["makespan_ms"], m["schedule_overhead_ms"]) == (1234, 234)
+    assert m["execution_makespan_ms"] is None
+    assert s.run(run)["execution_started_at"] is None
+    s.close()
+    Store(db).close()  # additive migration is applied once
