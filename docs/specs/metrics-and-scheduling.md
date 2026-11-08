@@ -1,3 +1,9 @@
+> Historical draft superseded by [roadmap.md](roadmap.md) and the current
+> [schema contract](../db-schema.md). In particular, the draft's scheduler-waste and
+> slot-shortage interpretations below are obsolete: the gap is composite, the
+> dependency ratio is an average-parallelism bound, and latest-finish and longest
+> busy-time paths can differ. Use v3 execution boundaries for new runs.
+
 # Spec: metrics for model selection, run modes and scheduling
 
 Status: superseded by [roadmap.md](roadmap.md), which merges this spec with the other draft. Kept for history.

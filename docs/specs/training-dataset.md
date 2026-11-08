@@ -1,6 +1,6 @@
-# Spec: orch.db as the predictor's training dataset (DB schema v2)
+# Spec: orch.db as the predictor's training dataset (DB schema v2, execution timing extension v3)
 
-Status: accepted 2026-11-06. PR 1 implements the schema.
+Status: accepted 2026-11-06; runtime collection implemented on the large-run preparation branch (2026-11-08). Schema v3 adds separate execution timing; format 7 and richer reports remain deferred.
 
 Goal: every finished task in `~/.orch/orch.db` is a complete training row for a predictor of
 time, tokens, cost and pass rate per (task × agent profile), and every run is a complete row
@@ -8,7 +8,7 @@ for run-level questions (mode, critical path, utilization). Training stays in
 `orch_trainer`. Scheduling behaviour does not change in any of these PRs: the predictor's
 keys stay (cli, model, effort, type, difficulty).
 
-## What already exists (main at 70cf96b)
+## Historical baseline (main at 70cf96b)
 
 Most of the requested fields are already recorded. Coverage in the current DB: 308 worker
 attempts, 300 with `pred_ms`, 300 with `ready_at`; 303 tasks, 288 tagged; 114 of 117
@@ -137,7 +137,7 @@ directly comparable with reportD. PR 2 makes `orch bench` write
 `cohort = 'post-round-d'`, and `orch bench report` shows it in its title (a report covers
 one bench, so it never mixes cohorts; comparisons across benches should group by it).
 
-## Export (format 7, PR 3)
+## Deferred export proposal (format 7; not implemented)
 
 Attempt rows (`orch export --anonymized`) gain:
 `db_schema_version`, `size`, `tags_source`, `queue_wait_ms`, `lines_added`,
@@ -156,7 +156,17 @@ Not exported: `critical_chain` (task keys are planner-written text, so only its 
 `budget_stop`, `solo_pick`, `human_note`, and everything already on the never-exported
 list. The free-text marker test is extended to the run export.
 
-## PRs
+## Delivery status
+
+Schema/versioning and size/diff collection are implemented, including original-component
+size merging and scoped bytecode commit filtering. PR 3 runtime collection is implemented:
+full raw dispatch snapshots, per-worker queue waits and aggregates, and independent
+`orch rate --run` ratings. Schema v3 records execution spans separately from legacy
+CLI-based metrics; see [db-schema.md](../db-schema.md). No history-dependent values are
+reconstructed after dispatch. Export remains format 6 and PR 4 reporting is deferred.
+The next step is a reproducible integration case study, not a new scheduling policy.
+
+## Original PR breakdown (historical plan)
 
 1. **Schema v2 + versioning** (this PR): `store.py`, `docs/db-schema.md`, this spec,
    `tests/test_schema.py`. Nothing writes the new columns yet, apart from the migration's

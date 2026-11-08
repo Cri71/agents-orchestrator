@@ -152,7 +152,7 @@ The planner tags each task with a `type` (`code`, `fix`, `refactor`, `test`, `do
 `config`, `research`, else `other`), a `difficulty` (`easy`, `medium`, `hard`), the
 `files` it owns and the `interface` other tasks rely on. orch computes each task's
 dependency `depth`. When the run ends it stores per-run metrics (`run_metrics`): makespan,
-critical path and chain, bottleneck, schedule overhead, utilization, parallelism and
+busy-time critical path, latest-finish chain, legacy composite gap, utilization, parallelism and
 max parallelism, retries, reworks, cost and quality. `orch show` prints them under
 "Schedule".
 
@@ -568,3 +568,8 @@ pip install -e '.[dev]' && pytest
 ```
 
 The tests use fake `claude` and `codex` scripts in `tests/fakes/`, so they need no API access.
+
+For large-run preparation, use the [evaluation protocol](docs/assignment-evaluation.md)
+and [acceptance checklist](docs/assignment-acceptance-template.md). Execution timing,
+raw dispatch snapshots and `orch rate --run RUN_ID SCORE` are documented in the
+[schema contract](docs/db-schema.md); format-6 exports remain unchanged.
