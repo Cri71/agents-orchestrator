@@ -50,6 +50,7 @@ class AgentResult:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    usage_reported: bool = False  # distinguish missing telemetry from measured zero
     cache_in_input: bool = False  # Codex: input_tokens already includes the cache tokens
     cost_usd: float | None = None
     session_id: str | None = None
@@ -156,6 +157,7 @@ class ClaudeBackend(Backend):
             res.num_turns = obj.get("num_turns", res.num_turns)
             res.denied_tools = [d.get("tool_name", "?") for d in obj.get("permission_denials") or []]
             usage = obj.get("usage") or {}
+            res.usage_reported = res.usage_reported or bool(usage)
             res.input_tokens = int(usage.get("input_tokens") or 0)
             res.output_tokens = int(usage.get("output_tokens") or 0)
             res.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
@@ -192,6 +194,7 @@ class CodexBackend(Backend):
                     res.add_skill(m.group(1))
         elif kind == "turn.completed":
             usage = obj.get("usage") or {}
+            res.usage_reported = res.usage_reported or bool(usage)
             res.input_tokens += int(usage.get("input_tokens") or 0)
             res.cache_read_tokens += int(usage.get("cached_input_tokens") or 0)
             res.cache_write_tokens += int(usage.get("cache_write_input_tokens") or 0)
@@ -209,6 +212,7 @@ class CodexBackend(Backend):
                 st.messages.append(msg["message"])
             elif mtype == "token_count":
                 usage = (msg.get("info") or {}).get("total_token_usage") or msg
+                res.usage_reported = True
                 res.input_tokens = int(usage.get("input_tokens") or 0)
                 res.cache_read_tokens = int(usage.get("cached_input_tokens") or 0)
                 res.cache_write_tokens = int(usage.get("cache_write_input_tokens") or 0)
@@ -334,6 +338,11 @@ async def run_agent(
             res.exit_code = await proc.wait()
         await asyncio.gather(stderr_task, return_exceptions=True)
         res.wall_ms = int((time.monotonic() - started) * 1000)
+        if res.status == "cancelled":
+            res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
+            backend.finish(res)
+            if on_event:
+                on_event(res)
 
     res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
     backend.finish(res)

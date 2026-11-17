@@ -54,12 +54,14 @@ async def run_check(command: str, cwd: Path, timeout: float, kind: str | None = 
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
         code = proc.returncode
         text = out.decode(errors="replace")
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         code, text = None, f"timed out after {timeout:.0f}s"
     return CheckResult(command=command, kind=kind or guess_kind(command), exit_code=code,
                        passed=code == 0, wall_ms=int((time.monotonic() - started) * 1000),

@@ -1,6 +1,20 @@
 # Spec: evals, topology, context isolation, metrics and scheduling
 
-Status: draft for discussion. Nothing here is built yet.
+Status: implementation roadmap, updated 2026-11-08. The original design and rollout
+below are retained as historical context; the status table and schema contract describe
+current behaviour.
+
+| Status | Scope |
+| --- | --- |
+| Implemented | Solo/fanout/auto, per-attempt worktrees and integration merges, checks/retries, budget gate, shadow/live scheduler, modes, bundled priors, schema versioning, size/diff collection, full raw dispatch snapshots, queue waits/aggregates, whole-run ratings, separate v3 execution timing |
+| Implemented, awaiting broader real-world validation | Topology heuristics, scheduling predictions, effort priors, size estimates and integration under a large assignment; earlier easy xs/s real runs are smoke tests only |
+| Still planned | Format-7 prediction/run exports, richer training views and grouped prediction reporting; learned predictors, new scheduling policies and additional dashboards are deferred |
+| Known limitations | One integration run cannot establish general superiority; agent-created commits retain bytecode; shared-directory diff sizes are NULL; absent runtimes remain unverified; abrupt process death can leave incomplete telemetry; legacy metrics cannot recover missing execution boundaries |
+
+Next: freeze assignment inputs and acceptance criteria using the
+[evaluation protocol](../assignment-evaluation.md), run only after separate user
+authorization, review the whole deliverable, and validate collected data before drawing
+performance conclusions. Do not expand scheduling policy or dashboards first.
 
 This spec merges two earlier drafts:
 
@@ -38,7 +52,7 @@ splitting the goal across several agents helped at all. This spec adds:
 
 Non-goal for now: training a model on the logs (the schema keeps that possible).
 
-## What exists today (main at `1f03f8e`)
+## Historical baseline (main at `1f03f8e`)
 
 | Piece | Today |
 | --- | --- |
@@ -704,16 +718,18 @@ so comparisons across hundreds of runs stay fast.
 | --- | --- |
 | `wall_ms` | `finished_at - created_at` |
 | `plan_ms`, `review_ms`, `check_ms` | time in planning, the reviewer and checks |
-| `makespan_ms` | from the first task becoming ready to the last task finishing (the execution phase) |
+| `makespan_ms` | legacy first-ready to last worker CLI finish; excludes later attempt checks/integration |
+| `execution_makespan_ms` | v3 first-ready to execution-phase completion, including retries, attempt checks and integration; excludes final checks/review |
+| `execution_span_ms` | v3 task and attempt spans through execution completion; tasks include elapsed time between retries |
 | `critical_path_ms` | the longest dependency chain, using each task's actual busy time (the sum of its attempts' `wall_ms`, so retries count) |
 | `pred_critical_path_ms` | the same chain length as predicted at plan time |
-| `schedule_overhead_ms` | `makespan_ms - critical_path_ms`: time lost to waiting for slots, poor ordering or holding back. With unlimited slots and perfect ordering this is 0 |
+| `schedule_overhead_ms` | legacy `makespan_ms - critical_path_ms`: composite gap including non-agent work and timing effects, not direct scheduler waste |
 | `retry_ms` | busy time spent on attempts that were not accepted |
-| `critical_chain` | the task keys on the actual critical chain, found by walking back from the last task to finish through the dependency that finished last |
+| `critical_chain` | the task keys on the latest-finish chain (not necessarily the longest busy-time path), found by walking back from the last task to finish through the dependency that finished last |
 | `bottleneck_task_id` | the task on the critical chain with the largest busy time, with its accepted attempt's profile |
 | `utilization` | `sum of worker busy ms / (slots × makespan_ms)`, 0 to 1 |
 | `parallelism` | `sum of worker busy ms / makespan_ms`, the average number of agents running at once |
-| `max_parallelism` | `sum of task busy ms / critical_path_ms`, the most parallelism the plan allowed. When `parallelism` is far below this, the run was short of slots; when this itself is low, the plan was too sequential (and `auto` would collapse it to solo) |
+| `max_parallelism` | `sum of task busy ms / critical_path_ms`, a dependency-based average-parallelism upper bound assuming fixed task weights, unlimited slots and only dependency constraints. It is not peak concurrency; a gap from observed parallelism does not prove insufficient slots |
 | `tasks`, `tasks_done`, `retries`, `reworks` | counts |
 | `total_cost`, `total_tokens`, `cost_estimated` | totals, and whether any cost was estimated |
 | `avg_quality` | mean quality over scored tasks, failed tasks counted as 0 |
@@ -726,7 +742,7 @@ and the dashboard shows the predicted critical path and each slot's queue.
 ### Per mode
 
 `orch stats --by mode` groups `run_metrics` by `runs.mode`: number of runs, median wall time,
-median makespan, median cost, mean quality, check pass rate, and mean utilization.
+median v3 execution makespan, median cost, mean task quality, check pass rate, and mean v3 execution agent utilization. Historical rows without v3 timing are omitted from those timing aggregates.
 
 The check that matters: moving from `low` to `medium` to `high` should clearly buy a shorter
 time or a better quality for the extra cost. If it doesn't, the mode table is retuned.
@@ -735,9 +751,17 @@ Different prompts make everyday runs hard to compare, so the authoritative compa
 `orch bench` with the same suite run once per mode (Part 1). `orch stats --by mode` on
 everyday runs is a secondary view, best read within the same task type and difficulty mix.
 
-## Schema changes
+## Schema changes (historical design)
 
-All additive, applied by the existing `_migrate()` mechanism (which today only covers
+Current: explicit additive `MIGRATIONS`, user_version 3; see
+[db-schema.md](../db-schema.md). Legacy metric meanings are frozen. New execution
+boundaries cannot be backfilled from old agent finishes. Run wall time includes
+planning, execution, final verification/review and cleanup. Per-attempt CLI time,
+checks and integration can overlap; durations are not additive phases. The v3
+execution ratios use CLI busy time over the full execution denominator. The legacy
+critical chain follows latest finish and is distinct from the longest busy-time path.
+
+Original migration proposal, retained for context: all additive, applied by the existing `_migrate()` mechanism (which today only covers
 `attempts` and gets extended to every table). New tables are created by `SCHEMA` as usual.
 
 Ordering matters because `Store.__init__` runs `SCHEMA` before `_migrate()`:
@@ -947,7 +971,7 @@ each other; on the critical path, the fastest profile that is good enough for th
 difficulty; off it, the cheapest one that is good enough; and "good enough" and "how much
 time is worth" come from the mode.*
 
-## Rollout
+## Original rollout (historical plan)
 
 Each phase is one PR with tests using the fake CLIs.
 
@@ -981,7 +1005,7 @@ Each phase is one PR with tests using the fake CLIs.
 5. **Later.** Detected rework, and optionally a learned model that replaces the bucket
    averages in the prediction step, trained from `task_outcomes`.
 
-## Open questions for Cri
+## Original open questions (historical; current flags and defaults take precedence)
 
 Phase 0:
 

@@ -55,6 +55,7 @@ class Prediction:
     n: int  # local tasks in the exact bucket
     source: str  # hardcoded | bundled (prior only) | blended (history + prior) | local
     quality_se: float = 0.0  # uncertainty (standard error) of `quality`
+    w: float = 0.0  # dispatch-time local-history weight; reporting only
 
     def meets(self, target: float) -> bool:
         """The quality target is within reach: a profile is rejected only when its
@@ -253,7 +254,7 @@ class Predictor:
 
         return Prediction(ms=blend("ms"), tokens=blend("tokens"), cost=blend("cost"),
                           success=blend("success"), quality=blend("quality"), n=n_exact,
-                          source=source, quality_se=self._quality_se(parts, prior, w))
+                          source=source, w=w, quality_se=self._quality_se(parts, prior, w))
 
     @staticmethod
     def _quality_se(parts: list[tuple[_Bucket, float]], prior: _Bucket, w: float) -> float:

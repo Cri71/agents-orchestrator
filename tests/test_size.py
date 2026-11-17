@@ -175,7 +175,8 @@ async def test_size_does_not_change_scheduling(cfg, tmp_path, monkeypatch, order
         monkeypatch.setenv("FAKE_PLAN", plan(*tasks))
         run_id = await Supervisor(cfg, store).run("x")
         decisions.append({a["task_key"]: (a["model"], a["pred_ms"], a["pred_source"], a["pred_tokens"],
-                                          a["pred_cost"], a["pred_quality"],
+                                          a["pred_cost"], a["pred_quality"], a["pred_success"],
+                                          a["pred_quality_se"], a["pred_n"], a["pred_w"],
                                           a["rank_ms"], json.loads(a["sched_json"])["reason"],
                                           a["slack_ms"])
                           for a in store.attempts(run_id) if a["role"] == "worker"})

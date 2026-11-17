@@ -188,7 +188,7 @@ GROUP BY t.id
 TASK_ROWS_VIEW = f"""
 CREATE VIEW task_rows AS
 SELECT t.id AS task_id, t.run_id, t.type, t.difficulty, t.size, t.tags_source, t.depth,
-       t.on_critical_path,
+       t.on_critical_path, t.execution_span_ms,
        acc.backend, COALESCE(acc.model_resolved, acc.model) AS model, acc.effort,
        first.pred_ms AS first_pred_ms, first.pred_tokens AS first_pred_tokens,
        first.pred_cost AS first_pred_cost, first.pred_success AS first_pred_success,
@@ -225,7 +225,7 @@ VIEWS = {"task_outcomes": TASK_OUTCOMES_VIEW, "task_rows": TASK_ROWS_VIEW}
 # The DB schema version (PRAGMA user_version), a contract: docs/db-schema.md. v1 is the
 # schema before versioning (Store._migrate). Each later step only adds tables, columns,
 # indexes or backfills, runs once in one transaction, and is listed in docs/db-schema.md.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _V2 = (
     # planner-assigned size of the change, and who assigned type/difficulty/size
@@ -270,7 +270,20 @@ _V2 = (
     "UPDATE benches SET cohort = 'through-round-d'",
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2),)
+# Execution boundaries were not stored previously. No guessed historical backfill.
+_V3 = (
+    "ALTER TABLE runs ADD COLUMN execution_started_at REAL",
+    "ALTER TABLE runs ADD COLUMN execution_finished_at REAL",
+    "ALTER TABLE tasks ADD COLUMN execution_span_ms INTEGER",
+    "ALTER TABLE attempts ADD COLUMN execution_started_at REAL",
+    "ALTER TABLE attempts ADD COLUMN execution_finished_at REAL",
+    "ALTER TABLE attempts ADD COLUMN execution_span_ms INTEGER",
+    "ALTER TABLE run_metrics ADD COLUMN execution_makespan_ms INTEGER",
+    "ALTER TABLE run_metrics ADD COLUMN execution_parallelism REAL",
+    "ALTER TABLE run_metrics ADD COLUMN execution_utilization REAL",
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3))
 
 
 def _check_score(score: float) -> None:
@@ -459,10 +472,14 @@ class Store:
                       backend: str, model: str | None = None, effort: str | None = None,
                       label: str | None = None, **extra: Any) -> int:
         """`extra` sets further columns, e.g. attempt_no or ready_at."""
+        started = extra.pop("started_at", time.time())
+        ready = extra.get("ready_at")
+        extra["queue_wait_ms"] = (max(int((started - ready) * 1000 + 0.5), 0)
+                                  if role == "worker" and ready is not None else None)
         return self._insert("attempts", {
             "run_id": run_id, "task_id": task_id, "role": role, "agent": agent,
             "backend": backend, "model": model, "effort": effort, "label": label,
-            "status": "running", "started_at": time.time(), **extra})
+            "status": "running", "started_at": started, **extra})
 
     def set_reviewer_score(self, attempt_id: int, score: float,
                            reviewer_attempt_id: int | None) -> bool:
@@ -476,6 +493,13 @@ class Store:
         _check_score(score)
         cur = self._exec("UPDATE attempts SET human_score = ?, human_note = ?, human_rated_at = ?"
                          " WHERE id = ?", (score, note, time.time(), attempt_id))
+        return cur.rowcount == 1
+
+    def set_run_human_score(self, run_id: int, score: float, note: str | None = None) -> bool:
+        """Whole-deliverable rating, independent of attempt/reviewer scores."""
+        _check_score(score)
+        cur = self._exec("UPDATE runs SET human_score = ?, human_note = ?, human_rated_at = ? "
+                         "WHERE id = ?", (score, note, time.time(), run_id))
         return cur.rowcount == 1
 
     def set_rework(self, attempt_id: int, source: str, note: str | None = None) -> bool:

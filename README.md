@@ -152,7 +152,7 @@ The planner tags each task with a `type` (`code`, `fix`, `refactor`, `test`, `do
 `config`, `research`, else `other`), a `difficulty` (`easy`, `medium`, `hard`), the
 `files` it owns and the `interface` other tasks rely on. orch computes each task's
 dependency `depth`. When the run ends it stores per-run metrics (`run_metrics`): makespan,
-critical path and chain, bottleneck, schedule overhead, utilization, parallelism and
+busy-time critical path, latest-finish chain, legacy composite gap, utilization, parallelism and
 max parallelism, retries, reworks, cost and quality. `orch show` prints them under
 "Schedule".
 
@@ -170,6 +170,12 @@ In a git repository (`--workspace auto`, the default) orch isolates every attemp
   one merge per task). Only then is it accepted. A merge conflict counts as a failed try
   (`retry_reason = 'merge_conflict'`) and the retry starts from the current integration
   branch with the conflicting paths in its prompt.
+  Orch-created commits omit newly added `*.pyc` and `*.pyo`, even if the agent staged
+  them, without deleting the files on disk. Existing tracked bytecode and lockfiles
+  remain eligible for commits. This filter is separate from diff-size exclusions.
+  Agent-created commits are merged intact: orch does not rewrite history to strip
+  bytecode already committed by an agent, so those files can still cause conflicts.
+  Use the repository's `.gitignore` to prevent agents from committing bytecode themselves.
 - In `edit` mode, an attempt that reports success but changed no files also counts as a
   failed try (`status = 'no_changes'`), and the retry is told why. Tasks tagged
   `research`, which answer in the reply, are exempt.
@@ -562,3 +568,8 @@ pip install -e '.[dev]' && pytest
 ```
 
 The tests use fake `claude` and `codex` scripts in `tests/fakes/`, so they need no API access.
+
+For large-run preparation, use the [evaluation protocol](docs/assignment-evaluation.md)
+and [acceptance checklist](docs/assignment-acceptance-template.md). Execution timing,
+raw dispatch snapshots and `orch rate --run RUN_ID SCORE` are documented in the
+[schema contract](docs/db-schema.md); format-6 exports remain unchanged.

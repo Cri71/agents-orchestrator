@@ -7,10 +7,18 @@ from pathlib import Path
 import pytest
 
 from orch import store as store_mod
+from orch.checks import CheckResult
 from orch.cli import main
 from orch.store import SCHEMA_VERSION, SchemaTooNew, Store
 
 DOC = Path(__file__).parent.parent / "docs" / "db-schema.md"
+
+V3_COLUMNS = {
+    "runs": {"execution_started_at", "execution_finished_at"},
+    "tasks": {"execution_span_ms"},
+    "attempts": {"execution_started_at", "execution_finished_at", "execution_span_ms"},
+    "run_metrics": {"execution_makespan_ms", "execution_parallelism", "execution_utilization"},
+}
 
 V2_COLUMNS = {
     "tasks": {"size", "tags_source"},
@@ -42,6 +50,9 @@ def unversioned_db(path: Path) -> None:
     for name in ("task_outcomes", "task_rows"):
         conn.execute(f"DROP VIEW {name}")
     conn.execute("DROP INDEX idx_tasks_size")
+    for table, names in V3_COLUMNS.items():
+        for name in names:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
     for table, names in V2_COLUMNS.items():
         for name in names:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
@@ -68,7 +79,7 @@ def unversioned_db(path: Path) -> None:
 def test_fresh_database_is_current(tmp_path):
     db = tmp_path / "new.db"
     s = Store(db)
-    assert s.schema_version() == SCHEMA_VERSION == 2
+    assert s.schema_version() == SCHEMA_VERSION == 3
     for table, names in V2_COLUMNS.items():
         assert names <= cols(s, table)
     views = {r[0] for r in s.conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'")}
@@ -81,7 +92,7 @@ def test_unversioned_database_migrates_to_v2_with_backfills(tmp_path):
     db = tmp_path / "orch.db"
     unversioned_db(db)
     s = Store(db)
-    assert s.schema_version() == 2
+    assert s.schema_version() == 3
     q = lambda sql: [tuple(r) for r in s.conn.execute(sql)]
     assert q("SELECT tags_source FROM tasks ORDER BY id") == [("tagger",), ("planner",), (None,)]
     assert q("SELECT queue_wait_ms, files_changed_n FROM attempts ORDER BY id") \
@@ -101,7 +112,7 @@ def test_reopening_is_a_no_op_and_keeps_the_first_backup(tmp_path):
     backup = tmp_path / "orch.db.bak-v0"
     before = backup.stat().st_mtime_ns
     s = Store(db)
-    assert s.schema_version() == 2
+    assert s.schema_version() == 3
     s.close()
     assert backup.stat().st_mtime_ns == before
     assert [p.name for p in tmp_path.glob("*.bak-*")] == ["orch.db.bak-v0"]
@@ -117,7 +128,7 @@ def test_v1_database_migrates_and_is_backed_up(tmp_path, monkeypatch):
     s.close()
     monkeypatch.undo()
     s = Store(db)
-    assert s.schema_version() == 2 and "size" in cols(s, "tasks")
+    assert s.schema_version() == 3 and "size" in cols(s, "tasks")
     s.close()
     assert version(tmp_path / "orch.db.bak-v1") == 1
 
@@ -155,7 +166,7 @@ def test_newer_database_is_read_only(tmp_path, capsys):
     s.close()
     assert main(["--db", str(db), "runs"]) == 0
     assert main(["--db", str(db), "rate", "1", "0.5"]) == 2
-    assert "schema version 3" in capsys.readouterr().err
+    assert f"schema version {SCHEMA_VERSION + 1}" in capsys.readouterr().err
     assert version(db) == SCHEMA_VERSION + 1
 
 
@@ -195,3 +206,61 @@ def test_schema_doc_lists_every_column():
         missing = {c for c in cols(s, name) if f"`{c}`" not in m.group(1)}
         assert not missing, f"{name}: {sorted(missing)} not documented"
     s.close()
+
+
+@pytest.mark.parametrize("fail_migration", [False, True])
+def test_v2_migration_preserves_data_and_has_no_guessed_execution_times(tmp_path, monkeypatch,
+                                                                      fail_migration):
+    db = tmp_path / "v2.db"
+    monkeypatch.setattr(store_mod, "MIGRATIONS", ((2, store_mod._V2),))
+    monkeypatch.setattr(store_mod, "SCHEMA_VERSION", 2)
+    s = Store(db)
+    run = s.create_run("x", "/", {})
+    task = s.create_task(run, "t1", "title", "prompt", [], None, size="s", tags_source="planner")
+    attempt = s.start_attempt(run, task, "worker", "agent-1", "codex", attempt_no=1,
+                              ready_at=10, started_at=11, pred_success=0.9, pred_n=2, pred_w=0.5)
+    s.finish_attempt(attempt, status="ok", wall_ms=1000, cost_usd=0.1,
+                     lines_added=12, lines_removed=3, files_changed_n=1)
+    s.update_task(task, status="done", accepted_attempt_id=attempt)
+    s.set_reviewer_score(attempt, 0.8, None)
+    s.set_human_score(attempt, 0.7, "attempt note")
+    s.set_run_human_score(run, 0.6, "run note")
+    s.add_skills(attempt, [("test-skill", 12)])
+    s.add_check(run, attempt, CheckResult("pytest -q", "test", 0, True, 100, "passed"))
+    bench = s.create_bench(suite="test", cohort="post-round-d")
+    s.add_bench_result(bench_id=bench, suite="test", case_id="case", config="solo:codex",
+                       repeat_no=1, run_id=run, score=0.8)
+    s.save_run_metrics(run, {"makespan_ms": 1234, "schedule_overhead_ms": 234})
+    tables = [r[0] for r in s.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    before = {table: [dict(r) for r in s.conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+              for table in tables}
+    s.close()
+    monkeypatch.undo()
+    if fail_migration:
+        with monkeypatch.context() as patch:
+            patch.setattr(store_mod, "MIGRATIONS", ((3, (*store_mod._V3, "NOT SQL")),))
+            with pytest.raises(sqlite3.OperationalError):
+                Store(db)
+        with sqlite3.connect(db) as conn:
+            conn.row_factory = sqlite3.Row
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+            for table, names in V3_COLUMNS.items():
+                assert not names & {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for table, rows in before.items():
+                assert [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")] == rows
+    s = Store(db)
+    assert s.schema_version() == 3
+    assert version(tmp_path / "v2.db.bak-v2") == 2
+    assert s.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    for table, rows in before.items():
+        after = [dict(r) for r in s.conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+        assert [{key: row[key] for key in old} for old, row in zip(rows, after)] == rows
+        assert len(after) == len(rows)
+        assert all(row[name] is None for row in after for name in V3_COLUMNS.get(table, ()))
+    m = s.run_metrics(run)
+    assert (m["makespan_ms"], m["schedule_overhead_ms"]) == (1234, 234)
+    assert m["execution_makespan_ms"] is None
+    assert s.run(run)["execution_started_at"] is None
+    s.close()
+    Store(db).close()  # additive migration is applied once

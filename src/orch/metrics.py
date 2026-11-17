@@ -31,8 +31,8 @@ def compute_run_metrics(store: Store, run_id: int, slots: int,
 
     critical_path = max((chain_ms(k) for k in tasks), default=0)
 
-    # the actual critical chain: back from the last task to finish, through the
-    # dependency that finished last
+    # The latest-finish chain walks back through the latest-finishing dependency.
+    # It need not be the longest path by summed CLI busy time.
     ran = {k: t for k, t in tasks.items() if by_task.get(k) and t["finished_at"]}
     chain: list[str] = []
     if ran:
@@ -57,9 +57,17 @@ def compute_run_metrics(store: Store, run_id: int, slots: int,
     checks = [c for c in store.checks(run_id) if c["kind"] != "hidden"]  # bench grading
     final = [c for c in checks if c["attempt_id"] is None]
     role_ms = lambda role: sum(a["wall_ms"] or 0 for a in attempts if a["role"] == role)
+    waits = [a["queue_wait_ms"] for a in workers if a["queue_wait_ms"] is not None]
+    start, end = run["execution_started_at"], run["execution_finished_at"]
+    execution = max(0, round((end - start) * 1000)) if start is not None and end is not None else None
     costs = [a["cost_usd"] for a in attempts if a["cost_usd"] is not None]
     return {
         "slots": slots,
+        "queue_wait_mean_ms": int(sum(waits) / len(waits) + 0.5) if waits else None,
+        "queue_wait_max_ms": max(waits) if waits else None,
+        "execution_makespan_ms": execution,
+        "execution_parallelism": worker_busy / execution if execution else None,
+        "execution_utilization": worker_busy / (slots * execution) if execution and slots else None,
         "wall_ms": int(((run["finished_at"] or run["created_at"]) - run["created_at"]) * 1000),
         "plan_ms": role_ms("planner"),
         "review_ms": role_ms("reviewer"),
