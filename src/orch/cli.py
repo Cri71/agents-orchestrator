@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="apply even if the run had no final checks or they failed")
 
     rework = sub.add_parser("rework", help="mark an accepted attempt's result as needing rework")
-    rework.add_argument("attempt_id", type=int, metavar="ID", help="attempt ID from `orch show`, or run ID with --run")
+    rework.add_argument("attempt_id", type=int, help="the # column of `orch show`")
     rework.add_argument("--note")
 
     exclude = sub.add_parser("exclude", help="leave attempts out of local history and the "
