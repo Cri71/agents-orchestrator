@@ -25,3 +25,36 @@ def store(cfg):
     s = Store(cfg.db_path)
     yield s
     s.close()
+
+
+@pytest.fixture
+def ordered_fake_agents(monkeypatch):
+    """Gate c1 on side's settlement, retaining real fake CLI calls and live scheduling.
+    Fixed durations and a fixed supervisor clock make decisions exactly comparable."""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    import orch.supervisor as supervisor
+
+    run_agent = supervisor.run_agent
+    settle = supervisor.Supervisor._settle
+    released = asyncio.Event()
+
+    async def controlled(*args, **kwargs):
+        if "Your task (c1:" in args[2]:
+            await released.wait()
+        result = await run_agent(*args, **kwargs)
+        result.wall_ms = 100
+        return result
+
+    def settled(self, task, slot, result):
+        settle(self, task, slot, result)
+        if task.key == "side":
+            released.set()
+
+    monkeypatch.setattr(supervisor, "run_agent", controlled)
+    monkeypatch.setattr(supervisor.Supervisor, "_settle", settled)
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(time=lambda: 1_800_000_000.0,
+                                                          strftime=time.strftime))
+    return released.clear

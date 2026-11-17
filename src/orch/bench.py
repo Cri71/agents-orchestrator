@@ -41,6 +41,9 @@ else:  # pragma: no cover
 # this fraction of the rubric lines pass
 PASS_THRESHOLD = 0.8
 GRADES_TAG = "GRADES:"
+# benches.cohort: benches in one cohort compare directly. 'through-round-d' (set by the v2
+# migration) is every bench before the planner's size tag changed the prompts
+BENCH_COHORT = "post-round-d"
 
 
 @dataclass
@@ -363,7 +366,7 @@ class Bench:
         bench_id = self.store.create_bench(
             suite=suite_dir.name, orch_commit=gitutil.orch_commit(), prompts_hash=prompts_hash(),
             grader_profile=self.grader.spec, configs_json=json.dumps([c.name for c in configs]),
-            repeats=repeat)
+            repeats=repeat, cohort=BENCH_COHORT)
         total = len(cases) * len(configs) * repeat
         self.log(f"bench #{bench_id}: {len(cases)} case(s) x {len(configs)} config(s) x "
                  f"{repeat} repeat(s) = {total} run(s)")

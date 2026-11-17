@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable
 
-from .planner import DIFFICULTIES, PlannedTask, set_depths, shared_files
+from .planner import DIFFICULTIES, PlannedTask, combined_size, set_depths, shared_files
 
 # tuned from bench results; every threshold of the rule lives here
 AUTO_RULES = {
@@ -41,6 +41,10 @@ def _reach(tasks: list[PlannedTask]) -> dict[str, set[str]]:
     return {k: up(k) for k in deps}
 
 
+def _size_parts(tasks: list[PlannedTask]) -> tuple[str | None, ...]:
+    return tuple(s for t in tasks for s in (t.size_parts or (t.size,)))
+
+
 def _merge_pair(first: PlannedTask, second: PlannedTask) -> PlannedTask:
     """`second` depends on `first`; the merged task keeps `first`'s key."""
     parts = [first, second]
@@ -54,6 +58,7 @@ def _merge_pair(first: PlannedTask, second: PlannedTask) -> PlannedTask:
         prompt=f"{first.prompt}\n\nThen:\n{second.prompt}",
         depends_on=sorted((set(first.depends_on) | set(second.depends_on)) - {first.key, second.key}),
         type=largest.type, difficulty=hardest,
+        size=combined_size(_size_parts(parts)), size_parts=_size_parts(parts),
         files=list(dict.fromkeys(first.files + second.files)),
         interface="\n".join(i for i in (first.interface, second.interface) if i),
         merged_from=origins,
@@ -164,6 +169,8 @@ def solo_task(goal: str, tasks: list[PlannedTask]) -> PlannedTask:
     return PlannedTask(
         key="t1", title="Whole goal", prompt=goal, type=largest.type,
         difficulty=max((t.difficulty for t in tasks if t.difficulty), key=rank.get, default=None),
+        size=combined_size(_size_parts(tasks)), size_parts=_size_parts(tasks),
+        tags_source=tasks[0].tags_source,
         files=list(dict.fromkeys(f for t in tasks for f in t.files)),
         merged_from=[k for t in tasks for k in (t.merged_from or [t.key])])
 

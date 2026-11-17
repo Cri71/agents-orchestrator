@@ -754,7 +754,8 @@ def cmd_bench_report(args: argparse.Namespace, store: Store) -> int:
     rep = summarize(rows, cases, skills)
     pct = lambda x: f"{100 * x:.0f}%" if x is not None else "-"
     table = Table(title=f"Bench #{bench['id']} · {suite} · orch {(bench['orch_commit'] or '?')[:8]}"
-                        f" · prompts {bench['prompts_hash']} · grader {bench['grader_profile']}")
+                        f" · prompts {bench['prompts_hash']} · grader {bench['grader_profile']}"
+                        f" · cohort {bench['cohort'] or '?'}")
     for col in ("Config", "Runs", "Mean score", "Pass rate", f"pass^{bench['repeats']}",
                 "Median wall", "Median cost", "Ungraded"):
         table.add_column(col)

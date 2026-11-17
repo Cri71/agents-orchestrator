@@ -3,8 +3,15 @@
 
 from __future__ import annotations
 
+import fnmatch
 import subprocess
 from pathlib import Path
+
+# generated files, left out of a diff's measured size: package-manager lockfiles and
+# Python bytecode (agents running tests commit __pycache__ when there is no .gitignore)
+GENERATED_FILES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+                   "uv.lock", "Cargo.lock", "Gemfile.lock", "go.sum", "composer.lock",
+                   "Pipfile.lock", "*.pyc", "*.pyo")
 
 
 def git(cwd: Path, *args: str, check: bool = True) -> str:
@@ -35,6 +42,21 @@ def changed_paths(cwd: Path, base: str) -> list[tuple[str, str]]:
     for path in git(cwd, "ls-files", "--others", "--exclude-standard").splitlines():
         out.append(("A", path))
     return out
+
+
+def diff_size(cwd: Path, *args: str) -> tuple[int, int, int]:
+    """(lines added, lines removed, files changed) of `git diff --numstat <args>`, without
+    GENERATED_FILES. A binary file counts as a changed file with no lines."""
+    added = removed = files = 0
+    out = git(cwd, "diff", "--numstat", "--no-renames", "-z", *args)
+    for entry in filter(None, out.split("\0")):
+        plus, minus, path = entry.split("\t", 2)
+        if any(fnmatch.fnmatch(Path(path).name, pat) for pat in GENERATED_FILES):
+            continue
+        files += 1
+        if plus != "-":
+            added, removed = added + int(plus), removed + int(minus)
+    return added, removed, files
 
 
 def diff_text(cwd: Path, base: str, limit: int = 30000) -> str:

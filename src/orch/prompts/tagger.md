@@ -8,7 +8,7 @@ You are the tagger. Classify the user's goal below; do not do the work.
 
 $tags
 
-Reply with JSON only: {"type": "code", "difficulty": "medium"}
+Reply with JSON only: {"type": "code", "difficulty": "medium", "size": "s"}
 
 User goal:
 $goal
