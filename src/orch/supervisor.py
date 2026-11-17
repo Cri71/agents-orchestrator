@@ -554,13 +554,12 @@ class Supervisor:
             self.log(f"final check `{cmd}`: {'passed' if r.passed else 'FAILED'}")
 
     async def _attempt_checks(self, task: TaskState, slot: SlotState,
-                              cwd: Path) -> CheckResult | None:
+                              cwd: Path, attempt_id: int) -> CheckResult | None:
         """Checks after a successful attempt. In a shared directory another agent may be
         mid-edit, so the number of other running attempts is stored too; in a worktree
         nobody else can touch the files. With --require-checks, returns the first failed
         check that can only be this attempt's (worktree, or nobody else running)."""
         failed = None
-        attempt_id = slot.attempt_id
         slot.status, slot.task_key, slot.started = "busy", f"{task.key} checks", time.time()
         try:
             for cmd in self.cfg.checks:
@@ -576,7 +575,7 @@ class Supervisor:
                     self.log(f"{task.key}: check `{cmd}` failed (recorded only"
                              f"{f', {concurrent} other agent(s) running' if concurrent else ''})")
         finally:
-            slot.status, slot.task_key, slot.started = "idle", None, None
+            slot.task_key = task.key  # _work owns the slot through finalization
         return failed
 
     def _check_failed(self, task: TaskState, attempt_id: int, res: AgentResult,
@@ -706,36 +705,41 @@ class Supervisor:
         # a clean worktree for every attempt, from the integration branch
         wt = self.ws.new_attempt(task.key, task.attempts) if self.ws else None
         cwd = self.ws.cwd_in(wt) if wt else self.cfg.cwd
+        attempt_id = None
         try:
-            res = await self._attempt("worker", slot, prompt, task, cwd=cwd, worktree=wt)
+            attempt_id = self._start_attempt("worker", slot, task, wt)
+            res = await self._attempt("worker", slot, prompt, task, cwd=cwd, worktree=wt,
+                                      attempt_id=attempt_id)
             if res.ok:
                 _, result = split_result(res.text)
                 task.result = result
                 if result:
-                    self.store.update_attempt(slot.attempt_id, result_json=json.dumps(result))
+                    self.store.update_attempt(attempt_id, result_json=json.dumps(result))
             if res.ok and self.cfg.checks and self.cfg.checks_per_attempt():
-                failed = await self._attempt_checks(task, slot, cwd)
+                failed = await self._attempt_checks(task, slot, cwd, attempt_id)
                 if failed is not None:
-                    res = self._check_failed(task, slot.attempt_id, res, failed)
+                    res = self._check_failed(task, attempt_id, res, failed)
             if res.ok and wt:
-                res = self._merge(task, slot.attempt_id, wt, res)
+                res = self._merge(task, attempt_id, wt, res)
         except asyncio.CancelledError:
-            if slot.attempt_id is not None:
-                self.store.update_attempt(slot.attempt_id, status="cancelled", retry_reason="cancelled")
+            if attempt_id is not None:
+                self.store.update_attempt(attempt_id, status="cancelled", retry_reason="cancelled")
             raise
         except Exception as exc:
-            if slot.attempt_id is not None:
-                self.store.update_attempt(slot.attempt_id, status="failed", retry_reason="failed",
+            if attempt_id is not None:
+                self.store.update_attempt(attempt_id, status="failed", retry_reason="failed",
                                           error=str(exc))
             raise
         finally:
-            attempt_id = slot.attempt_id
             try:
                 if wt:
                     if attempt_id is not None:
                         self._record_size(attempt_id, wt)
                     self.ws.release(wt)
             finally:
+                if slot.attempt_id == attempt_id:
+                    slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
+                    slot.pred_ms = None
                 if attempt_id is not None:
                     ended = time.time()
                     self.store.update_attempt(attempt_id, execution_finished_at=ended,
@@ -816,9 +820,9 @@ class Supervisor:
                                execution_span_ms=max(0, round((task.finished - task.started) * 1000))
                                if task.started is not None else None)
 
-    async def _attempt(self, role: str, slot: SlotState, prompt: str,
-                       task: TaskState | None, cwd: Path | None = None,
-                       worktree: Path | None = None, read_only: bool = False) -> AgentResult:
+    def _start_attempt(self, role: str, slot: SlotState, task: TaskState | None,
+                       worktree: Path | None = None) -> int:
+        """Create the durable ID before a worker can yield or its slot can be reused."""
         profile = slot.profile
         extra = {"attempt_no": task.attempts, "ready_at": task.ready_at,
                  "execution_started_at": task.attempt_started} if task else {}
@@ -831,6 +835,15 @@ class Supervisor:
                                               slot.name, profile.backend, profile.model,
                                               profile.effort, slot.label, **extra)
         slot.attempt_id = attempt_id
+        return attempt_id
+
+    async def _attempt(self, role: str, slot: SlotState, prompt: str,
+                       task: TaskState | None, cwd: Path | None = None,
+                       worktree: Path | None = None, read_only: bool = False,
+                       attempt_id: int | None = None) -> AgentResult:
+        profile = slot.profile
+        if attempt_id is None:
+            attempt_id = self._start_attempt(role, slot, task, worktree)
         slot.status, slot.started = "busy", time.time()
         slot.task_key = task.key if task else role
         slot.live_tokens = 0
@@ -887,7 +900,9 @@ class Supervisor:
                 self.spent += slot.reserved or self._attempt_cost(profile, task)[0]
                 self.unknown_cost_attempts += 1
             slot.reserved = 0.0
-            slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
+            if task is None:  # workers release their slot after checks and integration
+                slot.status, slot.task_key, slot.started = "idle", None, None
+            slot.live_tokens = 0
             slot.pred_ms = None
         if limit := usage_limit_error(res):
             self.usage_limit = limit
