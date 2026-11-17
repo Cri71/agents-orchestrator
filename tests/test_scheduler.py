@@ -120,6 +120,21 @@ def test_fast_on_critical_path_cheap_on_slack(two_speeds):
     assert path == keys and cp == pytest.approx(12 * 60_000)
 
 
+def test_tail_task_takes_the_fastest_slot(two_speeds):
+    """With slack the cheap slot wins on cost; once nothing else waits to start, the last
+    task goes to the fastest predicted slot regardless of lambda."""
+    sched = Scheduler(two_speeds, MODES["medium"], [FAST, CHEAP])
+    now = time.time()
+    tasks = views(long=[], side=[], other=[])
+    tasks["long"].status, tasks["long"].running_profile = "running", CHEAP
+    tasks["long"].running_since = now  # 10 min left: side has slack for the cheap slot
+    c = sched.choose(tasks["side"], slots(FAST, CHEAP), set(), tasks, now)
+    assert c.slot == "s1" and not c.reason.startswith("tail")
+    tasks["other"].status = "running"
+    c = sched.choose(tasks["side"], slots(FAST, CHEAP), set(), tasks, now)
+    assert c.slot == "s0" and c.reason.startswith("tail: fastest predicted slot")
+
+
 def test_low_mode_takes_cheap_even_on_the_critical_path(two_speeds):
     sched = Scheduler(two_speeds, MODES["low"], [FAST, CHEAP])
     tasks = views(a=[], b=["a"])
