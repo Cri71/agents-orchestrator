@@ -319,6 +319,15 @@ Slots take the profiles in order and cycle when `-n` is larger. Claude efforts a
 `agent-1 Claude Opus 5.5 Low`. When the CLI reports the model it actually used (Claude does,
 so an alias like `opus` resolves to `claude-opus-5-5`), that model is shown and stored.
 
+### Offline Model Registry
+
+`orch models list` inspects the bundled provider metadata; `orch models show
+PROVIDER/MODEL_ID` includes evidence and explicit unknowns. Validate a reviewed update
+with `orch models validate FILE`, then copy it to a new snapshot using `orch models
+import FILE --output NEW_FILE`. Use `--registry FILE` with list/show to inspect it.
+These offline commands do not open the database, enable models or change execution,
+model overrides, pricing or user policy. See the [registry contract and limitations](docs/model-registry.md).
+
 ### Data for choosing models
 
 Every attempt stores its profile in separate columns, so you can compare models directly:

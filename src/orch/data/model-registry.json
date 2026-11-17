@@ -1,0 +1,132 @@
+{
+  "format_version": 1,
+  "generated_at": "2026-11-17T15:21:59Z",
+  "sources": [
+    {
+      "id": "openai-gpt-5-codex",
+      "kind": "provider",
+      "reference": "https://developers.openai.com/api/docs/models/gpt-5-codex",
+      "verified_at": "2026-11-17T15:21:59Z",
+      "summary": "Model page reviewed: moving model snapshot, API shutdown label, text-token list rates, limits and listed modalities/features. No local CLI access tested.",
+      "scope": null
+    },
+    {
+      "id": "anthropic-overview",
+      "kind": "provider",
+      "reference": "https://platform.claude.com/docs/en/models/overview",
+      "verified_at": "2026-11-17T15:21:59Z",
+      "summary": "Model table reviewed for the exact API ID, context/output limits and input/output/tool capabilities. Version identity, CLI access and full pricing schedule left unknown.",
+      "scope": null
+    }
+  ],
+  "models": [
+    {
+      "provider": "openai",
+      "model_id": "gpt-5-codex",
+      "version": null,
+      "lifecycle": {
+        "status": "retired",
+        "deprecated_at": null,
+        "retired_at": null
+      },
+      "availability": {
+        "api": false,
+        "cli": null
+      },
+      "backends": {
+        "codex": null
+      },
+      "limits": {
+        "context_tokens": 400000,
+        "output_tokens": 128000
+      },
+      "capabilities": {
+        "text_input": true,
+        "text_output": true,
+        "image_input": true,
+        "tool_calling": true
+      },
+      "reasoning_efforts": null,
+      "pricing": [
+        {
+          "kind": "api_list",
+          "platform": "openai-api",
+          "currency": "USD",
+          "unit_tokens": 1000000,
+          "input": "1.25",
+          "output": "10.00",
+          "cache_read": "0.125",
+          "cache_write": null,
+          "scope": "Historical model-page text-token list rates; not an offer of current access. Additional tool charges and CLI billing are not covered.",
+          "effective_from": null
+        }
+      ],
+      "evidence": {
+        "/provider": [
+          "openai-gpt-5-codex"
+        ],
+        "/model_id": [
+          "openai-gpt-5-codex"
+        ],
+        "/lifecycle/status": [
+          "openai-gpt-5-codex"
+        ],
+        "/availability/api": [
+          "openai-gpt-5-codex"
+        ],
+        "/limits": [
+          "openai-gpt-5-codex"
+        ],
+        "/capabilities": [
+          "openai-gpt-5-codex"
+        ],
+        "/pricing": [
+          "openai-gpt-5-codex"
+        ]
+      }
+    },
+    {
+      "provider": "anthropic",
+      "model_id": "claude-opus-5-5",
+      "version": null,
+      "lifecycle": {
+        "status": null,
+        "deprecated_at": null,
+        "retired_at": null
+      },
+      "availability": {
+        "api": null,
+        "cli": null
+      },
+      "backends": {
+        "claude": null
+      },
+      "limits": {
+        "context_tokens": 1000000,
+        "output_tokens": 128000
+      },
+      "capabilities": {
+        "text_input": true,
+        "text_output": true,
+        "image_input": true,
+        "tool_calling": true
+      },
+      "reasoning_efforts": null,
+      "pricing": null,
+      "evidence": {
+        "/provider": [
+          "anthropic-overview"
+        ],
+        "/model_id": [
+          "anthropic-overview"
+        ],
+        "/limits": [
+          "anthropic-overview"
+        ],
+        "/capabilities": [
+          "anthropic-overview"
+        ]
+      }
+    }
+  ]
+}

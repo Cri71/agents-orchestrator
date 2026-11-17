@@ -14,6 +14,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
+from rich.text import Text
 
 from .agents import UsageLimitError
 from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
@@ -178,6 +179,22 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("bench-report", help="report a bench: `orch bench report SUITE`")
     report.add_argument("suite", help="suite directory, or a name under ./bench/")
     report.add_argument("--bench", type=int, help="bench id (default: the latest for the suite)")
+
+    models = sub.add_parser("models", help="inspect or validate offline model registry facts")
+    model_commands = models.add_subparsers(dest="models_cmd", required=True)
+    listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
+    listing.add_argument("--registry", type=Path, help="registry JSON (default: bundled snapshot)")
+    listing.add_argument("--json", action="store_true", help="print the complete snapshot as JSON")
+    model = model_commands.add_parser("show", help="show a model's facts and evidence")
+    model.add_argument("identity", metavar="PROVIDER/MODEL_ID")
+    model.add_argument("--version", help="exact version when an identity has several records")
+    model.add_argument("--registry", type=Path, help="registry JSON (default: bundled snapshot)")
+    validate = model_commands.add_parser("validate", help="validate a registry without changing it")
+    validate.add_argument("path", type=Path)
+    importing = model_commands.add_parser("import", help="validate and copy to a new snapshot file")
+    importing.add_argument("path", type=Path)
+    importing.add_argument("--output", type=Path, required=True,
+                           help="new destination; must not already exist (never activates models)")
     return parser
 
 
@@ -187,7 +204,7 @@ READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
-                "export",
+                "export", "models",
                 "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
@@ -196,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
             argv[i:i + 2] = [f"bench-{argv[i + 1]}"]
             break
     args = build_parser().parse_args(argv)
+    if args.cmd == "models":  # offline operations must never open or migrate a database
+        return cmd_models(args)
     try:
         # a database from a newer orch can still be read, not written
         store = Store(args.db or default_db_path(),
@@ -232,6 +251,42 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         store.close()
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    from . import registry
+
+    try:
+        if args.models_cmd == "import":
+            snapshot = registry.import_snapshot(args.path, args.output)
+            print(f"Imported {snapshot.content_hash} to {args.output}; not activated")
+            return 0
+        snapshot = registry.load(args.path if args.models_cmd == "validate" else args.registry)
+        data = snapshot.as_dict()
+        if args.models_cmd == "validate":
+            print(f"Valid registry format {data['format_version']}: "
+                  f"{len(data['models'])} models; sha256 {snapshot.content_hash}")
+        elif args.models_cmd == "show":
+            model = snapshot.find(args.identity, args.version)
+            ids = {sid for refs in model["evidence"].values() for sid in refs}
+            print(json.dumps({"model": model, "sources": [s for s in data["sources"]
+                                                       if s["id"] in ids],
+                              "content_hash": snapshot.content_hash}, indent=2))
+        elif args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            table = Table(title="Model registry facts (not execution availability)")
+            for column in ("Provider", "Model ID", "Version", "API lifecycle"):
+                table.add_column(column)
+            for model in data["models"]:
+                table.add_row(*(Text(value) for value in (
+                    model["provider"], model["model_id"], model["version"] or "unknown",
+                    model["lifecycle"]["status"] or "unknown")))
+            console.print(table)
+        return 0
+    except (registry.Invalid, OSError) as exc:
+        print(f"orch models: {exc}", file=sys.stderr)
+        return 2
 
 
 def cmd_run(args: argparse.Namespace, store: Store) -> int:
