@@ -328,6 +328,11 @@ import FILE --output NEW_FILE`. Use `--registry FILE` with list/show to inspect 
 These offline commands do not open the database, enable models or change execution,
 model overrides, pricing or user policy. See the [registry contract and limitations](docs/model-registry.md).
 
+Record an advisory model recommendation for each attempt with
+`orch run "..." --router shadow`. Add `--registry FILE` to pin a specific catalog.
+`orch show RUN_ID` lists decision IDs for inspection with
+`orch routing show DECISION_ID --json`. See the [shadow routing contract](docs/model-router.md).
+
 ### Data for choosing models
 
 Every attempt stores its profile in separate columns, so you can compare models directly:

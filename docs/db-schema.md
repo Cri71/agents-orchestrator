@@ -1,7 +1,7 @@
 # orch.db schema (a versioned contract)
 
 The database (`~/.orch/orch.db`, or `--db`) records every run, task and agent attempt. Its
-schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 3.
+schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 4.
 
 `tests/test_schema.py::test_schema_doc_lists_every_column` fails if a table, view or column
 of a fresh database is missing from this file.
@@ -18,7 +18,8 @@ of a fresh database is missing from this file.
   to it. An existing copy with that name is kept, never overwritten.
 - A database whose `user_version` is newer than the running orch: `runs`, `show`, `stats`,
   `export` and `bench report` open it read-only, and every other command exits with
-  status 2 and says which version it needs.
+  status 2 and says which version it needs. The offline `models` commands bypass the
+  database. `routing show` opens a SQLite read-only connection at every version.
 - Views are not versioned data: they are dropped and recreated on every start. Their
   columns are listed here all the same.
 - **Local only** marks free text, prompts, paths and output. It never goes into
@@ -31,8 +32,8 @@ of a fresh database is missing from this file.
 | 0 | unversioned: databases from before versioning | |
 | 1 | the schema at main `70cf96b`: `SCHEMA` plus `Store._ADDED_COLUMNS` (frozen) | score split, `permission_profile`, bench hidden checks copied into `checks` |
 | 2 | `tasks.size`, `tasks.tags_source`; attempts `pred_success`, `pred_quality_se`, `pred_n`, `pred_w`, `queue_wait_ms`, `lines_added`, `lines_removed`, `files_changed_n`; run_metrics `queue_wait_mean_ms`, `queue_wait_max_ms`; runs `human_score`, `human_note`, `human_rated_at`; `benches.cohort`; index `idx_tasks_size` | `tags_source` from the run's topology for tagged tasks; `queue_wait_ms` from `started_at − ready_at` for worker attempts; `files_changed_n` from `files_changed`; the run_metrics queue aggregates from those; `cohort = 'through-round-d'` for every existing bench. The v2 prediction, diff-line and rating columns stay NULL for old rows |
-
 | 3 | runs `execution_started_at`, `execution_finished_at`; tasks `execution_span_ms`; attempts `execution_started_at`, `execution_finished_at`, `execution_span_ms`; run_metrics `execution_makespan_ms`, `execution_parallelism`, `execution_utilization` | None: historical execution boundaries were not recorded and cannot be reconstructed exactly. Legacy metrics are unchanged |
+| 4 | Immutable registry snapshots, shadow routing decisions, and nullable run and attempt references | None |
 
 Runtime collection now writes v2 size, prediction, queue-wait and rating columns.
 Export remains format 6; expanded exports and prediction dashboards are deferred.
@@ -41,11 +42,37 @@ Export remains format 6; expanded exports and prediction dashboards are deferred
 
 Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 
+### `model_registry_snapshots`
+
+| Column | Since | Meaning |
+| --- | --- | --- |
+| `id` | 4 | Snapshot ID |
+| `content_hash` | 4 | Unique SHA-256 of the canonical Phase 1 payload |
+| `payload_json` | 4 | Canonical registry JSON with original unknown values. Local only |
+| `created_at` | 4 | Time first stored |
+
+### `routing_decisions`
+
+| Column | Since | Meaning |
+| --- | --- | --- |
+| `id` | 4 | Decision ID |
+| `run_id` | 4 | Owning run and its registry pin |
+| `task_id` | 4 | Worker task, or NULL for planner and reviewer |
+| `role` | 4 | Attempt role |
+| `sequence_no` | 4 | Unique per-run decision order |
+| `created_at` | 4 | Time recorded before the invocation |
+| `decision_json` | 4 | Versioned shadow inputs, recommendation and reasons. Local only |
+
+An attempt links to at most one decision, and a decision links to at most one attempt.
+Observed model, requested profile, and execution status come from the linked attempt.
+See [Shadow Model Router](model-router.md) for the decision payload and replay contract.
+
 ### `runs`
 
 | Column | Since | Meaning |
 | --- | --- | --- |
 | `id` | 1 | |
+| `registry_snapshot_id` | 4 | Registry pinned before planning for a shadow run. NULL if off or unavailable. |
 | `prompt` | 1 | the goal. Local only |
 | `status` | 1 | planning, running, done, failed, cancelled |
 | `workdir` | 1 | Local only |
@@ -103,6 +130,7 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | Column | Since | Meaning |
 | --- | --- | --- |
 | `id`, `run_id`, `task_id` | 1 | `task_id` NULL for planner rows |
+| `routing_decision_id` | 4 | Shadow decision recorded with this attempt. NULL if off or recording failed. |
 | `role` | 1 | planner, worker, reviewer, grader |
 | `agent` | 1 | slot name |
 | `backend` | 1 | `claude` or `codex` |
