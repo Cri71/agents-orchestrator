@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from math import isfinite
 
 from .admission import (BudgetPolicy, BudgetState, CostEvidence, RequiredReserves,
@@ -101,7 +101,10 @@ class ShadowRouter:
         )
         budget = budget or BudgetState(self.policy["max_cost"], None, None)
         eligibility_policy = EligibilityPolicy()
-        budget_policy = BudgetPolicy(allow_accounted_unknowns=True)
+        budget_policy = BudgetPolicy(
+            basis=requirements.budget_basis.value if requirements.budget_basis else "estimated",
+            allow_accounted_unknowns=True,
+        )
         context = {**context, "requirements": asdict(requirements), "budget_state": asdict(budget),
                    "tool_policy_hash": self.tool_policy_hash}
         candidates = []
@@ -119,11 +122,15 @@ class ShadowRouter:
                     "k": predictor.k if predictor.k is not None else bundle.k,
                 }
         for profile in dict.fromkeys(profiles):
-            environment = (environments or {}).get(profile.backend) or Environment(
-                now=context.get("evaluated_at", 0), cli_version=versions.get(profile.backend),
-                permission=context.get("permission_profile"), workspace=context.get("workspace"),
-                passthrough=self.passthrough.get(profile.backend, False),
-                read_only=context.get("read_only", False), tool_policy_hash=self.tool_policy_hash,
+            supplied = (environments or {}).get(profile.backend) or Environment(now=0)
+            environment = replace(
+                supplied, now=context.get("evaluated_at", supplied.now),
+                cli_version=versions.get(profile.backend) if "cli_versions" in context else supplied.cli_version,
+                permission=context.get("permission_profile", supplied.permission),
+                workspace=context.get("workspace", supplied.workspace),
+                passthrough=supplied.passthrough or self.passthrough.get(profile.backend, False),
+                read_only=context.get("read_only", supplied.read_only),
+                tool_policy_hash=self.tool_policy_hash,
             )
             eligibility = evaluate_eligibility(profile, requirements, self.snapshot,
                                                environment, eligibility_policy)
@@ -170,15 +177,20 @@ class ShadowRouter:
             candidate["rank"] = rank
         recommendation = ranked[0]["profile"] if ranked else None
         return self._record(context, candidates, recommendation, reason,
-                            self.prediction_artifact if predictor is not None else None)
+                            self.prediction_artifact if predictor is not None else None,
+                            budget_policy=budget_policy)
 
     def unavailable(self, context: dict) -> dict:
         return self._record(context, [], None, "observer_error", None)
 
-    def _record(self, context, candidates, recommendation, reason, artifact):
+    def _record(self, context, candidates, recommendation, reason, artifact, *, budget_policy=None):
+        policy = self.policy if budget_policy is None else {
+            **self.policy, "budget_admission": asdict(budget_policy),
+        }
         return {"router_version": VERSION, "router_mode": "shadow",
-                "registry_hash": self.snapshot_hash, "policy": self.policy,
-                "policy_hash": self.policy_hash, "context": context,
+                "registry_hash": self.snapshot_hash, "policy": policy,
+                "policy_hash": self.policy_hash if policy == self.policy else _digest(policy),
+                "context": context,
                 "prediction_artifact": artifact, "candidates": candidates,
                 "recommendation": recommendation, "reason": reason,
                 "abstained": recommendation is None}

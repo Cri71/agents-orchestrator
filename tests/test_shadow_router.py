@@ -13,7 +13,7 @@ import pytest
 from orch import registry, supervisor
 from orch.admission import BudgetState, CostEvidence, RequiredReserves
 from orch.cli import main
-from orch.eligibility import Environment, LocalEvidence, LocalScope
+from orch.eligibility import Environment, LocalEvidence, LocalScope, Requirement, TaskRequirements
 from orch.profiles import AgentProfile
 from orch.router import ShadowRouter, recommend
 from orch.scheduler import Prediction
@@ -68,6 +68,44 @@ def test_candidates_preserve_unknowns_and_distinguish_evidence(cfg):
     verified = ShadowRouter(catalog(), cfg).observe([A], None, None, {},
                                                    environments=verified_environment())
     assert verified["recommendation"]["model"] == A.model
+
+
+@pytest.mark.parametrize("context", [
+    {"cli_versions": {"claude": "different"}},
+    {"permission_profile": "commands"},
+    {"workspace": "worktree"},
+    {"read_only": True},
+    {"evaluated_at": 100},
+])
+def test_supplied_evidence_cannot_override_invocation_scope(cfg, context):
+    decision = ShadowRouter(catalog(), cfg).observe([A], None, None, context,
+                                                   environments=verified_environment())
+    assert decision["abstained"]
+    assert "availability" in decision["candidates"][0]["constraint_evaluation"]["unknown_evidence"]
+
+
+def test_supplied_evidence_cannot_override_passthrough(cfg):
+    cfg.claude_args = ["--fixture"]
+    decision = ShadowRouter(catalog(), cfg).observe([A], None, None, {},
+                                                   environments=verified_environment())
+    assert decision["abstained"]
+    assert "cli_passthrough_unverified" in decision["candidates"][0]["reasons"]
+
+
+def test_shadow_honors_explicit_strict_billing_basis(cfg):
+    router = ShadowRouter(catalog(), cfg)
+    requirements = TaskRequirements(
+        role=Requirement("worker", "task_metadata"),
+        budget_basis=Requirement("strict_billing", "explicit"),
+    )
+    decision = router.observe(
+        [A], None, None, {}, requirements=requirements, environments=verified_environment(),
+        budget=BudgetState(10, 0, 0), estimates={A: CostEvidence(1, "estimate", "fixture")},
+    )
+    assert decision["abstained"] and decision["reason"] == "budget_blocks_candidates"
+    assert "billing_bound_unsupported" in decision["candidates"][0]["budget_admission"]["reasons"]
+    assert decision["policy"]["budget_admission"]["basis"] == "strict_billing"
+    assert decision["policy_hash"] != router.policy_hash
 
 
 @pytest.mark.parametrize("mode", ["low", "medium", "high"])

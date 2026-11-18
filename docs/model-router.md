@@ -163,8 +163,8 @@ remain readable in schema v4 and replay from their original inputs.
   hard quality floor needs caller-supplied measured quality evidence.
 - Local observations match the exact registry identity and a typed scope containing
   backend, environment, CLI version, permission profile, workspace, read-only
-  mode and tool policy. They expire
-  against the caller's clock. Provider capability claims and a CLI version probe
+  mode and tool policy. They expire at the invocation's evaluation time. Supplied
+  observations cannot replace the invocation context. Provider claims and a CLI version probe
   alone leave local support unknown. Registry v1 free-text backend claims remain
   visible as evidence references and do not establish current account access.
   The runtime currently supplies no trusted account scope or local attestations,
@@ -199,7 +199,8 @@ remain readable in schema v4 and replay from their original inputs.
   admission. Accounting can include previously charged legacy estimates when
   their presence is explicit. An uncapped run has no financial admission gate.
 - Provider API list prices, execution estimates, reported CLI costs and billed
-  amounts are distinct. The token quote helper accepts normalized, disjoint
+  amounts are distinct. An explicit budget basis is part of the recorded policy.
+  The token quote helper accepts normalized, disjoint
   token counts and a selected USD schedule. A missing rate for nonzero usage or
   a missing count leaves the amount unknown. Current CLIs lack enforceable
   billing bounds. Strict billing requires independent enforcement evidence and

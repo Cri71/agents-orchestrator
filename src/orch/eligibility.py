@@ -41,7 +41,7 @@ class TaskRequirements:
     context_tokens: Requirement[int] | None = None  # input tokens, including tool context
     output_tokens: Requirement[int] | None = None
     quality_floor: Requirement[float] | None = None
-    budget_basis: Requirement[str] | None = None  # forwarded to the separate budget evaluator
+    budget_basis: Requirement[Literal["estimated", "strict_billing"]] | None = None
     pin: Requirement[ProfilePin] | None = None
     allowed_backends: Requirement[tuple[str, ...]] | None = None
 
@@ -51,6 +51,8 @@ class TaskRequirements:
             raise ValueError("token requirements must be nonnegative")
         if self.quality_floor is not None and not 0 <= self.quality_floor.value <= 1:
             raise ValueError("quality floor must be between zero and one")
+        if self.budget_basis is not None and self.budget_basis.value not in ("estimated", "strict_billing"):
+            raise ValueError("unknown budget basis")
 
 
 @dataclass(frozen=True)
