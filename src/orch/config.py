@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .modes import DEFAULT_MODE, MODES
 from .profiles import BACKENDS, AgentProfile
+from .ranking import RANKING_POLICIES
 
 # What agents may do without a human to approve it. See "Permissions" in the README.
 #   edit:     edit files and run shell commands in a sandbox: writes only in the working
@@ -106,12 +107,18 @@ class Config:
     explore: float | None = None  # None: the mode's chance of trying an untried profile
     router: str = "off"
     registry_path: Path | None = None
+    ranking_policy: str | None = None
 
     def __post_init__(self) -> None:
         if self.router not in ("off", "shadow"):
             raise ValueError("router must be off or shadow")
         if self.registry_path is not None and self.router != "shadow":
             raise ValueError("--registry requires --router shadow")
+        if self.ranking_policy is not None:
+            if self.router != "shadow":
+                raise ValueError("--ranking-policy requires --router shadow")
+            if self.ranking_policy not in RANKING_POLICIES:
+                raise ValueError(f"unknown ranking policy: {self.ranking_policy}")
         if not 1 <= self.agents <= 10:
             raise ValueError("agents must be between 1 and 10")
         if self.max_tasks < 1 or (self.max_attempts is not None and self.max_attempts < 1):

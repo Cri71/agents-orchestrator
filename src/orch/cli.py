@@ -22,6 +22,7 @@ from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, 
                      default_db_path)
 from .modes import DEFAULT_MODE, MODES
 from .profiles import parse_spec
+from .ranking import RANKING_POLICIES
 from .store import SchemaTooNew, Store
 
 console = Console()
@@ -34,6 +35,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="record model recommendations without changing dispatch (default: off)")
     p.add_argument("--registry", type=Path,
                    help="registry snapshot for --router shadow (default: bundled)")
+    p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
+                   help="shadow recommendation policy (default: balanced)")
     p.add_argument("-n", "--agents", type=int, default=None,
                    help="parallel agents, 1-10 (default: one per --agent profile, else 10)")
     p.add_argument("-a", "--agent", action="append", default=[], metavar="SPEC",
@@ -341,6 +344,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
             router=args.router,
             registry_path=args.registry,
+            ranking_policy=args.ranking_policy,
         )
         from .supervisor import Supervisor
 

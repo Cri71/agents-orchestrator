@@ -133,7 +133,7 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
         if self.cfg.router == "off":
-            del cfg_dict["router"], cfg_dict["registry_path"]
+            del cfg_dict["router"], cfg_dict["registry_path"], cfg_dict["ranking_policy"]
         cfg_dict["resolved"] = self.cfg.resolved()
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)

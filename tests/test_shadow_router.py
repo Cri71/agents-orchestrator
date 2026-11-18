@@ -5,7 +5,7 @@ import json
 import random
 import sqlite3
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +15,8 @@ from orch.admission import BudgetState, CostEvidence, RequiredReserves
 from orch.cli import main
 from orch.eligibility import Environment, LocalEvidence, LocalScope, Requirement, TaskRequirements
 from orch.profiles import AgentProfile
-from orch.router import ShadowRouter, recommend
+from orch.ranking import MetricEvidence, RankingEvidence
+from orch.router import ShadowRouter, recommend, replay_ranking
 from orch.scheduler import Prediction
 from orch.store import Store
 
@@ -109,7 +110,7 @@ def test_shadow_honors_explicit_strict_billing_basis(cfg):
 
 
 @pytest.mark.parametrize("mode", ["low", "medium", "high"])
-def test_prediction_rank_replays_and_cold_start_uses_configured_order(cfg, mode):
+def test_prediction_rank_replays_and_cold_start_is_canonical(cfg, mode):
     cfg.mode = mode
 
     def predict(profile, *_):
@@ -119,13 +120,50 @@ def test_prediction_rank_replays_and_cold_start_uses_configured_order(cfg, mode)
 
     router = ShadowRouter(catalog(), cfg)
     model = SimpleNamespace(bundle=None, predict=predict)
-    decision = router.observe([A, B], None, model, {}, environments=verified_environment())
+    evidence = {p: RankingEvidence(latency_ms=(
+        MetricEvidence(predict(p).ms, "verified-fixture-cohort", "fixture-duration"),
+    )) for p in (A, B)}
+    decision = router.observe([A, B], None, model, {}, environments=verified_environment(),
+                              ranking_evidence=evidence)
     assert decision["recommendation"]["model"] == B.model
     assert [c["rank"] for c in decision["candidates"]] == [2, 1]
     assert recommend(json.loads(json.dumps(decision))["candidates"], decision["policy"]) == (
+        decision["recommendation"], "latency_ms")
+    legacy_policy = {k: v for k, v in decision["policy"].items() if k != "ranking_policy"}
+    assert recommend(decision["candidates"], legacy_policy) == (
         decision["recommendation"], "mode_prediction_rank")
     model.predict = lambda profile, *args: replace(predict(profile, *args), n=0, source="bundled")
-    assert router.observe([A, B], None, model, {}, environments=verified_environment())["recommendation"]["model"] == A.model
+    cold = router.observe([B, A], None, model, {}, environments=verified_environment())
+    assert cold["recommendation"]["model"] == A.model and cold["reason"] == "canonical_identity"
+    assert cold["ranking"]["confidence"] == "reduced"
+    assert recommend(cold["candidates"], legacy_policy)[0]["model"] == B.model
+
+
+def test_cost_ranking_uses_admitted_quotes_and_replays_all_evidence(cfg):
+    cfg.ranking_policy = "cost"
+    snapshot = catalog()
+    state = BudgetState(10, 0, 0)
+    estimates = {
+        profile: CostEvidence(amount, "estimate", "fixture", "shared-pricing", "shared-cohort")
+        for profile, amount in ((A, 2), (B, 1))
+    }
+    router = ShadowRouter(snapshot, cfg)
+    decision = router.observe([A, B], None, None, {}, environments=verified_environment(),
+                              budget=state, estimates=estimates)
+    saved = json.loads(json.dumps(decision))
+    replayed = replay_ranking(saved["candidates"], saved["policy"])
+    assert json.loads(json.dumps(asdict(replayed))) == saved["ranking"]
+    assert saved["ranking"]["registry_hash"] == snapshot.content_hash
+    assert saved["reason"] == "cost_usd"
+    assert saved["recommendation"]["model"] == B.model
+    assert set(saved["ranking"]["ordered"][0]["admission_evidence_refs"]) >= {
+        f"local:{B.model}", "shared-cohort", "shared-pricing",
+    }
+    estimates[B] = replace(estimates[B], price_reference=None)
+    incomplete = router.observe([B, A], None, None, {}, environments=verified_environment(),
+                                budget=state, estimates=estimates)
+    assert ("cost_usd", "missing") in incomplete["ranking"]["omitted_dimensions"]
+    assert incomplete["recommendation"]["model"] == A.model
 
 
 def test_prediction_exception_abstains(cfg):
@@ -226,7 +264,11 @@ async def test_off_and_shadow_execute_identically(cfg, tmp_path, monkeypatch, sc
                 assert d["context"]["budget"]["max_cost"] == 20
                 assert d["candidates"][0]["budget_admission"]["status"] == (
                     "admitted" if scoped else "insufficient_evidence")
-                assert d["router_version"] == 2
+                assert d["router_version"] == 3
+                assert d["ranking"]["registry_hash"] == snapshot.content_hash
+                assert all(c["budget_admission"]["status"] == "admitted"
+                           and c["eligibility"] == "eligible"
+                           for c in d["candidates"] if c["rank"] is not None)
                 assert "synthetic" not in json.dumps(d)
                 assert recommend(d["candidates"], d["policy"]) == (d["recommendation"], d["reason"])
         finally:
@@ -348,11 +390,13 @@ def test_cli_inspection_is_read_only(cfg, monkeypatch, capsys):
     monkeypatch.setenv("ORCH_CLAUDE_BIN", cfg.claude_bin)
     args = ["--db", str(cfg.cwd / "cli.db")]
     assert main([*args, "run", "g", "-C", str(cfg.cwd), "--no-tui", "--router", "shadow",
-                 "--topology", "solo", "--agent", "claude:explicit:low"]) == 0
+                 "--ranking-policy", "cost", "--topology", "solo",
+                 "--agent", "claude:explicit:low"]) == 0
     capsys.readouterr()
     assert main([*args, "routing", "show", "1", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["context"]["subrole"] == "tagger"
+    assert result["ranking"]["policy"]["name"] == "cost"
     assert result["router_mode"] == "shadow" and result["role"] == "planner"
     assert main([*args, "routing", "show", "2", "--json"]) == 0
     worker = json.loads(capsys.readouterr().out)
@@ -404,3 +448,20 @@ def test_v1_decision_is_still_readable_and_replayable(store):
     row = store.routing_decision(store.attempts(run_id)[0]["routing_decision_id"])
     assert row["actual"]["attempt_id"] == attempt and row["router_version"] == 1
     assert recommend(row["candidates"], row["policy"]) == (row["recommendation"], row["reason"])
+
+
+async def test_ranker_failure_keeps_orchestration_and_abstains(cfg, store, monkeypatch):
+    from orch import router
+
+    def broken(*args):
+        raise RuntimeError("fixture ranker failed")
+
+    monkeypatch.setattr(router, "rank_candidates", broken)
+    cfg.router = "shadow"
+    sup = supervisor.Supervisor(cfg, store)
+    run = await sup.run("g")
+    assert sup.phase == "done"
+    results = [store.routing_decision(a["routing_decision_id"]) for a in store.attempts(run)]
+    assert results
+    assert all(row["abstained"] and row["reason"] == "observer_error" for row in results)
+    assert all(row["actual"]["status"] == "ok" for row in results)
