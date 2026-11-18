@@ -1,3 +1,6 @@
+import asyncio
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +12,20 @@ from orch.store import Store
 FAKES = Path(__file__).parent / "fakes"
 CLAUDE = AgentProfile("claude")
 CODEX = AgentProfile("codex")
+
+
+def pytest_configure():
+    if sys.platform != "linux" or sys.version_info[:2] != (3, 10):
+        return
+    if not hasattr(os, "pidfd_open"):
+        return
+    try:
+        pidfd = os.pidfd_open(os.getpid())
+    except OSError:
+        return  # The kernel or sandbox cannot provide pidfds.
+    os.close(pidfd)
+    # PR #55 reproduced lost child-exit notifications with ThreadedChildWatcher.
+    asyncio.set_child_watcher(asyncio.PidfdChildWatcher())
 
 
 @pytest.fixture
@@ -31,7 +48,6 @@ def store(cfg):
 def ordered_fake_agents(monkeypatch):
     """Gate c1 on side's settlement, retaining real fake CLI calls and live scheduling.
     Fixed durations and a fixed supervisor clock make decisions exactly comparable."""
-    import asyncio
     import time
     from types import SimpleNamespace
 

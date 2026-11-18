@@ -247,21 +247,27 @@ async def test_decision_transaction_failure_keeps_attempt(cfg, store):
 
 async def test_cancellation_during_check_keeps_decision_with_its_attempt(cfg, store, monkeypatch):
     cfg.router, cfg.checks = "shadow", ["fixture"]
-    entered = asyncio.Event()
+    both_entered = asyncio.Event()
+    checks_started = 0
 
     async def check(*args):
-        entered.set()
-        await asyncio.Future()
+        nonlocal checks_started
+        checks_started += 1
+        if checks_started == 2:
+            both_entered.set()
+        await asyncio.wait_for(asyncio.Future(), timeout=5)
 
     monkeypatch.setattr(supervisor, "run_check", check)
     sup = supervisor.Supervisor(cfg, store)
     running = asyncio.create_task(sup.run("g"))
-    await asyncio.wait_for(entered.wait(), 5)
+    # The fake planner starts two workers. Cancel while both are in checks,
+    # rather than racing the other worker's asyncio subprocess read on 3.10.
+    await asyncio.wait_for(both_entered.wait(), 5)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
     workers = [a for a in store.attempts(sup.run_id) if a["role"] == "worker"]
-    assert len(workers) >= 2
+    assert len(workers) == 2
     assert len({a["routing_decision_id"] for a in workers}) == len(workers)
     for a in workers:
         d = store.routing_decision(a["routing_decision_id"])
