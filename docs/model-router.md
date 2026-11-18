@@ -1,0 +1,159 @@
+# Shadow Model Router
+
+Opt in with `--router shadow`. Orch records a recommendation for each planner,
+worker and reviewer attempt while the existing execution code chooses and runs
+the actual profile. The default is `--router off`. Both scheduler settings and
+all existing topologies, modes, overrides, checks and budgets work with shadow
+observations.
+
+```bash
+orch --db ./runs.db run "Review the public API" --router shadow
+orch --db ./runs.db run "Review the public API" --router shadow --registry ./catalog.json
+orch --db ./runs.db show 12
+orch --db ./runs.db routing show 37 --json
+```
+
+Use an ID shown in the attempt-to-decision list in `orch show`. Inspection always
+returns JSON and opens the SQLite database read-only. Missing decisions exit 1 and
+file or database errors exit 2. `--registry` requires shadow mode. The bench CLI
+retains its current options. Only `off` and `shadow` are supported.
+
+## Snapshot storage
+
+Before probing CLI versions or invoking the planner, a shadow run loads the selected
+format-1 registry or the bundled artifact. It validates the artifact, reuses the
+Phase 1 canonical JSON and SHA-256, and pins those bytes in SQLite. One snapshot row
+serves all runs with identical content. A different hash creates a new row. The
+pinning operation compares stored bytes with the validated bytes and rejects an
+attempt to change an existing pin. Later edits to the file affect only future runs.
+The registry captures provider facts and scoped local evidence. Existing pricing,
+budget accounting and user policy continue to come from their original sources.
+
+[Schema v4](db-schema.md) adds `model_registry_snapshots`, `routing_decisions`,
+`runs.registry_snapshot_id` and `attempts.routing_decision_id`. A unique index on
+the attempt reference ensures a decision has at most one linked attempt. Historical
+references stay NULL. The migration uses SQLite's backup API and a transaction.
+Concurrent versioned openers serialize backup, migration and view replacement.
+A previous Orch release can use its supported read-only reports on v4. To resume
+writes with an older release, use a retained pre-upgrade backup in a separate file.
+
+## Policy version 1
+
+Workers are evaluated against the configured fanout slots or the existing solo
+profile pool. Explicit solo profiles stay pinned. Planner retries and solo tagging
+use the configured planner. Review uses the configured reviewer or the pool permitted
+by the existing reviewer mode. A phase without a model invocation produces no
+decision. Bench grader calls remain outside this observer.
+
+Exact requested identifiers bind only when there is one registry match. Defaults,
+ambiguous matches and unavailable evidence are recorded as unknown. An explicit
+negative backend claim, retired provider API, or unsupported text modality makes
+a profile ineligible for this advisory policy. A retired API is a conservative
+policy exclusion and says nothing definitive about CLI access. A recommendation
+requires documented text input and output, a positive local backend claim and a
+successful CLI version probe. A positive claim is recorded alongside warnings that
+its scope and account access have not been verified for the current process.
+Passthrough arguments prevent a positive eligibility result. Requested effort is
+recorded as unverified for CLI execution, even where provider effort is documented.
+Unknown API list pricing and cost predictions remain separate from reported CLI
+cost and actual bills. The bundled catalog's local backend evidence is unknown,
+so abstention is expected for its default records.
+
+Worker recommendations use existing Predictor results. Planner and reviewer
+recommendations have no role-specific prediction in this version. With multiple
+eligible profiles, comparable local or blended worker estimates require at least
+five exact historical tasks for each candidate, plus a cost estimate in low and
+medium modes. The existing optimistic quality target test orders profiles that
+reach the target first. Then low uses estimated cost with retries, medium adds the
+mode's time weight, and high uses quality minus its standard error. Otherwise the
+first eligible configured profile wins. Ties preserve configured order. The rank
+and numeric inputs are stored for each candidate. The recommendation does not
+simulate dependencies, slot occupancy, retry placement, spend admission or review
+reservation. Budget figures explain the context when the recommendation was made.
+
+## Decisions and replay
+
+Each decision and its attempt insert share one SQLite transaction before the agent
+call. A later retry records its own decision. Checks and Git integration keep the
+same attempt ID. Inspection joins the decision with the attempt's status, requested
+profile and reported model identity. A match compares the requested backend, model
+and effort. The reported model remains NULL when the adapter could not resolve it.
+A status of `running` can describe an attempt whose subprocess has yet to launch.
+
+The following abbreviated example omits the context and candidate details:
+
+```json
+{
+  "id": 37,
+  "run_id": 12,
+  "task_id": 19,
+  "role": "worker",
+  "sequence_no": 3,
+  "registry_snapshot_id": 2,
+  "router_version": 1,
+  "router_mode": "shadow",
+  "recommendation": {"backend": "claude", "model": "fixture-model-a", "effort": null},
+  "reason": "configured_order",
+  "abstained": false,
+  "actual": {
+    "attempt_id": 52,
+    "agent": "agent-2",
+    "backend": "claude",
+    "model": "fixture-model-b",
+    "effort": "low",
+    "model_resolved": null,
+    "status": "ok"
+  },
+  "matches_requested_profile": false
+}
+```
+
+Full records also include the pinned registry hash, resolved advisory policy and
+hash, ordered candidates, prediction source and uncertainty, and task, permission,
+CLI and budget context. When an artifact contributes to the Predictor, its digest
+identifies the loaded bundle's parsed contents excluding its path. Candidate
+forecasts capture the Predictor's output at the decision boundary. Route records
+carry profile identifiers and structured reasons, with no raw prompt, agent output,
+passthrough arguments or credentials.
+
+Replay means rerunning the version-1 ranking with the recorded candidate
+evaluations and policy via `orch.router.recommend`. It reconstructs the original
+recommendation from the recorded inputs. It does not rerun the Predictor against
+mutable history, resolve an alias, or reproduce model output. A computation failure
+records `observer_error` if possible, and a prediction exception records
+`prediction_error`. Those are historical abstentions. If the registry cannot be
+validated or pinned, decisions record `registry_unavailable` and execution
+continues. A decision write failure rolls back both inserts. Orch logs the failure
+and attempts the normal attempt-only insert, which can itself fail if the database
+is unavailable. An unrecorded decision leaves a NULL link.
+
+## Local overhead
+
+Fifty paired runs alternated off and shadow order in a warm Python 3.14 process.
+Each used a fresh file-backed SQLite database and six deterministic in-process
+agent calls: one planner, four workers and one reviewer. Times are in milliseconds.
+
+| Measurement | Samples | p10 | p50 | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| Registry load and validation | 50 | 0.875 | 1.156 | 1.345 |
+| Snapshot persistence and run pin | 50 | 1.412 | 1.584 | 2.012 |
+| Candidate evaluation and ranking | 300 | 0.023 | 0.041 | 0.300 |
+| End-to-end off | 50 | 70.101 | 71.739 | 74.798 |
+| End-to-end shadow | 50 | 73.557 | 77.143 | 88.831 |
+| Paired shadow minus off | 50 | 0.134 | 5.619 | 15.607 |
+
+SQLite traces counted 47 write statements and commits per off run, versus
+55 write statements and 48 commits per shadow run. The eight additional
+statements were six decision inserts, one snapshot insert and one run update.
+Only snapshot pinning added a commit. These measurements describe local overhead
+with a small catalog and empty history. Real workloads, larger catalogs, and
+concurrent SQLite writers can have different costs.
+
+## Phase 3 integration points
+
+A future execution policy can consume the pinned snapshot and candidate
+evaluations. It will need independently verified runtime access and effort
+bindings, a placement interface with the existing Scheduler, and budget admission
+that reserves required review and verification before dispatch. Keep promotion
+explicit and compare actual outcomes with the off-mode baselines. Phase 2 has no
+execution consumer for recommendations.

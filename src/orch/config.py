@@ -104,8 +104,14 @@ class Config:
     # debugging only: override the predictions file's k (history weight n / (n + k))
     prior_k: float | None = None
     explore: float | None = None  # None: the mode's chance of trying an untried profile
+    router: str = "off"
+    registry_path: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.router not in ("off", "shadow"):
+            raise ValueError("router must be off or shadow")
+        if self.registry_path is not None and self.router != "shadow":
+            raise ValueError("--registry requires --router shadow")
         if not 1 <= self.agents <= 10:
             raise ValueError("agents must be between 1 and 10")
         if self.max_tasks < 1 or (self.max_attempts is not None and self.max_attempts < 1):

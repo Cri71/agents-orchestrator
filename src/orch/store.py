@@ -6,7 +6,10 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .registry import Registry
 
 
 def in_tokens_sql(alias: str = "") -> str:
@@ -225,7 +228,7 @@ VIEWS = {"task_outcomes": TASK_OUTCOMES_VIEW, "task_rows": TASK_ROWS_VIEW}
 # The DB schema version (PRAGMA user_version), a contract: docs/db-schema.md. v1 is the
 # schema before versioning (Store._migrate). Each later step only adds tables, columns,
 # indexes or backfills, runs once in one transaction, and is listed in docs/db-schema.md.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _V2 = (
     # planner-assigned size of the change, and who assigned type/difficulty/size
@@ -283,7 +286,29 @@ _V3 = (
     "ALTER TABLE run_metrics ADD COLUMN execution_utilization REAL",
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3))
+_V4 = (
+    """CREATE TABLE model_registry_snapshots (
+        id INTEGER PRIMARY KEY,
+        content_hash TEXT NOT NULL UNIQUE,
+        payload_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE routing_decisions (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER NOT NULL REFERENCES runs(id),
+        task_id INTEGER REFERENCES tasks(id),
+        role TEXT NOT NULL,
+        sequence_no INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        decision_json TEXT NOT NULL,
+        UNIQUE(run_id, sequence_no)
+    )""",
+    "ALTER TABLE runs ADD COLUMN registry_snapshot_id INTEGER REFERENCES model_registry_snapshots(id)",
+    "ALTER TABLE attempts ADD COLUMN routing_decision_id INTEGER REFERENCES routing_decisions(id)",
+    "CREATE UNIQUE INDEX idx_attempts_routing ON attempts(routing_decision_id)",
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3), (4, _V4))
 
 
 def _check_score(score: float) -> None:
@@ -296,11 +321,16 @@ class SchemaTooNew(RuntimeError):
 
 
 class Store:
-    def __init__(self, path: Path | str, read_only_if_newer: bool = False):
+    def __init__(self, path: Path | str, read_only_if_newer: bool = False, *,
+                 read_only: bool = False):
         """Opens the database and migrates it to SCHEMA_VERSION (docs/db-schema.md),
         backing up an existing file first. A database newer than this orch raises
-        SchemaTooNew, or with `read_only_if_newer` is opened read-only, unmigrated."""
+        SchemaTooNew, or with `read_only_if_newer` is opened read-only, unmigrated.
+        `read_only` bypasses database creation and migration regardless of version."""
         path = Path(path)
+        if read_only:
+            self._open_read_only(path)
+            return
         memory = str(path) == ":memory:"
         if not memory:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -313,14 +343,17 @@ class Store:
             if not read_only_if_newer:
                 raise SchemaTooNew(f"{path} has schema version {version}; this orch "
                                    f"knows up to {SCHEMA_VERSION}. Upgrade orch to write to it.")
-            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-            self.conn.row_factory = sqlite3.Row
-            self.read_only = True
+            self._open_read_only(path)
             return
         existing = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone()
         if existing and version < SCHEMA_VERSION and not memory:
-            self._backup(path, version)
+            with self.conn:
+                # Serialize backup publication and exclude migrations during the copy.
+                self.conn.execute("BEGIN IMMEDIATE")
+                version = self.schema_version()
+                if version < SCHEMA_VERSION:
+                    self._backup(path, version)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         if version < 1:
@@ -330,6 +363,7 @@ class Store:
             if version < target:
                 self._step(target, step)
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
             for name, sql in VIEWS.items():
                 self.conn.execute(f"DROP VIEW IF EXISTS {name}")
                 self.conn.execute(sql)
@@ -337,21 +371,35 @@ class Store:
     def schema_version(self) -> int:
         return self.conn.execute("PRAGMA user_version").fetchone()[0]
 
+    def _open_read_only(self, path: Path) -> None:
+        self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        self.conn.row_factory = sqlite3.Row
+        self.read_only = True
+
     def _backup(self, path: Path, version: int) -> None:
         """One copy per version jump, next to the database; an existing copy is kept."""
         dest = path.with_name(f"{path.name}.bak-v{version}")
         if dest.exists():
             return
-        out = sqlite3.connect(str(dest))
+        # Read through a separate connection while the main one holds the writer lock.
+        source = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            self.conn.backup(out)
+            out = sqlite3.connect(str(dest))
+            try:
+                source.backup(out)
+            finally:
+                out.close()
         finally:
-            out.close()
+            source.close()
 
     def _step(self, target: int, statements: tuple[str, ...]) -> None:
         """One migration in one transaction, ending with the new user_version."""
-        self.conn.execute("BEGIN")
+        self.conn.execute("BEGIN IMMEDIATE")
         try:
+            # Another opener may have migrated while this connection waited for the lock.
+            if self.schema_version() >= target:
+                self.conn.commit()
+                return
             for sql in statements:
                 self.conn.execute(sql)
             self.conn.execute(f"PRAGMA user_version = {int(target)}")
@@ -457,6 +505,27 @@ class Store:
     def update_run(self, run_id: int, **fields: Any) -> None:
         self._update("runs", run_id, fields)
 
+    def pin_registry(self, run_id: int, snapshot: Registry) -> int:
+        """Reuse identical validated bytes and pin a run once, in one transaction."""
+        digest = snapshot.content_hash
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO model_registry_snapshots(content_hash, payload_json, created_at)
+                   VALUES (?, ?, ?) ON CONFLICT(content_hash) DO NOTHING""",
+                (digest, snapshot.payload, time.time()))
+            row = self.conn.execute(
+                "SELECT id, payload_json FROM model_registry_snapshots WHERE content_hash = ?",
+                (digest,)).fetchone()
+            if row["payload_json"] != snapshot.payload:
+                raise ValueError("stored registry bytes do not match their canonical hash")
+            updated = self.conn.execute(
+                """UPDATE runs SET registry_snapshot_id = ?
+                   WHERE id = ? AND (registry_snapshot_id IS NULL OR registry_snapshot_id = ?)""",
+                (row["id"], run_id, row["id"]))
+            if updated.rowcount != 1:
+                raise ValueError("run missing or already pinned to another registry")
+            return row["id"]
+
     # tasks
     def create_task(self, run_id: int, key: str, title: str, prompt: str,
                     depends_on: list[str], preferred: str | None, **extra: Any) -> int:
@@ -470,16 +539,28 @@ class Store:
     # attempts
     def start_attempt(self, run_id: int, task_id: int | None, role: str, agent: str,
                       backend: str, model: str | None = None, effort: str | None = None,
-                      label: str | None = None, **extra: Any) -> int:
+                      label: str | None = None, *, decision_json: str | None = None,
+                      **extra: Any) -> int:
         """`extra` sets further columns, e.g. attempt_no or ready_at."""
         started = extra.pop("started_at", time.time())
         ready = extra.get("ready_at")
         extra["queue_wait_ms"] = (max(int((started - ready) * 1000 + 0.5), 0)
                                   if role == "worker" and ready is not None else None)
-        return self._insert("attempts", {
+        fields = {
             "run_id": run_id, "task_id": task_id, "role": role, "agent": agent,
             "backend": backend, "model": model, "effort": effort, "label": label,
-            "status": "running", "started_at": started, **extra})
+            "status": "running", "started_at": started, **extra}
+        if decision_json is None:
+            return self._insert("attempts", fields)
+        with self.conn:
+            decision = self.conn.execute(
+                """INSERT INTO routing_decisions
+                   (run_id, task_id, role, sequence_no, created_at, decision_json)
+                   SELECT ?, ?, ?, COALESCE(MAX(sequence_no), 0) + 1, ?, ?
+                   FROM routing_decisions WHERE run_id = ?""",
+                (run_id, task_id, role, started, decision_json, run_id))
+            fields["routing_decision_id"] = decision.lastrowid
+            return self._insert("attempts", fields, transaction_open=True)
 
     def set_reviewer_score(self, attempt_id: int, score: float,
                            reviewer_attempt_id: int | None) -> bool:
@@ -615,11 +696,12 @@ class Store:
             f"SELECT SUM(cost_usd) FROM attempts WHERE run_id = ? AND role NOT IN ({marks})",
             (run_id, *exclude_roles)).fetchone()[0]
 
-    def _insert(self, table: str, fields: dict[str, Any]) -> int:
+    def _insert(self, table: str, fields: dict[str, Any], *, transaction_open: bool = False) -> int:
         cols = ", ".join(fields)
         marks = ", ".join("?" * len(fields))
-        return self._exec(f"INSERT INTO {table} ({cols}) VALUES ({marks})",
-                          tuple(fields.values())).lastrowid
+        execute = self.conn.execute if transaction_open else self._exec
+        return execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})",
+                       tuple(fields.values())).lastrowid
 
     def _update(self, table: str, row_id: int, fields: dict[str, Any]) -> None:
         if not fields:
@@ -628,6 +710,30 @@ class Store:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
 
     # queries
+    def routing_decision(self, decision_id: int) -> dict | None:
+        if self.schema_version() < 4:
+            return None
+        row = self.conn.execute(
+            """SELECT d.*, r.registry_snapshot_id,
+                      a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
+                      a.model_resolved, a.status
+               FROM routing_decisions d JOIN attempts a ON a.routing_decision_id = d.id
+               JOIN runs r ON r.id = d.run_id
+               WHERE d.id = ?""", (decision_id,)).fetchone()
+        if row is None:
+            return None
+        result = {key: row[key] for key in
+                  ("id", "run_id", "task_id", "role", "sequence_no", "created_at",
+                   "registry_snapshot_id")}
+        result.update(json.loads(row["decision_json"]))
+        actual = {key: row[key] for key in
+                  ("attempt_id", "agent", "backend", "model", "effort", "model_resolved", "status")}
+        result["actual"] = actual
+        recommended = result["recommendation"]
+        result["matches_requested_profile"] = (None if recommended is None else
+                                               all(actual[k] == v for k, v in recommended.items()))
+        return result
+
     def runs(self, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute(
             f"""SELECT r.*, COUNT(a.id) AS n_attempts,

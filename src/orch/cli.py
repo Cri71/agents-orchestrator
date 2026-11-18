@@ -8,6 +8,7 @@ import asyncio
 import datetime as dt
 import json
 import shutil
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -29,6 +30,10 @@ EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--router", choices=("off", "shadow"), default="off",
+                   help="record model recommendations without changing dispatch (default: off)")
+    p.add_argument("--registry", type=Path,
+                   help="registry snapshot for --router shadow (default: bundled)")
     p.add_argument("-n", "--agents", type=int, default=None,
                    help="parallel agents, 1-10 (default: one per --agent profile, else 10)")
     p.add_argument("-a", "--agent", action="append", default=[], metavar="SPEC",
@@ -195,6 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
     importing.add_argument("path", type=Path)
     importing.add_argument("--output", type=Path, required=True,
                            help="new destination; must not already exist (never activates models)")
+
+    routing = sub.add_parser("routing", help="inspect a recorded shadow recommendation")
+    routing_show = routing.add_subparsers(dest="routing_cmd", required=True).add_parser("show")
+    routing_show.add_argument("decision_id", type=int)
+    routing_show.add_argument("--json", action="store_true", help="print decision JSON (default)")
     return parser
 
 
@@ -204,7 +214,7 @@ READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
-                "export", "models",
+                "export", "models", "routing",
                 "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
@@ -215,6 +225,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "models":  # offline operations must never open or migrate a database
         return cmd_models(args)
+    if args.cmd == "routing":
+        return cmd_routing(args)
     try:
         # a database from a newer orch can still be read, not written
         store = Store(args.db or default_db_path(),
@@ -327,6 +339,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             explore=args.explore,
             profiles_explicit=bool(profiles),
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
+            router=args.router,
+            registry_path=args.registry,
         )
         from .supervisor import Supervisor
 
@@ -386,6 +400,23 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             return EXIT_BUDGET
         if args.apply:
             return _apply(store, run_id, args.force)
+    return 0
+
+
+def cmd_routing(args: argparse.Namespace) -> int:
+    try:
+        store = Store(args.db or default_db_path(), read_only=True)
+        try:
+            decision = store.routing_decision(args.decision_id)
+        finally:
+            store.close()
+    except (sqlite3.Error, ValueError) as exc:
+        print(f"orch routing: {exc}", file=sys.stderr)
+        return 2
+    if decision is None:
+        print(f"orch routing: no decision #{args.decision_id}", file=sys.stderr)
+        return 1
+    print(json.dumps(decision, indent=2))
     return 0
 
 
@@ -483,10 +514,13 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
     console.print(tasks)
 
     attempts = Table(title="Agent attempts")
+    decision_ids = []
     for col in ("#", "Role", "Task", "Try", "Agent", "Model", "Status", "Wall", "In tok",
                 "Out tok", "Cache rd", "Cost", "Reviewer", "Human", "Denied", "Error"):
         attempts.add_column(col)
     for a in store.attempts(run["id"]):
+        if "routing_decision_id" in a.keys() and a["routing_decision_id"] is not None:
+            decision_ids.append(f"#{a['id']} → #{a['routing_decision_id']}")
         cost = _cost(a["cost_usd"]) + ("~" if a["cost_source"] == "estimated" else "")
         rework = " rework" if a["rework"] else ""
         attempts.add_row(str(a["id"]), a["role"], a["task_key"] or "-",
@@ -496,6 +530,8 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
                          cost, _score(a["reviewer_score"]) + rework, _score(a["human_score"]),
                          str(a["permission_denials"] or 0), (a["error"] or "")[:60])
     console.print(attempts)
+    if decision_ids:
+        console.print("Shadow routing decisions (attempt → decision): " + ", ".join(decision_ids))
     checks = store.checks(run["id"])
     if checks:
         ct = Table(title="Checks")

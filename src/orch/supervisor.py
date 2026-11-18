@@ -6,11 +6,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from . import __version__, gitutil, predictions
 from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
@@ -27,6 +28,9 @@ from .profiles import AgentProfile
 from .store import Store
 from .topology import decide, prior_minutes
 from .workspace import Workspace, repo_root
+
+if TYPE_CHECKING:
+    from .router import ShadowRouter
 
 
 @dataclass
@@ -113,6 +117,8 @@ class Supervisor:
         self.usage_limit: str | None = None  # the CLI's message, once a call hit the limit
         self.review_skipped_for_budget = False
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
+        self._shadow: ShadowRouter | None = None
+        self._shadow_cli_versions: dict[str, str | None] = {}
 
     # logging
     def log(self, msg: str) -> None:
@@ -126,6 +132,8 @@ class Supervisor:
         self.goal = goal
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
+        if self.cfg.router == "off":
+            del cfg_dict["router"], cfg_dict["registry_path"]
         cfg_dict["resolved"] = self.cfg.resolved()
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
@@ -141,7 +149,11 @@ class Supervisor:
         self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
                  f"{self.cfg.cwd}: {lineup}")
         try:
-            self.store.update_run(self.run_id, cli_versions=json.dumps(await self._cli_versions()))
+            if self.cfg.router == "shadow":
+                self._pin_registry()
+            cli_versions = await self._cli_versions()
+            self._shadow_cli_versions = cli_versions
+            self.store.update_run(self.run_id, cli_versions=json.dumps(cli_versions))
             if workspace == "worktree":
                 self._setup_workspace()
             self._set_phase("planning")
@@ -222,6 +234,21 @@ class Supervisor:
         if self.run_id is not None:
             self.store.update_run(self.run_id, status=phase)
         self.log(f"phase: {phase}")
+
+    def _pin_registry(self) -> None:
+        from . import registry
+        from .router import ShadowRouter
+
+        try:
+            snapshot = registry.load(self.cfg.registry_path)
+            self.store.pin_registry(self.run_id, snapshot)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.log(f"shadow registry unavailable ({type(exc).__name__}); continuing")
+            snapshot = None
+        try:
+            self._shadow = ShadowRouter(snapshot, self.cfg)
+        except (TypeError, ValueError) as exc:
+            self.log(f"shadow policy unavailable ({type(exc).__name__}); continuing")
 
     # planner
     async def _plan(self) -> list[PlannedTask]:
@@ -821,7 +848,7 @@ class Supervisor:
                                if task.started is not None else None)
 
     def _start_attempt(self, role: str, slot: SlotState, task: TaskState | None,
-                       worktree: Path | None = None) -> int:
+                       worktree: Path | None = None, read_only: bool = False) -> int:
         """Create the durable ID before a worker can yield or its slot can be reused."""
         profile = slot.profile
         extra = {"attempt_no": task.attempts, "ready_at": task.ready_at,
@@ -831,11 +858,64 @@ class Supervisor:
             task.sched = None
         if worktree:
             extra["worktree"] = str(worktree)
-        attempt_id = self.store.start_attempt(self.run_id, task.id if task else None, role,
-                                              slot.name, profile.backend, profile.model,
-                                              profile.effort, slot.label, **extra)
+        args = (self.run_id, task.id if task else None, role, slot.name, profile.backend,
+                profile.model, profile.effort, slot.label)
+        if self._shadow is not None:
+            try:
+                decision = self._shadow_decision(role, profile, task, read_only)
+            except Exception as exc:
+                self.log(f"shadow observation unavailable ({type(exc).__name__}); continuing")
+                decision = None
+            if decision is not None:
+                try:
+                    attempt_id = self.store.start_attempt(*args, decision_json=decision, **extra)
+                except sqlite3.Error as exc:
+                    self.log(f"shadow decision write failed ({type(exc).__name__}); recording attempt alone")
+                else:
+                    slot.attempt_id = attempt_id
+                    return attempt_id
+        attempt_id = self.store.start_attempt(*args, **extra)
         slot.attempt_id = attempt_id
         return attempt_id
+
+    def _shadow_decision(self, role: str, profile: AgentProfile, task: TaskState | None,
+                         read_only: bool) -> str | None:
+        from .router import encode
+
+        planned = task.planned if task else None
+        context = {
+            "topology": self.topology, "workspace": "worktree" if self.ws else "shared",
+            "permission_profile": PERMISSION_PROFILES[self.cfg.permissions],
+            "read_only": read_only, "cli_versions": self._shadow_cli_versions,
+            "subrole": "tagger" if role == "planner" and self.topology == "solo" else role,
+            "task": {k: getattr(planned, k) for k in
+                     ("type", "difficulty", "size", "tags_source", "depends_on", "depth")}
+            if planned else None,
+            "attempt_no": task.attempts if task else None,
+            "requirements": ["text_input", "text_output"],
+            "budget": {"max_cost": self.cfg.max_cost, "accounted_spend": self.spent,
+                       "spent_and_reserved": self._committed(),
+                       "unknown_cost_attempts": self.unknown_cost_attempts},
+        }
+        pool = [profile]
+        if role == "worker":
+            if self.topology == "fanout":
+                pool = [slot.profile for slot in self.slots]
+            elif not self.cfg.profiles_explicit:
+                pool = self.cfg.profiles
+        elif (role == "reviewer" and self.cfg.reviewer is None and self.sched
+              and self.cfg.params["reviewer"] != "planner"):
+            pool = [self.cfg.planner, *self.cfg.profiles]
+        # The current Predictor measures worker history. Do not pass it off as role evidence.
+        predictor = self.sched.pred if role == "worker" and self.sched else None
+        try:
+            return encode(self._shadow.observe(pool, planned, predictor, context))
+        except Exception as exc:
+            self.log(f"shadow observation failed ({type(exc).__name__}); continuing")
+            try:
+                return encode(self._shadow.unavailable(context))
+            except (TypeError, ValueError):
+                return None
 
     async def _attempt(self, role: str, slot: SlotState, prompt: str,
                        task: TaskState | None, cwd: Path | None = None,
@@ -843,7 +923,7 @@ class Supervisor:
                        attempt_id: int | None = None) -> AgentResult:
         profile = slot.profile
         if attempt_id is None:
-            attempt_id = self._start_attempt(role, slot, task, worktree)
+            attempt_id = self._start_attempt(role, slot, task, worktree, read_only)
         slot.status, slot.started = "busy", time.time()
         slot.task_key = task.key if task else role
         slot.live_tokens = 0

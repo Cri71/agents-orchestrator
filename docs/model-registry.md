@@ -4,7 +4,8 @@ Phase 0 establishes the compatibility contract; Phase 1 supplies offline facts,
 validation, inspection and explicit snapshot import. The registry does not select
 models, configure profiles, probe accounts or change execution. Being listed never
 enables a model. All current `run`, `bench`, profile/override, scheduler, prediction,
-price-file, database-v3 and export-format-6 behavior is retained.
+price-file and export-format-6 behavior is retained. Schema v4 adds the
+[optional shadow observations](model-router.md).
 
 ## Commands
 
@@ -142,11 +143,10 @@ The four information classes remain separate:
 - Orch-measured performance remains in existing attempts/checks/ratings/predictions, untouched.
 - User preferences and policy remain in existing CLI/configuration, untouched.
 
-The registry is imported lazily only for `models` commands. Scheduler, Predictor,
-Config, adapters, Supervisor, pricing, topology, Store, schema v3 and export format 6
-are unchanged. Models absent from the catalog remain usable through existing explicit
-CLI overrides; catalog deprecation does not block or rewrite execution. Existing
-profile parsing and extra-argument behavior remain as before.
+Orch loads the registry lazily for `models` commands and for explicitly enabled
+shadow observations. Actual dispatch, pricing, profile parsing and CLI argument
+handling still follow their existing paths. Explicit overrides can use models
+outside the catalog or with an advisory deprecation.
 
 Tests cover schema validation, explicit unknowns/zero/false, evidence, lifecycle,
 duplicate identities/keys, malformed updates, exclusive/concurrent imports and CLI
@@ -154,14 +154,7 @@ isolation. A compatibility test runs an explicitly named out-of-registry model t
 the fake CLI with registry loading disabled and checks the stored profile/effort and
 schema version. Existing execution tests provide the broader behavior baseline.
 
-## Phase 2 integration points (not implemented)
+## Shadow runs
 
-Use the immutable payload/hash as the registry snapshot input. Add any v4 snapshot
-storage and run pinning only through a separately reviewed additive migration. A
-future shadow router can consume `Registry.as_dict()` alongside existing profiles and
-predictor outputs without changing execution; it must distinguish hypothetical from
-executed profiles. Full policy/price/prediction snapshots, routing decisions, review
-reservation and stricter identity cohorts require their own contracts/tests.
-Account availability observations, authoritative tiered pricing, richer backend
-bindings and model-specific effort checks need more evidence before routing can rely
-on them. There is no Phase 2 runtime hook or automatic policy promotion in this change.
+See [Shadow Model Router](model-router.md) for snapshot pinning, decision inspection
+and replay under schema v4.
