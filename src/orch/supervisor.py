@@ -862,7 +862,7 @@ class Supervisor:
                 profile.model, profile.effort, slot.label)
         if self._shadow is not None:
             try:
-                decision = self._shadow_decision(role, profile, task, read_only)
+                decision = self._shadow_decision(role, slot, task, read_only)
             except Exception as exc:
                 self.log(f"shadow observation unavailable ({type(exc).__name__}); continuing")
                 decision = None
@@ -878,10 +878,13 @@ class Supervisor:
         slot.attempt_id = attempt_id
         return attempt_id
 
-    def _shadow_decision(self, role: str, profile: AgentProfile, task: TaskState | None,
+    def _shadow_decision(self, role: str, slot: SlotState, task: TaskState | None,
                          read_only: bool) -> str | None:
+        from .admission import BudgetState, CostEvidence, RequiredReserves
+        from .eligibility import ProfilePin, Requirement, TaskRequirements
         from .router import encode
 
+        profile = slot.profile
         planned = task.planned if task else None
         context = {
             "topology": self.topology, "workspace": "worktree" if self.ws else "shared",
@@ -892,7 +895,7 @@ class Supervisor:
                      ("type", "difficulty", "size", "tags_source", "depends_on", "depth")}
             if planned else None,
             "attempt_no": task.attempts if task else None,
-            "requirements": ["text_input", "text_output"],
+            "evaluated_at": time.time(),
             "budget": {"max_cost": self.cfg.max_cost, "accounted_spend": self.spent,
                        "spent_and_reserved": self._committed(),
                        "unknown_cost_attempts": self.unknown_cost_attempts},
@@ -903,19 +906,70 @@ class Supervisor:
                 pool = [slot.profile for slot in self.slots]
             elif not self.cfg.profiles_explicit:
                 pool = self.cfg.profiles
-        elif (role == "reviewer" and self.cfg.reviewer is None and self.sched
-              and self.cfg.params["reviewer"] != "planner"):
-            pool = [self.cfg.planner, *self.cfg.profiles]
+        elif role == "reviewer":
+            pool = self._shadow_reviewer_pool()
+        pin = None
+        if ((role == "worker" and self.cfg.profiles_explicit and len(set(pool)) == 1)
+                or (role == "planner" and self.cfg.reviewer is self.cfg.planner)
+                or (role == "reviewer" and self.cfg.reviewer is not None)):
+            pin = Requirement(ProfilePin(profile.backend, profile.model, profile.effort), "explicit")
+        elif ((role == "worker" and not self.cfg.profiles_explicit) or role == "planner"):
+            if self.cfg.model or self.cfg.effort:
+                pin = Requirement(ProfilePin(model=self.cfg.model, effort=self.cfg.effort), "explicit")
+        requirements = TaskRequirements(
+            role=Requirement(context["subrole"], "task_metadata"),
+            task_type=Requirement(planned.type, "task_metadata") if planned and planned.type else None,
+            difficulty=Requirement(planned.difficulty, "task_metadata")
+            if planned and planned.difficulty else None,
+            size=Requirement(planned.size, "task_metadata") if planned and planned.size else None,
+            workspace=Requirement(context["workspace"], "verified_environment"),
+            permission=Requirement(context["permission_profile"], "explicit"),
+            capabilities=(Requirement("text_input", "inferred"),
+                          Requirement("text_output", "inferred")),
+            budget_basis=Requirement("estimated", "inferred") if self.cfg.max_cost is not None else None,
+            pin=pin,
+        )
+
+        def quote(candidate, for_task):
+            if self.cfg.max_cost is None:
+                return CostEvidence(None, "estimate", "uncapped")
+            amount, basis = self._attempt_cost(candidate, for_task)
+            # A legacy fallback or prior priced with incomplete rates is not a
+            # covered cost quote. Keep the basis visible without inventing a price.
+            return CostEvidence(amount if basis == "local p90" else None, "estimate",
+                                f"legacy:{basis}", prediction_reference=basis)
+
+        other_reserved = sum(s.reserved for s in [*self.slots, self.special]
+                             if s is not slot and s.status == "busy")
+        # The actual worker might already have a legacy reservation. The quote
+        # replaces it hypothetically, so only other attempts are counted here.
+        state = BudgetState(self.cfg.max_cost, self.spent, other_reserved,
+                            self.unknown_cost_attempts, self.cfg.max_cost is not None,
+                            "legacy_accounted")
+        reserve_review = self.cfg.review and role != "reviewer"
+        reserves = RequiredReserves(
+            "required" if reserve_review else "disabled",
+            tuple(quote(p, None) for p in self._shadow_reviewer_pool()) if reserve_review else (),
+        )
         # The current Predictor measures worker history. Do not pass it off as role evidence.
         predictor = self.sched.pred if role == "worker" and self.sched else None
         try:
-            return encode(self._shadow.observe(pool, planned, predictor, context))
+            return encode(self._shadow.observe(
+                pool, planned, predictor, context, requirements=requirements, budget=state,
+                reserves=reserves, estimates={p: quote(p, task) for p in dict.fromkeys(pool)},
+            ))
         except Exception as exc:
             self.log(f"shadow observation failed ({type(exc).__name__}); continuing")
             try:
                 return encode(self._shadow.unavailable(context))
             except (TypeError, ValueError):
                 return None
+
+    def _shadow_reviewer_pool(self) -> list[AgentProfile]:
+        if self.cfg.reviewer is not None or self.cfg.params["reviewer"] == "planner":
+            return [self.cfg.reviewer or self.cfg.planner]
+        # Include all approved alternatives even before the planner starts.
+        return list(dict.fromkeys([self.cfg.planner, *self.cfg.profiles]))
 
     async def _attempt(self, role: str, slot: SlotState, prompt: str,
                        task: TaskState | None, cwd: Path | None = None,

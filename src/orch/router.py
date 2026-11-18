@@ -7,11 +7,16 @@ import json
 from dataclasses import asdict
 from math import isfinite
 
+from .admission import (BudgetPolicy, BudgetState, CostEvidence, RequiredReserves,
+                        evaluate_budget_admission)
 from .config import Config
+from .eligibility import (EligibilityPolicy, Environment, Requirement,
+                          TaskRequirements, evaluate_eligibility)
+from .profiles import AgentProfile
 from .registry import Registry
 from .scheduler import MIN_BUCKET, Predictor
 
-VERSION = 1
+VERSION = 2
 
 
 def encode(data) -> str:
@@ -25,9 +30,12 @@ def _digest(data) -> str:
 def _rank(candidates: list[dict], policy: dict) -> tuple[list[dict], str]:
     if any("prediction_error" in c["reasons"] for c in candidates):
         return [], "prediction_error"
-    eligible = [c for c in candidates if c["eligibility"] == "eligible"]
+    eligible = [c for c in candidates if c["eligibility"] == "eligible"
+                and c.get("budget_admission", {}).get("status", "admitted") == "admitted"]
     if not eligible:
-        return [], "no_verified_candidate"
+        return [], ("budget_blocks_candidates" if any(c["eligibility"] == "eligible"
+                                                      for c in candidates)
+                    else "no_verified_candidate")
     mode = policy["mode"]
 
     def comparable(c):
@@ -54,79 +62,48 @@ def _rank(candidates: list[dict], policy: dict) -> tuple[list[dict], str]:
 
 
 def recommend(candidates: list[dict], policy: dict) -> tuple[dict | None, str]:
-    """Replay v1 using captured candidate evaluations and resolved policy."""
+    """Replay v1 or v2 using captured candidate evaluations and resolved policy."""
     ranked, reason = _rank(candidates, policy)
     return ranked[0]["profile"] if ranked else None, reason
 
 
 class ShadowRouter:
     def __init__(self, snapshot: Registry | None, cfg: Config):
+        self.snapshot = snapshot
         self.snapshot_hash = snapshot.content_hash if snapshot else None
         self.models = snapshot.as_dict()["models"] if snapshot else []
         self.passthrough = {"claude": bool(cfg.claude_args), "codex": bool(cfg.codex_args)}
+        self.tool_policy_hash = _digest(cfg.allowed_tools) if cfg.allowed_tools else None
         self.policy = {
             "mode": cfg.mode, "lam": cfg.params["lam"],
             "quality_target": cfg.params["quality_target"], "min_history": MIN_BUCKET,
             "max_cost": cfg.max_cost, "review": cfg.review, "reviewer_tier": cfg.params["reviewer"],
             "scheduler": cfg.scheduler, "max_attempts": cfg.attempts_limit(),
             "profiles_explicit": cfg.profiles_explicit, "require_checks": cfg.checks_required(),
+            "eligibility": asdict(EligibilityPolicy()),
+            "budget_admission": asdict(BudgetPolicy(allow_accounted_unknowns=True)),
+            "review_reserve": "maximum_approved_estimate" if cfg.review else "disabled",
         }
         self.policy_hash = _digest(self.policy)
         self.prediction_artifact = None
 
-    def _binding(self, profile) -> tuple[dict | None, str, list[str]]:
-        if self.snapshot_hash is None:
-            return None, "unknown", ["registry_unavailable"]
-        matches = [m for m in self.models if m["model_id"] == profile.model]
-        if not matches:
-            reason = "cli_default_identity_unknown" if profile.model is None else "model_not_in_registry"
-            return None, "unknown", [reason]
-        if len(matches) != 1:
-            return None, "unknown", ["ambiguous_model_identity"]
-
-        model = matches[0]
-        backend = model["backends"].get(profile.backend)
-        facts = {
-            "provider": model["provider"], "model_id": model["model_id"],
-            "version": model["version"], "api_lifecycle": model["lifecycle"]["status"],
-            "provider_capabilities": model["capabilities"], "local_backend_support": backend,
-            "provider_efforts": model["reasoning_efforts"],
-            "api_list_pricing_known": bool(model["pricing"]) if model["pricing"] is not None else None,
-        }
-        reasons = ["account_access_unverified", "local_evidence_scope_unverified"]
-        eligibility = "eligible"
-        if backend is False:
-            eligibility = "ineligible"
-            reasons.append("backend_unsupported")
-        elif backend is None:
-            eligibility = "unknown"
-            reasons.append("backend_support_unknown")
-        if model["lifecycle"]["status"] == "retired":
-            eligibility = "ineligible"
-            reasons.append("provider_api_retired")
-        if self.passthrough.get(profile.backend, False):
-            if eligibility == "eligible":
-                eligibility = "unknown"
-            reasons.append("cli_passthrough_unverified")
-        if model["version"] is None:
-            reasons.append("model_version_unknown")
-        if not facts["api_list_pricing_known"]:
-            reasons.append("api_list_price_unknown")
-        for capability in ("text_input", "text_output"):
-            support = model["capabilities"].get(capability)
-            if support is False:
-                eligibility = "ineligible"
-                reasons.append(f"{capability}_unsupported")
-            elif support is None:
-                if eligibility == "eligible":
-                    eligibility = "unknown"
-                reasons.append(f"{capability}_unknown")
-        if profile.effort:
-            # Published API effort values do not establish the CLI's accepted values.
-            reasons.append("cli_effort_unverified")
-        return facts, eligibility, reasons
-
-    def observe(self, profiles, task, predictor: Predictor | None, context: dict) -> dict:
+    def observe(self, profiles, task, predictor: Predictor | None, context: dict, *,
+                requirements: TaskRequirements | None = None,
+                environments: dict[str, Environment] | None = None,
+                budget: BudgetState | None = None,
+                reserves: RequiredReserves = RequiredReserves(),
+                estimates: dict[AgentProfile, CostEvidence] | None = None) -> dict:
+        versions = context.get("cli_versions", {})
+        requirements = requirements or TaskRequirements(
+            role=Requirement(context.get("subrole", "worker"), "task_metadata"),
+            capabilities=(Requirement("text_input", "inferred"),
+                          Requirement("text_output", "inferred")),
+        )
+        budget = budget or BudgetState(self.policy["max_cost"], None, None)
+        eligibility_policy = EligibilityPolicy()
+        budget_policy = BudgetPolicy(allow_accounted_unknowns=True)
+        context = {**context, "requirements": asdict(requirements), "budget_state": asdict(budget),
+                   "tool_policy_hash": self.tool_policy_hash}
         candidates = []
         kind, difficulty = (task.type, task.difficulty) if task else (None, None)
         if predictor is not None and self.prediction_artifact is None:
@@ -142,12 +119,31 @@ class ShadowRouter:
                     "k": predictor.k if predictor.k is not None else bundle.k,
                 }
         for profile in dict.fromkeys(profiles):
-            binding, eligibility, reasons = self._binding(profile)
-            versions = context.get("cli_versions")
-            if versions is not None and versions.get(profile.backend) is None:
-                if eligibility == "eligible":
-                    eligibility = "unknown"
-                reasons.append("cli_version_unverified")
+            environment = (environments or {}).get(profile.backend) or Environment(
+                now=context.get("evaluated_at", 0), cli_version=versions.get(profile.backend),
+                permission=context.get("permission_profile"), workspace=context.get("workspace"),
+                passthrough=self.passthrough.get(profile.backend, False),
+                read_only=context.get("read_only", False), tool_policy_hash=self.tool_policy_hash,
+            )
+            eligibility = evaluate_eligibility(profile, requirements, self.snapshot,
+                                               environment, eligibility_policy)
+            reasons = [c.reason for c in eligibility.constraints if c.status != "supported"]
+            estimate = (estimates or {}).get(profile, CostEvidence(None, "estimate", "no_quote"))
+            admission = evaluate_budget_admission(budget, estimate, reserves, budget_policy)
+            reasons.extend(admission.reasons)
+            binding = None
+            if eligibility.identity is not None:
+                provider, model_id, version = eligibility.identity
+                model = next(m for m in self.models if
+                             (m["provider"], m["model_id"], m["version"]) == eligibility.identity)
+                binding = {
+                    "provider": provider, "model_id": model_id, "version": version,
+                    "api_lifecycle": model["lifecycle"]["status"],
+                    "provider_capabilities": model["capabilities"],
+                    "registry_backend_claim": model["backends"].get(profile.backend),
+                    "provider_efforts": model["reasoning_efforts"],
+                    "api_list_pricing_known": bool(model["pricing"]) if model["pricing"] is not None else None,
+                }
             prediction = None
             if predictor is not None:
                 try:
@@ -164,7 +160,10 @@ class ShadowRouter:
             if prediction is not None and prediction["cost"] is None:
                 reasons.append("prediction_cost_unknown")
             candidates.append({"profile": asdict(profile), "binding": binding,
-                               "eligibility": eligibility, "reasons": reasons,
+                               "eligibility": eligibility.status,
+                               "constraint_evaluation": {**asdict(eligibility),
+                                                         "unknown_evidence": eligibility.unknown_evidence},
+                               "budget_admission": asdict(admission), "reasons": reasons,
                                "prediction": prediction, "rank": None})
         ranked, reason = _rank(candidates, self.policy)
         for rank, candidate in enumerate(ranked, 1):

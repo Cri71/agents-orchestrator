@@ -37,7 +37,7 @@ Concurrent versioned openers serialize backup, migration and view replacement.
 A previous Orch release can use its supported read-only reports on v4. To resume
 writes with an older release, use a retained pre-upgrade backup in a separate file.
 
-## Policy version 1
+## Advisory policy and version 1 records
 
 Workers are evaluated against the configured fanout slots or the existing solo
 profile pool. Explicit solo profiles stay pinned. Planner retries and solo tagging
@@ -45,13 +45,12 @@ use the configured planner. Review uses the configured reviewer or the pool perm
 by the existing reviewer mode. A phase without a model invocation produces no
 decision. Bench grader calls remain outside this observer.
 
-Exact requested identifiers bind only when there is one registry match. Defaults,
+Version 1 bound exact requested identifiers only when there was one registry match. Defaults,
 ambiguous matches and unavailable evidence are recorded as unknown. An explicit
 negative backend claim, retired provider API, or unsupported text modality makes
 a profile ineligible for this advisory policy. A retired API is a conservative
-policy exclusion and says nothing definitive about CLI access. A recommendation
-requires documented text input and output, a positive local backend claim and a
-successful CLI version probe. A positive claim is recorded alongside warnings that
+policy exclusion and says nothing definitive about CLI access. Version 1 used documented text input and output, a positive local backend
+claim and a successful CLI version probe. A positive claim is recorded alongside warnings that
 its scope and account access have not been verified for the current process.
 Passthrough arguments prevent a positive eligibility result. Requested effort is
 recorded as unverified for CLI execution, even where provider effort is documented.
@@ -116,8 +115,9 @@ forecasts capture the Predictor's output at the decision boundary. Route records
 carry profile identifiers and structured reasons, with no raw prompt, agent output,
 passthrough arguments or credentials.
 
-Replay means rerunning the version-1 ranking with the recorded candidate
-evaluations and policy via `orch.router.recommend`. It reconstructs the original
+Replay means rerunning the ranking with the recorded candidate evaluations and
+policy via `orch.router.recommend`. Version 2 also filters by the captured budget
+verdict. A version 1 record has no such verdict and uses its original ranking. It reconstructs the original
 recommendation from the recorded inputs. It does not rerun the Predictor against
 mutable history, resolve an alias, or reproduce model output. A computation failure
 records `observer_error` if possible, and a prediction exception records
@@ -149,11 +149,86 @@ Only snapshot pinning added a commit. These measurements describe local overhead
 with a small catalog and empty history. Real workloads, larger catalogs, and
 concurrent SQLite writers can have different costs.
 
-## Phase 3 integration points
+## Phase 3A: strict eligibility and estimated admission
 
-A future execution policy can consume the pinned snapshot and candidate
-evaluations. It will need independently verified runtime access and effort
-bindings, a placement interface with the existing Scheduler, and budget admission
-that reserves required review and verification before dispatch. Keep promotion
-explicit and compare actual outcomes with the off-mode baselines. Phase 2 has no
-execution consumer for recommendations.
+New shadow decisions use router version 2. They record the typed requirements,
+individual constraint results, local and provider evidence references, pricing
+and prediction bases, and the hypothetical admission result. Phase 2 decisions
+remain readable in schema v4 and replay from their original inputs.
+
+- `evaluate_eligibility(profile, requirements, registry_snapshot, environment, policy)`
+  evaluates a configured profile. Each `Requirement` carries a value, a provenance
+  (`explicit`, `task_metadata`, `verified_environment` or `inferred`), and a
+  mandatory flag. Mode quality targets remain ranking preferences. An explicit
+  hard quality floor needs caller-supplied measured quality evidence.
+- Local observations match the exact registry identity and a typed scope containing
+  backend, environment, CLI version, permission profile, workspace, read-only
+  mode and tool policy. They expire
+  against the caller's clock. Provider capability claims and a CLI version probe
+  alone leave local support unknown. Registry v1 free-text backend claims remain
+  visible as evidence references and do not establish current account access.
+  The runtime currently supplies no trusted account scope or local attestations,
+  so existing shadow runs can abstain even when v1 would have recommended a profile.
+  There is no automatic attestation collection or new CLI switch.
+- Mandatory unknowns fail strict eligibility and remain distinct from negative
+  evidence in the individual results. Optional unknowns remain visible. Rejection
+  codes include `backend_unsupported`, `model_unavailable`, `model_retired`,
+  `model_deprecated`, `effort_unsupported`, `capability_unsupported`,
+  `capability_unknown`, `context_insufficient`, `permission_incompatible`,
+  `user_pin_conflict`, `evidence_conflict` and `evidence_expired`. A policy can
+  explicitly allow deprecated models. Pins constrain eligible results and never
+  supply missing evidence. Existing profile pools and CLI overrides retain
+  their execution semantics.
+- `evaluate_budget_admission(state, candidate, reserves, policy)` quotes a
+  hypothetical admission. It borrows the Supervisor's accounted spend and other
+  active reservations. It subtracts the largest approved required reviewer quote
+  and the sum of required paid verification quotes from the cap. Disabled and
+  optional reviews hold zero. Shadow evaluation models enabled review as required
+  before planner and worker spending. When evaluating the reviewer itself, its
+  quote is the candidate cost. Shadow re-quotes each repair or retry against
+  current state and does not pre-fund all possible retries.
+- Quotes may include explicit future repair or retry allowances. The evaluator
+  returns a result without modifying the input or claiming a reservation. For
+  concurrent admission, Phase 3B must re-evaluate against current state inside
+  the existing dispatch boundary. Two quotes against one snapshot can both fit.
+- Budget reasons include `budget_insufficient`, `candidate_cost_unknown`,
+  `review_cost_unknown`, `verification_cost_unknown`, `unknown_spend`,
+  `unknown_spend_estimated` and `billing_bound_unsupported`. Shadow uses the
+  existing local p90 as a historical estimate when available. Legacy fallback
+  and prior-token estimates with unverified rate coverage remain unknown in
+  admission. Accounting can include previously charged legacy estimates when
+  their presence is explicit. An uncapped run has no financial admission gate.
+- Provider API list prices, execution estimates, reported CLI costs and billed
+  amounts are distinct. The token quote helper accepts normalized, disjoint
+  token counts and a selected USD schedule. A missing rate for nonzero usage or
+  a missing count leaves the amount unknown. Current CLIs lack enforceable
+  billing bounds. Strict billing requires independent enforcement evidence and
+  billed accounting, and rejects the current CLI path.
+
+An abbreviated version 2 candidate for an expensive worker:
+
+```json
+{
+  "profile": {"backend": "claude", "model": "fixture-model", "effort": null},
+  "eligibility": "eligible",
+  "budget_admission": {
+    "status": "rejected",
+    "available_usd": 0.9,
+    "candidate_reservation_usd": 1.0,
+    "review_reservation_usd": 0.2,
+    "assurance": "estimated_only",
+    "reasons": ["budget_insufficient"]
+  },
+  "rank": null
+}
+```
+
+## Phase 3B integration points
+
+Supply scoped and expiring evidence from the adapter boundary, and keep exact
+user pins in the candidate configuration. Select a profile before Scheduler
+placement. Recheck estimated admission and acquire the reservation together at
+dispatch, using the existing spend and slot reservations. Reconcile the quote
+after the attempt, including repairs, retries and paid mandatory services.
+Phase 3A provides the evaluations and shadow records. The live scheduler,
+reviewer selection and production admission paths still use their existing rules.
