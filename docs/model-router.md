@@ -9,13 +9,15 @@ observations.
 ```bash
 orch --db ./runs.db run "Review the public API" --router shadow
 orch --db ./runs.db run "Review the public API" --router shadow --registry ./catalog.json
+orch --db ./runs.db run "Review the public API" --router shadow --ranking-policy cost
 orch --db ./runs.db show 12
 orch --db ./runs.db routing show 37 --json
 ```
 
 Use an ID shown in the attempt-to-decision list in `orch show`. Inspection always
 returns JSON and opens the SQLite database read-only. Missing decisions exit 1 and
-file or database errors exit 2. `--registry` requires shadow mode. The bench CLI
+file or database errors exit 2. `--registry` and `--ranking-policy` require shadow
+mode. The bench CLI
 retains its current options. Only `off` and `shadow` are supported.
 
 ## Snapshot storage
@@ -37,13 +39,15 @@ Concurrent versioned openers serialize backup, migration and view replacement.
 A previous Orch release can use its supported read-only reports on v4. To resume
 writes with an older release, use a retained pre-upgrade backup in a separate file.
 
-## Advisory policy and version 1 records
+## Candidate pools
 
 Workers are evaluated against the configured fanout slots or the existing solo
 profile pool. Explicit solo profiles stay pinned. Planner retries and solo tagging
 use the configured planner. Review uses the configured reviewer or the pool permitted
 by the existing reviewer mode. A phase without a model invocation produces no
 decision. Bench grader calls remain outside this observer.
+
+## Historical advisory policy
 
 Version 1 bound exact requested identifiers only when there was one registry match. Defaults,
 ambiguous matches and unavailable evidence are recorded as unknown. An explicit
@@ -58,8 +62,8 @@ Unknown API list pricing and cost predictions remain separate from reported CLI
 cost and actual bills. The bundled catalog's local backend evidence is unknown,
 so abstention is expected for its default records.
 
-Worker recommendations use existing Predictor results. Planner and reviewer
-recommendations have no role-specific prediction in this version. With multiple
+In versions 1 and 2, worker ranking used existing Predictor results. Planner and
+reviewer recommendations had no role-specific prediction. With multiple
 eligible profiles, comparable local or blended worker estimates require at least
 five exact historical tasks for each candidate, plus a cost estimate in low and
 medium modes. The existing optimistic quality target test orders profiles that
@@ -116,10 +120,11 @@ carry profile identifiers and structured reasons, with no raw prompt, agent outp
 passthrough arguments or credentials.
 
 Replay means rerunning the ranking with the recorded candidate evaluations and
-policy via `orch.router.recommend`. Version 2 also filters by the captured budget
-verdict. A version 1 record has no such verdict and uses its original ranking. It reconstructs the original
-recommendation from the recorded inputs. It does not rerun the Predictor against
-mutable history, resolve an alias, or reproduce model output. A computation failure
+policy via `orch.router.recommend`. Version 1 replays its original eligibility
+and ordering. Version 2 also filters by its captured budget verdict. For version 3,
+`orch.router.replay_ranking` reconstructs the full ranking from the recorded
+Phase 3A evaluations, policy, metric observations and snapshot hash. Replay uses
+no current registry, budget or Predictor state. A computation failure
 records `observer_error` if possible, and a prediction exception records
 `prediction_error`. Those are historical abstentions. If the registry cannot be
 validated or pinned, decisions record `registry_unavailable` and execution
@@ -127,7 +132,7 @@ continues. A decision write failure rolls back both inserts. Orch logs the failu
 and attempts the normal attempt-only insert, which can itself fail if the database
 is unavailable. An unrecorded decision leaves a NULL link.
 
-## Local overhead
+## Historical local overhead
 
 Fifty paired runs alternated off and shadow order in a warm Python 3.14 process.
 Each used a fresh file-backed SQLite database and six deterministic in-process
@@ -151,7 +156,7 @@ concurrent SQLite writers can have different costs.
 
 ## Phase 3A: strict eligibility and estimated admission
 
-New shadow decisions use router version 2. They record the typed requirements,
+Router version 2 introduced the typed requirements,
 individual constraint results, local and provider evidence references, pricing
 and prediction bases, and the hypothetical admission result. Phase 2 decisions
 remain readable in schema v4 and replay from their original inputs.
@@ -189,8 +194,8 @@ remain readable in schema v4 and replay from their original inputs.
   current state and does not pre-fund all possible retries.
 - Quotes may include explicit future repair or retry allowances. The evaluator
   returns a result without modifying the input or claiming a reservation. For
-  concurrent admission, Phase 3B must re-evaluate against current state inside
-  the existing dispatch boundary. Two quotes against one snapshot can both fit.
+  future live admission, dispatch must re-evaluate against current state inside
+  the existing reservation boundary. Two quotes against one snapshot can both fit.
 - Budget reasons include `budget_insufficient`, `candidate_cost_unknown`,
   `review_cost_unknown`, `verification_cost_unknown`, `unknown_spend`,
   `unknown_spend_estimated` and `billing_bound_unsupported`. Shadow uses the
@@ -224,12 +229,79 @@ An abbreviated version 2 candidate for an expensive worker:
 }
 ```
 
-## Phase 3B integration points
+## Phase 3B: deterministic shadow ranking
 
-Supply scoped and expiring evidence from the adapter boundary, and keep exact
-user pins in the candidate configuration. Select a profile before Scheduler
-placement. Recheck estimated admission and acquire the reservation together at
-dispatch, using the existing spend and slot reservations. Reconcile the quote
-after the attempt, including repairs, retries and paid mandatory services.
-Phase 3A provides the evaluations and shadow records. The live scheduler,
-reviewer selection and production admission paths still use their existing rules.
+Version 3 runs the existing eligibility and budget evaluations before ranking.
+`rank_candidates(candidates, policy, registry_hash)` is pure. Each
+`RankingCandidate` carries a profile, resolved identity, the hash used for its
+evaluation, Phase 3A verdicts and constraint references, and optional metric
+observations. The ranker accepts only an explicit `eligible` and `admitted`
+pair bound to the exact snapshot hash with a resolved model identity. An unknown,
+unsupported or rejected mandatory requirement stays excluded. With no admitted
+candidates, the result has an empty order, no recommendation and
+`no_admitted_candidates`. Shadow ranking leaves actual dispatch, retries,
+Scheduler ordering and accounting intact.
+
+Policies compare evidence lexicographically, from left to right. Higher capability
+fit and reliability are preferred. Lower cost and latency are preferred.
+
+| Policy | Comparison order |
+| --- | --- |
+| `balanced` (default) | Capability fit, cost, latency, reliability |
+| `cost` | Cost, capability fit, reliability, latency |
+| `performance` | Capability fit, reliability, latency, cost |
+| `latency` | Latency, capability fit, reliability, cost |
+
+- Capability fit counts verified support for the same set of optional constraints
+  across all admitted candidates. Mandatory constraints are already reflected in
+  admission. If there are no optional constraints, fit is not applicable.
+- Cost is an estimated USD amount. Shadow can reuse the candidate's Phase 3A
+  quote when the recorded source, pricing reference and prediction reference
+  establish a common basis. An explicit metric observation can carry its own
+  basis and reference. The quote contributes one cost criterion, and the ranker
+  never modifies or makes a reservation.
+- Latency is an observed estimate in milliseconds on a comparable basis.
+  Reliability is a verified success proportion from a comparable cohort.
+  Callers can supply scoped observations for either. Existing Predictor outputs
+  remain in diagnostics. Their provenance does not establish comparability for
+  ranking, and a predicted acceptance rate does not establish verified reliability.
+- All admitted candidates must have usable evidence on the same basis before a
+  dimension participates. Otherwise the result records why it was omitted
+  (`missing`, `conflicting` or `incomparable`) and reports reduced evidence
+  confidence. Missing optional evidence keeps a candidate in the order. Confidence
+  describes evidence coverage, with no statistical calibration.
+- The typed policy can supply an explicit ordered profile preference before
+  metric comparison. The CLI policies have no such preferences. The registry
+  has no priority field. Remaining ties use ascending canonical identity
+  (provider, model ID, version, backend, requested model, effort). A null identity
+  component sorts as the empty string. Configured profile order and execution
+  mode do not enter the v3 rank.
+
+`routing show ID --json` includes `ranking` in v3 records. It contains the
+policy and snapshot hash, ordered candidates with one-based positions, excluded
+candidates with verdicts and reasons, compared and omitted dimensions, and the
+recommendation and explanation. Candidate entries contain evidence references,
+per-dimension states, the canonical key and the first differing criterion against
+the preceding candidate (or the runner-up for the winner).
+
+For example, with these **illustrative** observations on comparable bases and
+all four candidates admitted, balanced selects A, cost selects B, performance
+selects C, and latency selects D.
+
+| Candidate | Optional capability supported | Estimated USD | Latency (ms) | Reliability |
+| --- | --- | ---: | ---: | ---: |
+| A | Yes | 2 | 300 | 0.70 |
+| B | No | 1 | 100 | 0.80 |
+| C | Yes | 3 | 200 | 0.95 |
+| D | No | 4 | 50 | 0.60 |
+
+If D has no latency observation, every policy omits the latency comparison and
+D remains admitted. If B lacks a mandatory capability or fails the budget check,
+no policy ranks B.
+
+Ordinary shadow runs currently lack scoped local attestations and verified ranking
+observations. They can abstain at eligibility or use canonical order when admission
+succeeds and comparison evidence is sparse. Broader evidence coverage requires
+scoped adapter observations and comparable execution cohorts. A future live
+selection phase would also need current admission and transactional reservation at
+dispatch.

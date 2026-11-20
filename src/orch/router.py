@@ -10,13 +10,15 @@ from math import isfinite
 from .admission import (BudgetPolicy, BudgetState, CostEvidence, RequiredReserves,
                         evaluate_budget_admission)
 from .config import Config
-from .eligibility import (EligibilityPolicy, Environment, Requirement,
+from .eligibility import (Constraint, EligibilityPolicy, Environment, Requirement,
                           TaskRequirements, evaluate_eligibility)
 from .profiles import AgentProfile
+from .ranking import (DEFAULT_RANKING_POLICY, MetricEvidence, RankingCandidate, RankingEvidence,
+                      RankingPolicy, RankingResult, rank_candidates)
 from .registry import Registry
 from .scheduler import MIN_BUCKET, Predictor
 
-VERSION = 2
+VERSION = 3
 
 
 def encode(data) -> str:
@@ -27,7 +29,7 @@ def _digest(data) -> str:
     return hashlib.sha256(encode(data).encode()).hexdigest()
 
 
-def _rank(candidates: list[dict], policy: dict) -> tuple[list[dict], str]:
+def _rank_legacy(candidates: list[dict], policy: dict) -> tuple[list[dict], str]:
     if any("prediction_error" in c["reasons"] for c in candidates):
         return [], "prediction_error"
     eligible = [c for c in candidates if c["eligibility"] == "eligible"
@@ -61,9 +63,47 @@ def _rank(candidates: list[dict], policy: dict) -> tuple[list[dict], str]:
     )), "mode_prediction_rank"
 
 
+def replay_ranking(candidates: list[dict], policy: dict) -> RankingResult:
+    """Adapt the stored evaluation records, so replay needs no live inputs."""
+    inputs = []
+    for c in candidates:
+        eligibility = c.get("constraint_evaluation", {})
+        budget = c.get("budget_admission", {})
+        identity = eligibility.get("identity")
+        budget_refs = {quote[field] for quote in budget.get("candidate_evidence", ())
+                       for field in ("price_reference", "prediction_reference") if quote.get(field)}
+        inputs.append(RankingCandidate(
+            AgentProfile(**c["profile"]), tuple(identity) if identity else None,
+            eligibility.get("registry_hash"), eligibility.get("status", "unknown"),
+            budget.get("status"),
+            tuple(Constraint(**check) for check in eligibility.get("constraints", ())),
+            tuple(budget.get("reasons", ())),
+            RankingEvidence(**{key: tuple(MetricEvidence(**item) for item in items)
+                               for key, items in c.get("ranking_evidence", {}).items()}),
+            tuple(sorted(budget_refs)),
+        ))
+    config = policy["ranking_policy"]
+    ranking_policy = RankingPolicy(config["name"],
+                                   tuple(AgentProfile(**p) for p in config["preferred_profiles"]))
+    return rank_candidates(tuple(inputs), ranking_policy, policy["ranking_registry_hash"])
+
+
+def _selection(ranking: RankingResult, candidates: list[dict]) -> tuple[dict | None, str]:
+    if ranking.recommended is not None:
+        return asdict(ranking.recommended), ranking.reason
+    if any("prediction_error" in c["reasons"] for c in candidates):
+        return None, "prediction_error"
+    if any(c["eligibility"] == "eligible" and c["budget_admission"]["status"] != "admitted"
+           for c in candidates):
+        return None, "budget_blocks_candidates"
+    return None, ranking.reason
+
+
 def recommend(candidates: list[dict], policy: dict) -> tuple[dict | None, str]:
-    """Replay v1 or v2 using captured candidate evaluations and resolved policy."""
-    ranked, reason = _rank(candidates, policy)
+    """Replay a decision using its recorded inputs and version-specific policy."""
+    if "ranking_policy" in policy:
+        return _selection(replay_ranking(candidates, policy), candidates)
+    ranked, reason = _rank_legacy(candidates, policy)
     return ranked[0]["profile"] if ranked else None, reason
 
 
@@ -83,6 +123,8 @@ class ShadowRouter:
             "eligibility": asdict(EligibilityPolicy()),
             "budget_admission": asdict(BudgetPolicy(allow_accounted_unknowns=True)),
             "review_reserve": "maximum_approved_estimate" if cfg.review else "disabled",
+            "ranking_policy": asdict(RankingPolicy(cfg.ranking_policy or DEFAULT_RANKING_POLICY)),
+            "ranking_registry_hash": self.snapshot_hash,
         }
         self.policy_hash = _digest(self.policy)
         self.prediction_artifact = None
@@ -92,7 +134,8 @@ class ShadowRouter:
                 environments: dict[str, Environment] | None = None,
                 budget: BudgetState | None = None,
                 reserves: RequiredReserves = RequiredReserves(),
-                estimates: dict[AgentProfile, CostEvidence] | None = None) -> dict:
+                estimates: dict[AgentProfile, CostEvidence] | None = None,
+                ranking_evidence: dict[AgentProfile, RankingEvidence] | None = None) -> dict:
         versions = context.get("cli_versions", {})
         requirements = requirements or TaskRequirements(
             role=Requirement(context.get("subrole", "worker"), "task_metadata"),
@@ -138,6 +181,14 @@ class ShadowRouter:
             estimate = (estimates or {}).get(profile, CostEvidence(None, "estimate", "no_quote"))
             admission = evaluate_budget_admission(budget, estimate, reserves, budget_policy)
             reasons.extend(admission.reasons)
+            evidence = (ranking_evidence or {}).get(profile, RankingEvidence())
+            if (not evidence.cost_usd and estimate.kind == "estimate" and estimate.usd is not None
+                    and estimate.price_reference and estimate.prediction_reference):
+                evidence = replace(evidence, cost_usd=(
+                    MetricEvidence(estimate.usd, encode((estimate.source, estimate.price_reference,
+                                                        estimate.prediction_reference)),
+                                   "budget_admission.candidate_evidence[0]"),
+                ))
             binding = None
             if eligibility.identity is not None:
                 provider, model_id, version = eligibility.identity
@@ -171,19 +222,22 @@ class ShadowRouter:
                                "constraint_evaluation": {**asdict(eligibility),
                                                          "unknown_evidence": eligibility.unknown_evidence},
                                "budget_admission": asdict(admission), "reasons": reasons,
-                               "prediction": prediction, "rank": None})
-        ranked, reason = _rank(candidates, self.policy)
-        for rank, candidate in enumerate(ranked, 1):
-            candidate["rank"] = rank
-        recommendation = ranked[0]["profile"] if ranked else None
+                               "prediction": prediction, "rank": None,
+                               "ranking_evidence": asdict(evidence)})
+        ranking = replay_ranking(candidates, self.policy)
+        positions = {c.profile: c.position for c in ranking.ordered}
+        for candidate in candidates:
+            candidate["rank"] = positions.get(AgentProfile(**candidate["profile"]))
+        recommendation, reason = _selection(ranking, candidates)
         return self._record(context, candidates, recommendation, reason,
                             self.prediction_artifact if predictor is not None else None,
-                            budget_policy=budget_policy)
+                            budget_policy=budget_policy, ranking=asdict(ranking))
 
     def unavailable(self, context: dict) -> dict:
         return self._record(context, [], None, "observer_error", None)
 
-    def _record(self, context, candidates, recommendation, reason, artifact, *, budget_policy=None):
+    def _record(self, context, candidates, recommendation, reason, artifact, *,
+                budget_policy=None, ranking=None):
         policy = self.policy if budget_policy is None else {
             **self.policy, "budget_admission": asdict(budget_policy),
         }
@@ -191,6 +245,7 @@ class ShadowRouter:
                 "registry_hash": self.snapshot_hash, "policy": policy,
                 "policy_hash": self.policy_hash if policy == self.policy else _digest(policy),
                 "context": context,
+                "ranking": ranking,
                 "prediction_artifact": artifact, "candidates": candidates,
                 "recommendation": recommendation, "reason": reason,
                 "abstained": recommendation is None}
