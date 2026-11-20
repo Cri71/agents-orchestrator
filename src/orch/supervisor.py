@@ -10,6 +10,7 @@ import sqlite3
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from math import fsum, isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -30,6 +31,7 @@ from .topology import decide, prior_minutes
 from .workspace import Workspace, repo_root
 
 if TYPE_CHECKING:
+    from .live_routing import Invocation
     from .router import ShadowRouter
 
 
@@ -49,6 +51,9 @@ class SlotState:
     attempt_id: int | None = None  # the attempt running, or the last one
     pred_ms: float | None = None  # predicted duration of the running attempt
     reserved: float = 0.0  # --max-cost: what the running attempt is expected to cost
+
+    route: dict | None = None
+    invocation: Invocation | None = None
 
     @property
     def backend(self) -> str:
@@ -149,9 +154,17 @@ class Supervisor:
         self.log(f"run #{self.run_id} ({self.topology}, {workspace}) started in "
                  f"{self.cfg.cwd}: {lineup}")
         try:
-            if self.cfg.router == "shadow":
+            if self.cfg.router != "off":
                 self._pin_registry()
-            cli_versions = await self._cli_versions()
+            if self.cfg.router == "rules":
+                from .live_routing import RoutingUnavailable
+
+                decision, _ = self._rules_decision("worker", self.slots[0], None, pool=self.slots)
+                if decision["recommendation"] is None:
+                    raise RoutingUnavailable(self._record_rules_abstention("worker", None, decision))
+                cli_versions = decision["context"]["cli_versions"]
+            else:
+                cli_versions = await self._cli_versions()
             self._shadow_cli_versions = cli_versions
             self.store.update_run(self.run_id, cli_versions=json.dumps(cli_versions))
             if workspace == "worktree":
@@ -189,7 +202,7 @@ class Supervisor:
                 self._set_phase("checking")
                 await self._final_checks()
             if (self.cfg.review and any(t.status == "done" for t in self.tasks.values())
-                    and self._review_fits_budget()):
+                    and (self.cfg.router == "rules" or self._review_fits_budget())):
                 self._set_phase("reviewing")
                 self.final_output = await self._review()
             else:
@@ -201,6 +214,9 @@ class Supervisor:
                 self.final_output = (self.final_output or "") + "\n\n## Budget\n" + self._budget_report()
             failed = sum(t.status != "done" for t in self.tasks.values())
             final = "done" if failed == 0 else ("failed" if failed == len(self.tasks) else "partial")
+            if self.cfg.router == "rules" and (self.unknown_cost_attempts or self.spent > self.cfg.max_cost):
+                self.log("rules budget outcome uncertain or above estimate; no further calls")
+                final = "failed"
             self._set_phase(final)
         except asyncio.CancelledError:
             self._set_phase("cancelled")
@@ -212,6 +228,8 @@ class Supervisor:
             self.log(f"run failed: {exc}")
             self._set_phase("failed")
         finally:
+            if self.cfg.router == "rules":
+                self._release_route(self.special)
             if self.ws:
                 try:
                     self.log(f"result on branch {self.ws.branch}:\n{self.ws.diff_stat() or '(no changes)'}")
@@ -243,11 +261,14 @@ class Supervisor:
             snapshot = registry.load(self.cfg.registry_path)
             self.store.pin_registry(self.run_id, snapshot)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            self.log(f"shadow registry unavailable ({type(exc).__name__}); continuing")
+            if self.cfg.router != "rules":
+                self.log(f"shadow registry unavailable ({type(exc).__name__}); continuing")
             snapshot = None
         try:
             self._shadow = ShadowRouter(snapshot, self.cfg)
         except (TypeError, ValueError) as exc:
+            if self.cfg.router == "rules":
+                raise
             self.log(f"shadow policy unavailable ({type(exc).__name__}); continuing")
 
     # planner
@@ -441,21 +462,29 @@ class Supervisor:
             lines.append("The final review was skipped.")
         return "\n".join(lines)
 
-    def _pick_slot(self, task: TaskState) -> SlotState | None:
+    def _pick_slot(self, task: TaskState, slots: list[SlotState] | None = None) -> SlotState | None:
         """Live: the scheduler's choice (None = wait). Otherwise first fit, with the
         scheduler's choice recorded next to it (shadow). Either way the attempt must fit
         --max-cost."""
+        def first_fit():
+            slot = self._free_slot(task, slots)
+            return self._budget_gate(task, slot) if slots is None else slot
+
         if not self.sched:
-            return self._budget_gate(task, self._free_slot(task))
+            return first_fit()
         try:
             now = time.time()
             views = self._task_views()
-            choice = self.sched.choose(views[task.key], self._slot_views(), task.tried_agents,
+            slot_views = self._slot_views()
+            if slots is not None:
+                names = {s.name for s in slots}
+                slot_views = [view for view in slot_views if view.name in names]
+            choice = self.sched.choose(views[task.key], slot_views, task.tried_agents,
                                        views, now, spent=self._committed(),
-                                       max_cost=self.cfg.max_cost)
+                                       max_cost=self.cfg.max_cost if slots is None else None)
         except Exception as exc:  # noqa: BLE001 - fall back to first fit
             self.log(f"scheduler failed for {task.key}: {exc}; first fit")
-            return self._budget_gate(task, self._free_slot(task))
+            return first_fit()
         by_name = {s.name: s for s in self.slots}
         if self.live:
             if choice.slot is None:
@@ -468,8 +497,9 @@ class Supervisor:
                 self._downgraded.add(task.key)
                 self.log(f"{task.key}: {choice.reason}")
         else:
-            slot = self._free_slot(task)
-        slot = self._budget_gate(task, slot)
+            slot = self._free_slot(task, slots)
+        if slots is None:
+            slot = self._budget_gate(task, slot)
         if slot is None:
             return None
         # pred_* stay the predictor's own numbers (history compares them with actuals);
@@ -636,7 +666,8 @@ class Supervisor:
                         break
                     if self._overlaps_running(task):
                         continue
-                    slot = self._pick_slot(task)
+                    slot = (self._pick_rules_slot(task) if self.cfg.router == "rules"
+                            else self._pick_slot(task))
                     if slot is None:
                         continue
                     slot.status = "busy"  # reserve now; the coroutine starts later
@@ -659,8 +690,13 @@ class Supervisor:
         finally:
             for fut in running:
                 fut.cancel()
-            if running:
-                await asyncio.gather(*running, return_exceptions=True)
+            try:
+                if running:
+                    await asyncio.gather(*running, return_exceptions=True)
+            finally:
+                if self.cfg.router == "rules":
+                    for slot in self.slots:
+                        self._release_route(slot)
             if interrupted:
                 for task in self.tasks.values():
                     if task.status in ("running", "pending"):
@@ -695,15 +731,16 @@ class Supervisor:
         return any(shared_files(task.planned.files, t.planned.files)
                    for t in self.tasks.values() if t.status == "running" and t is not task)
 
-    def _free_slot(self, task: TaskState) -> SlotState | None:
+    def _free_slot(self, task: TaskState, slots: list[SlotState] | None = None) -> SlotState | None:
         """An idle slot this task has not failed on yet. While such a slot exists
         but is busy, wait for it; reuse a tried slot only once all were tried."""
-        idle = [s for s in self.slots if s.status == "idle"]
+        slots = self.slots if slots is None else slots
+        idle = [s for s in slots if s.status == "idle"]
         fresh = [s for s in idle if s.name not in task.tried_agents]
         if fresh:
             preferred = [s for s in fresh if s.backend == task.planned.agent]
             return (preferred or fresh)[0]
-        untried_busy = any(s.name not in task.tried_agents for s in self.slots)
+        untried_busy = any(s.name not in task.tried_agents for s in slots)
         return None if untried_busy or not idle else idle[0]
 
     async def _work(self, task: TaskState, slot: SlotState) -> AgentResult:
@@ -767,6 +804,8 @@ class Supervisor:
                 if slot.attempt_id == attempt_id:
                     slot.status, slot.task_key, slot.started, slot.live_tokens = "idle", None, None, 0
                     slot.pred_ms = None
+                    if self.cfg.router == "rules":
+                        self._release_route(slot)
                 if attempt_id is not None:
                     ended = time.time()
                     self.store.update_attempt(attempt_id, execution_finished_at=ended,
@@ -860,6 +899,13 @@ class Supervisor:
             extra["worktree"] = str(worktree)
         args = (self.run_id, task.id if task else None, role, slot.name, profile.backend,
                 profile.model, profile.effort, slot.label)
+        if self.cfg.router == "rules":
+            from .router import encode
+
+            assert slot.route is not None
+            attempt_id = self.store.start_attempt(*args, decision_json=encode(slot.route), **extra)
+            slot.attempt_id = attempt_id
+            return attempt_id
         if self._shadow is not None:
             try:
                 decision = self._shadow_decision(role, slot, task, read_only)
@@ -878,12 +924,11 @@ class Supervisor:
         slot.attempt_id = attempt_id
         return attempt_id
 
-    def _shadow_decision(self, role: str, slot: SlotState, task: TaskState | None,
-                         read_only: bool) -> str | None:
+    def _routing_decision(self, role: str, slot: SlotState, task: TaskState | None,
+                          read_only: bool, *, rule_slots: list[SlotState] | None = None,
+                          invocation: Invocation | None = None) -> dict:
         from .admission import BudgetState, CostEvidence, RequiredReserves
         from .eligibility import ProfilePin, Requirement, TaskRequirements
-        from .router import encode
-
         profile = slot.profile
         planned = task.planned if task else None
         context = {
@@ -894,7 +939,8 @@ class Supervisor:
             "task": {k: getattr(planned, k) for k in
                      ("type", "difficulty", "size", "tags_source", "depends_on", "depth")}
             if planned else None,
-            "attempt_no": task.attempts if task else None,
+            "attempt_no": (task.attempts + (self.cfg.router == "rules" and task.status == "pending")
+                           if task else None),
             "evaluated_at": time.time(),
             "budget": {"max_cost": self.cfg.max_cost, "accounted_spend": self.spent,
                        "spent_and_reserved": self._committed(),
@@ -908,6 +954,8 @@ class Supervisor:
                 pool = self.cfg.profiles
         elif role == "reviewer":
             pool = self._shadow_reviewer_pool()
+        if self.cfg.router == "rules":
+            pool = [s.profile for s in rule_slots] if rule_slots is not None else [profile]
         pin = None
         if ((role == "worker" and self.cfg.profiles_explicit and len(set(pool)) == 1)
                 or (role == "planner" and self.cfg.reviewer is self.cfg.planner)
@@ -915,6 +963,11 @@ class Supervisor:
             pin = Requirement(ProfilePin(profile.backend, profile.model, profile.effort), "explicit")
         elif ((role == "worker" and not self.cfg.profiles_explicit) or role == "planner"):
             if self.cfg.model or self.cfg.effort:
+                pin = Requirement(ProfilePin(model=self.cfg.model, effort=self.cfg.effort), "explicit")
+        if self.cfg.router == "rules":
+            if role != "worker":
+                pin = Requirement(ProfilePin(profile.backend, profile.model, profile.effort), "task_metadata")
+            elif self.cfg.model or self.cfg.effort:
                 pin = Requirement(ProfilePin(model=self.cfg.model, effort=self.cfg.effort), "explicit")
         requirements = TaskRequirements(
             role=Requirement(context["subrole"], "task_metadata"),
@@ -928,6 +981,8 @@ class Supervisor:
                           Requirement("text_output", "inferred")),
             budget_basis=Requirement("estimated", "inferred") if self.cfg.max_cost is not None else None,
             pin=pin,
+            allowed_backends=Requirement(("claude",), "verified_environment")
+            if self.cfg.router == "rules" else None,
         )
 
         def quote(candidate, for_task):
@@ -939,31 +994,117 @@ class Supervisor:
             return CostEvidence(amount if basis == "local p90" else None, "estimate",
                                 f"legacy:{basis}", prediction_reference=basis)
 
-        other_reserved = sum(s.reserved for s in [*self.slots, self.special]
-                             if s is not slot and s.status == "busy")
+        rules = self.cfg.router == "rules"
+        other_reserved = (fsum if rules else sum)(s.reserved for s in [*self.slots, self.special]
+                                                 if s is not slot and s.status == "busy")
         # The actual worker might already have a legacy reservation. The quote
         # replaces it hypothetically, so only other attempts are counted here.
         state = BudgetState(self.cfg.max_cost, self.spent, other_reserved,
-                            self.unknown_cost_attempts, self.cfg.max_cost is not None,
-                            "legacy_accounted")
+                            self.unknown_cost_attempts, not rules and self.cfg.max_cost is not None,
+                            "estimated" if rules else "legacy_accounted")
         reserve_review = self.cfg.review and role != "reviewer"
-        reserves = RequiredReserves(
-            "required" if reserve_review else "disabled",
-            tuple(quote(p, None) for p in self._shadow_reviewer_pool()) if reserve_review else (),
-        )
+        reviewers = self._shadow_reviewer_pool() if reserve_review else []
+        environments = None
+        if invocation is None:
+            estimates = {p: quote(p, task) for p in dict.fromkeys(pool)}
+            reserve_quotes = tuple(quote(p, None) for p in reviewers)
+        else:
+            from .live_routing import evidence
+            attested = {p: evidence(self._shadow.snapshot, p, invocation, context["evaluated_at"])
+                        for p in dict.fromkeys([*pool, *reviewers])}
+            environments = {p: environment for p, (environment, _) in attested.items()}
+            estimates = {p: estimate for p, (_, estimate) in attested.items()}
+            reserve_quotes = tuple(estimates[p] for p in reviewers)
+            context["cli_versions"] = {"claude": invocation.version}
+            context["attestations"] = {p.spec: [e.reference for e in env.evidence]
+                                       for p, env in environments.items()}
+            context["review_attestations"] = {p.spec: context["attestations"][p.spec]
+                                              for p in reviewers}
+        reserves = RequiredReserves("required" if reserve_review else "disabled", reserve_quotes)
         # The current Predictor measures worker history. Do not pass it off as role evidence.
         predictor = self.sched.pred if role == "worker" and self.sched else None
         try:
-            return encode(self._shadow.observe(
-                pool, planned, predictor, context, requirements=requirements, budget=state,
-                reserves=reserves, estimates={p: quote(p, task) for p in dict.fromkeys(pool)},
-            ))
+            decision = self._shadow.observe(pool, planned, predictor, context, requirements=requirements,
+                                            budget=state, reserves=reserves, estimates=estimates,
+                                            **({"environments": environments} if rules else {}))
+            if self.cfg.router == "shadow":
+                from .router import encode
+                encode(decision)  # retain the original shadow serialization failure boundary
+            return decision
         except Exception as exc:
+            if self.cfg.router == "rules":
+                raise
             self.log(f"shadow observation failed ({type(exc).__name__}); continuing")
-            try:
-                return encode(self._shadow.unavailable(context))
-            except (TypeError, ValueError):
-                return None
+            return self._shadow.unavailable(context)
+
+    def _shadow_decision(self, role, slot, task, read_only) -> str | None:
+        from .router import encode
+
+        return encode(self._routing_decision(role, slot, task, read_only))
+
+    def _rules_decision(self, role, slot, task, *, pool=None):
+        from .live_routing import RoutingUnavailable, invocation
+
+        try:
+            if self._shadow.snapshot is None:
+                raise RoutingUnavailable("registry_unavailable")
+            scope = invocation(self.cfg)
+        except RoutingUnavailable as exc:
+            return {**self._shadow.unavailable({}), "reason": str(exc)}, None
+        return self._routing_decision(role, slot, task, False, rule_slots=pool, invocation=scope), scope
+
+    def _record_rules_abstention(self, role, task, decision):
+        from .router import encode
+
+        decision_id = self.store.record_abstention(
+            self.run_id, task.id if task else None, role,
+            encode({**decision, "selection": None, "reservation": None, "abstained": True}))
+        details = sorted({reason for candidate in decision["candidates"] for reason in candidate["reasons"]})
+        message = f"rules {role} abstained [{decision['reason']}] (routing decision #{decision_id})"
+        if details:
+            message += ": " + ", ".join(details)
+        self.log(message)
+        return message
+
+    def _reserve_route(self, slot, decision, scope):
+        # Runs have one event-loop owner. This claim and the admission that
+        # precedes it execute without an await or a callback into a worker.
+        assert slot.status == "idle" and slot.route is None and not slot.reserved
+        profile = asdict(slot.profile)
+        admission = next(c["budget_admission"] for c in decision["candidates"] if c["profile"] == profile)
+        assert admission["status"] == "admitted"
+        slot.reserved = admission["candidate_reservation_usd"]
+        slot.status = "busy"
+        slot.route = {**decision, "selection": {"profile": profile, "slot": slot.name,
+                                                "admission": admission},
+                      "reservation": {"estimated_usd": slot.reserved,
+                                      "review_estimate_usd": admission["review_reservation_usd"]}}
+        slot.invocation = scope
+
+    @staticmethod
+    def _release_route(slot):
+        slot.reserved = 0.0
+        slot.status, slot.task_key, slot.started = "idle", None, None
+        slot.route = slot.invocation = None
+
+    def _pick_rules_slot(self, task):
+        # Preserve the existing retry tier. Busy slots wait for their owner.
+        fresh = [s for s in self.slots if s.name not in task.tried_agents]
+        pool = [s for s in (fresh or self.slots) if s.status == "idle"]
+        if not pool:
+            return None
+        decision, scope = self._rules_decision("worker", pool[0], task, pool=pool)
+        recommendation = decision["recommendation"]
+        if recommendation is None:
+            if any(s.status == "busy" for s in self.slots):
+                return None  # retry the evaluation against reconciled spend
+            self._finish_task(task, "failed", self._record_rules_abstention("worker", task, decision))
+            return None
+        compatible = [s for s in (fresh or self.slots) if asdict(s.profile) == recommendation]
+        slot = self._pick_slot(task, compatible)
+        if slot is not None:
+            self._reserve_route(slot, decision, scope)
+        return slot
 
     def _shadow_reviewer_pool(self) -> list[AgentProfile]:
         if self.cfg.reviewer is not None or self.cfg.params["reviewer"] == "planner":
@@ -976,6 +1117,14 @@ class Supervisor:
                        worktree: Path | None = None, read_only: bool = False,
                        attempt_id: int | None = None) -> AgentResult:
         profile = slot.profile
+        rules = self.cfg.router == "rules"
+        if rules and attempt_id is None:
+            from .live_routing import RoutingUnavailable
+
+            decision, scope = self._rules_decision(role, slot, task)
+            if decision["recommendation"] is None:
+                raise RoutingUnavailable(self._record_rules_abstention(role, task, decision))
+            self._reserve_route(slot, decision, scope)
         if attempt_id is None:
             attempt_id = self._start_attempt(role, slot, task, worktree, read_only)
         slot.status, slot.started = "busy", time.time()
@@ -990,10 +1139,32 @@ class Supervisor:
                 slot.model_resolved = r.model_resolved
 
         res = AgentResult(status="cancelled", error="cancelled")
+        call_started = False
         try:
-            res = await run_agent(make_backend(profile.backend, self.cfg), profile, prompt,
-                                  cwd or self.cfg.cwd, self.cfg.task_timeout,
-                                  self.cfg.stall_timeout, on_event, read_only=read_only)
+            backend = make_backend(profile.backend, self.cfg)
+            if rules:
+                # Revalidate the claimed profile against current account/evidence
+                # and spend, with its own reservation excluded from the quote.
+                check, scope = self._rules_decision(role, slot, task)
+                original = slot.route["selection"]["admission"]
+                updated = next((c["budget_admission"] for c in check["candidates"]), None)
+                original_context = slot.route["context"]
+                if (scope != slot.invocation or check["recommendation"] != asdict(profile)
+                        or updated["candidate_evidence"] != original["candidate_evidence"]
+                        or updated["required_reserves"] != original["required_reserves"]
+                        or check["context"]["attestations"][profile.spec]
+                        != original_context["attestations"][profile.spec]
+                        or check["context"]["review_attestations"] != original_context["review_attestations"]):
+                    res.status, res.error = "failed", "live_context_changed"
+                    return res
+                backend = scope.executor(self.cfg)
+            call_started = True
+            res = await run_agent(backend, profile, prompt, cwd or self.cfg.cwd,
+                                  self.cfg.task_timeout, self.cfg.stall_timeout, on_event,
+                                  read_only=read_only)
+            if rules and (res.ok or res.model_resolved is not None) and res.model_resolved != profile.model:
+                res.status = "failed"
+                res.error = "observed_model_unknown" if res.model_resolved is None else "observed_model_mismatch"
             if res.model_resolved:
                 slot.model_resolved = res.model_resolved
             if res.ok and task:
@@ -1010,8 +1181,10 @@ class Supervisor:
             res.status, res.error = "failed", str(exc)
             raise
         finally:
+            if rules and res.cost_usd is not None and (not isfinite(res.cost_usd) or res.cost_usd < 0):
+                res.cost_usd = None
             cost_source = "reported" if res.cost_usd is not None else None
-            if res.cost_usd is None and (res.usage_reported or res.total_tokens):
+            if not rules and res.cost_usd is None and (res.usage_reported or res.total_tokens):
                 res.cost_usd = estimate_cost(
                     profile.backend, res.model_resolved or profile.model, res.input_tokens,
                     res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
@@ -1020,8 +1193,13 @@ class Supervisor:
             if not res.usage_reported and not res.total_tokens:
                 for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
                     metrics[name] = None
+            reason = None if res.ok else res.status
+            if rules and not call_started:
+                reason = "live_context_changed"
+            elif rules and res.error in ("observed_model_unknown", "observed_model_mismatch"):
+                reason = res.error
             self.store.finish_attempt(attempt_id, label=slot.label, cost_source=cost_source,
-                                      retry_reason=None if res.ok else res.status, **metrics)
+                                      retry_reason=reason, **metrics)
             self.store.add_skills(attempt_id, res.skills)
             slot.tokens += res.total_tokens
             slot.cost += res.cost_usd or 0.0
@@ -1029,13 +1207,16 @@ class Supervisor:
             self.cost += res.cost_usd or 0.0
             if res.cost_usd is not None:
                 self.spent += res.cost_usd
-            elif self.cfg.max_cost is not None:
-                # unknown cost (an unpriced model): count what it was expected to cost
-                self.spent += slot.reserved or self._attempt_cost(profile, task)[0]
+            elif self.cfg.max_cost is not None and (not rules or call_started):
+                # Unknown incurred cost blocks further rules admission. Keep
+                # the estimate in the existing accounting for reporting.
+                self.spent += slot.reserved if rules else slot.reserved or self._attempt_cost(profile, task)[0]
                 self.unknown_cost_attempts += 1
             slot.reserved = 0.0
             if task is None:  # workers release their slot after checks and integration
                 slot.status, slot.task_key, slot.started = "idle", None, None
+                if rules:
+                    self._release_route(slot)
             slot.live_tokens = 0
             slot.pred_ms = None
         if limit := usage_limit_error(res):

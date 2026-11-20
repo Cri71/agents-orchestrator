@@ -1,4 +1,4 @@
-# Shadow Model Router
+# Model Router
 
 Opt in with `--router shadow`. Orch records a recommendation for each planner,
 worker and reviewer attempt while the existing execution code chooses and runs
@@ -14,15 +14,14 @@ orch --db ./runs.db show 12
 orch --db ./runs.db routing show 37 --json
 ```
 
-Use an ID shown in the attempt-to-decision list in `orch show`. Inspection always
+Use a decision ID shown by `orch show`. Inspection always
 returns JSON and opens the SQLite database read-only. Missing decisions exit 1 and
-file or database errors exit 2. `--registry` and `--ranking-policy` require shadow
-mode. The bench CLI
-retains its current options. Only `off` and `shadow` are supported.
+file or database errors exit 2. `--registry` and `--ranking-policy` apply to
+`shadow` and `rules`. The bench CLI retains its current options.
 
 ## Snapshot storage
 
-Before probing CLI versions or invoking the planner, a shadow run loads the selected
+Before probing CLI versions or invoking the planner, a shadow or rules run loads the selected
 format-1 registry or the bundled artifact. It validates the artifact, reuses the
 Phase 1 canonical JSON and SHA-256, and pins those bytes in SQLite. One snapshot row
 serves all runs with identical content. A different hash creates a new row. The
@@ -302,6 +301,112 @@ no policy ranks B.
 Ordinary shadow runs currently lack scoped local attestations and verified ranking
 observations. They can abstain at eligibility or use canonical order when admission
 succeeds and comparison evidence is sparse. Broader evidence coverage requires
-scoped adapter observations and comparable execution cohorts. A future live
-selection phase would also need current admission and transactional reservation at
-dispatch.
+scoped adapter observations and comparable execution cohorts.
+
+## Phase 3C: live rules routing
+
+Rules mode requires an explicit opt-in. The initial live path is shared-workspace
+fanout on Linux with the existing Claude executor, first-party Claude OAuth,
+`edit` permissions and a finite positive `--max-cost`. Tool overrides, CLI
+passthrough, alternative providers, solo/auto topology, and worktrees are outside
+this scope. Both existing scheduler settings are available.
+
+Use a reviewed registry whose exact Anthropic model IDs have known, allowed
+lifecycle and text capability evidence. An explicit effort requires corresponding
+registry evidence. The bundled catalog can abstain because it leaves some of these
+facts unknown. The following uses illustrative **per-invocation estimates**.
+Set the shell variables to exact IDs in your reviewed catalog and use estimates
+appropriate to your workload.
+
+```bash
+orch models validate ./catalog.json
+orch routing verify --registry ./catalog.json -C "$PWD" --agent "claude:$PLANNER_MODEL" \
+  --estimate-usd 0.50 --confirm-model-call
+orch routing verify --registry ./catalog.json -C "$PWD" --agent "claude:$WORKER_MODEL" \
+  --estimate-usd 0.25 --confirm-model-call
+
+orch --db ./runs.db run "Review the public API" -C "$PWD" \
+  --router rules --registry ./catalog.json --ranking-policy balanced \
+  --topology fanout --workspace shared --max-cost 3 \
+  --planner "claude:$PLANNER_MODEL" \
+  --agent "claude:$PLANNER_MODEL" --agent "claude:$WORKER_MODEL"
+orch --db ./runs.db show RUN_ID
+orch --db ./runs.db routing show DECISION_ID --json
+```
+
+### Local access verification
+
+Each `verify` command requires explicit approval for one normal model request that
+can incur charges. It checks the logged-in account with the configured
+`claude auth status --json`, the exact executable and CLI version, relevant local
+settings, the controlled subprocess environment, the workspace and the permission
+arguments. Verification succeeds only when a successful assistant event names the
+exact requested model and the CLI reports a usable cost within the supplied estimate.
+Orch records a 24-hour attestation under `~/.orch/routing-attestations`, outside the
+working directory, with owner-only directory and file permissions. The exact profile,
+effort, registry hash and invocation fingerprint identify the record. Account
+identifiers and auth output stay out of the database. Only opaque evidence references
+appear in decisions.
+
+The trust boundary includes the logged-in OS user, the local executable, its
+OAuth status report and trusted directories on `PATH`. Rules mode rejects
+executables and `PATH` entries inside the workspace and relative `PATH` entries. A user who can replace the executable or write the private
+attestation directory already controls local execution. Orch refuses known alternate
+credentials, provider overrides and unverified settings that can change the invocation.
+Rules runs only perform local status/version probes and use the pinned executable and
+environment for model calls. They never run enrollment or model probes automatically.
+Remote entitlement can still change between the status check and the request.
+
+### Dispatch and accounting
+
+The configured lineup defines the worker pool. Explicit `--model` and `--effort`
+restrict live worker candidates. Explicit planner and reviewer selections remain fixed.
+Planner repair calls and any reviewer chosen by the existing mode must pass the same
+hard gates and use their own reservation. With `--planner`, the CLI also fixes the
+reviewer as before. With review enabled, admission holds the largest quote for the
+existing reviewer pool. `--no-review` releases that requirement.
+
+The live router uses the existing task metadata, workspace, permission and text
+requirements. Planner output carries no structured tool or context requirement.
+The existing executor enforces its sandbox. Rules ranking uses comparable declared
+cost estimates and canonical ties when other ranking evidence is missing. Planner,
+reviewer and task dependency ordering retain their existing policies. The Scheduler
+places the selected profile on one of its compatible slots, within the existing
+idle and retry constraints. Busy slots wait. A terminal eligibility or budget failure
+records an abstention and launches no unverified fallback.
+
+One Supervisor event loop owns each run's spend and worker slots. Admission and the
+in-memory slot and budget claim occur without yielding. Every later claim sees the
+previous claim. Before a model call, Orch checks the selected profile, current
+budget, account and evidence again with the attempt's own reservation excluded.
+The existing SQLite transaction records the decision and links the attempt before
+launch. It ends before subprocess execution. Failure, cancellation and retry reconcile
+or release the reservation. Checks retain the worker slot until they finish.
+
+Quotes are estimates, including the mandatory reviewer reserve. A verification call
+establishes access and observed reporting for that call. It gives no upper bound
+for a longer invocation. Actual CLI-reported spend can exceed an estimate.
+Missing incurred cost blocks further paid admission. If a worker exceeds its
+estimate and review no longer fits, review abstains and the run reports failure.
+`--strict-billing` reports `billing_bound_unsupported` for the current CLIs.
+
+### Inspection, replay and limits
+
+Schema v4 stores live decisions alongside shadow decisions. `recommendation`
+records the ranking result, `selection` records the claimed slot, profile and
+admission, and `actual` comes from the linked attempt. Live rules capture observed
+identity from assistant events. A successful reply without the exact observed ID
+fails the attempt. Abstentions have no linked attempt and appear in `orch show`.
+Replay uses the pinned ranking inputs and makes no calls.
+
+The attempt ID identifies its reservation. Inspection derives reconciliation from
+the attempt, including reported cost and release with unknown cost. An unfinished
+attempt reads `active_or_interrupted`. After abrupt process termination no new
+run inherits that process's in-memory claims. Its old record still represents
+unresolved execution and possible spend. The estimated cap is per run and cannot
+coordinate provider spend across independent runs.
+
+The next extensions are scoped verification for other executors and workspace
+types, calibrated cost evidence, and explicit task tool or context requirements.
+A richer policy can consume comparable latency and reliability observations when
+they become available.

@@ -331,7 +331,20 @@ model overrides, pricing or user policy. See the [registry contract and limitati
 Record an advisory model recommendation for each attempt with
 `orch run "..." --router shadow`. Add `--registry FILE` to pin a specific catalog.
 `orch show RUN_ID` lists decision IDs for inspection with
-`orch routing show DECISION_ID --json`. See the [shadow routing contract](docs/model-router.md).
+`orch routing show DECISION_ID --json`. See the [model routing contract](docs/model-router.md).
+
+### Opt-in live model routing
+
+`--router rules` ranks approved worker profiles and uses the selected profile for
+dispatch. The initial scope is Claude Code with first-party OAuth on Linux,
+`--topology fanout --workspace shared`, and a positive estimated `--max-cost`.
+Planning and review retain their configured profile selection and must also pass
+live admission. Rules routing leaves the default `off` behavior intact.
+
+Verify each exact profile with `orch routing verify` before the run. Verification
+requires explicit authorization for one model request that may incur charges.
+See the [verification and run example](docs/model-router.md#phase-3c-live-rules-routing)
+for account scoping, accepted profiles and budget limits.
 
 ### Data for choosing models
 

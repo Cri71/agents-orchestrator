@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from math import isfinite
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,15 +111,22 @@ class Config:
     ranking_policy: str | None = None
 
     def __post_init__(self) -> None:
-        if self.router not in ("off", "shadow"):
-            raise ValueError("router must be off or shadow")
-        if self.registry_path is not None and self.router != "shadow":
-            raise ValueError("--registry requires --router shadow")
+        if self.router not in ("off", "shadow", "rules"):
+            raise ValueError("router must be off, shadow or rules")
+        if self.registry_path is not None and self.router == "off":
+            raise ValueError("--registry requires --router shadow or rules")
         if self.ranking_policy is not None:
-            if self.router != "shadow":
-                raise ValueError("--ranking-policy requires --router shadow")
+            if self.router == "off":
+                raise ValueError("--ranking-policy requires --router shadow or rules")
             if self.ranking_policy not in RANKING_POLICIES:
                 raise ValueError(f"unknown ranking policy: {self.ranking_policy}")
+        if self.router == "rules":
+            if self.topology != "fanout" or self.workspace != "shared":
+                raise ValueError("--router rules requires --topology fanout --workspace shared")
+            if self.max_cost is None or not isfinite(self.max_cost) or self.max_cost <= 0:
+                raise ValueError("--router rules requires a finite positive --max-cost estimate")
+            if self.permissions != "edit" or self.allowed_tools or self.claude_args or self.codex_args:
+                raise ValueError("--router rules requires edit permissions without tool or CLI overrides")
         if not 1 <= self.agents <= 10:
             raise ValueError("agents must be between 1 and 10")
         if self.max_tasks < 1 or (self.max_attempts is not None and self.max_attempts < 1):

@@ -104,6 +104,7 @@ class _ParseState:
 
 class Backend:
     name = ""
+    environment: dict[str, str] | None = None
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -277,6 +278,7 @@ async def run_agent(
         proc = await asyncio.create_subprocess_exec(
             *backend.command(prompt, profile, read_only),
             cwd=str(cwd),
+            env=backend.environment,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

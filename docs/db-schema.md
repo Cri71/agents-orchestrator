@@ -57,15 +57,16 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 | --- | --- | --- |
 | `id` | 4 | Decision ID |
 | `run_id` | 4 | Owning run and its registry pin |
-| `task_id` | 4 | Worker task, or NULL for planner and reviewer |
+| `task_id` | 4 | Worker task, or NULL for a preflight, planner or reviewer |
 | `role` | 4 | Attempt role |
 | `sequence_no` | 4 | Unique per-run decision order |
 | `created_at` | 4 | Time recorded before the invocation |
-| `decision_json` | 4 | Versioned shadow inputs, recommendation and reasons. Local only |
+| `decision_json` | 4 | Versioned inputs, recommendation, reasons and any live selection and reservation. Local only |
 
 An attempt links to at most one decision, and a decision links to at most one attempt.
-Observed model, requested profile, and execution status come from the linked attempt.
-See [Shadow Model Router](model-router.md) for the decision payload and replay contract.
+A live abstention can have no linked attempt. Requested and observed model, reservation
+reconciliation and execution status come from the linked attempt when present.
+See [Model Router](model-router.md) for the decision payload and replay contract.
 
 ### `runs`
 
@@ -130,7 +131,7 @@ One agent call: planner, worker, reviewer or grader. Retries are separate rows.
 | Column | Since | Meaning |
 | --- | --- | --- |
 | `id`, `run_id`, `task_id` | 1 | `task_id` NULL for planner rows |
-| `routing_decision_id` | 4 | Shadow decision recorded with this attempt. NULL if off or recording failed. |
+| `routing_decision_id` | 4 | Routing decision recorded with this attempt. NULL when no decision was recorded. |
 | `role` | 1 | planner, worker, reviewer, grader |
 | `agent` | 1 | slot name |
 | `backend` | 1 | `claude` or `codex` |
