@@ -342,15 +342,20 @@ can incur charges. It checks the logged-in account with the configured
 settings, the controlled subprocess environment, the workspace and the permission
 arguments. Verification succeeds only when a successful assistant event names the
 exact requested model and the CLI reports a usable cost within the supplied estimate.
-Orch records a 24-hour attestation under `~/.orch/routing-attestations`, outside the
-working directory, with owner-only directory and file permissions. The exact profile,
+Orch records a 24-hour attestation under `~/.orch/routing-attestations`, outside
+the workspace and the agent-writable temporary roots, with owner-only permissions.
+It checks ownership and type on the attestation file handle and refuses symlinks. The exact profile,
 effort, registry hash and invocation fingerprint identify the record. Account
 identifiers and auth output stay out of the database. Only opaque evidence references
 appear in decisions.
 
 The trust boundary includes the logged-in OS user, the local executable, its
 OAuth status report and trusted directories on `PATH`. Rules mode rejects
-executables and `PATH` entries inside the workspace and relative `PATH` entries. A user who can replace the executable or write the private
+executables, credentials, attestation storage and `PATH` entries under the
+workspace or agent-writable temporary roots. It also rejects relative `PATH`
+entries. Rules invocations load user settings and disable project/local settings
+and configured MCP servers. Orch refuses conflicting permission or sandbox
+settings and declines managed MCP configurations. A user who can replace the executable or write the private
 attestation directory already controls local execution. Orch refuses known alternate
 credentials, provider overrides and unverified settings that can change the invocation.
 Rules runs only perform local status/version probes and use the pinned executable and
@@ -377,17 +382,22 @@ records an abstention and launches no unverified fallback.
 
 One Supervisor event loop owns each run's spend and worker slots. Admission and the
 in-memory slot and budget claim occur without yielding. Every later claim sees the
-previous claim. Before a model call, Orch checks the selected profile, current
+previous claim. Live spending and active quotes use decimal addition, including
+when they exactly reach the run cap. Before a model call, Orch checks the selected profile, current
 budget, account and evidence again with the attempt's own reservation excluded.
 The existing SQLite transaction records the decision and links the attempt before
 launch. It ends before subprocess execution. Failure, cancellation and retry reconcile
 or release the reservation. Checks retain the worker slot until they finish.
+Rules subprocess cleanup bounds the wait for the process and inherited pipes.
+Orch signals the model CLI's process group on failure to clean up. A process
+that escapes its group is outside that termination guarantee.
 
 Quotes are estimates, including the mandatory reviewer reserve. A verification call
 establishes access and observed reporting for that call. It gives no upper bound
 for a longer invocation. Actual CLI-reported spend can exceed an estimate.
 Missing incurred cost blocks further paid admission. If a worker exceeds its
 estimate and review no longer fits, review abstains and the run reports failure.
+A required reviewer that fails its invocation also fails the run.
 `--strict-billing` reports `billing_bound_unsupported` for the current CLIs.
 
 ### Inspection, replay and limits
@@ -395,8 +405,8 @@ estimate and review no longer fits, review abstains and the run reports failure.
 Schema v4 stores live decisions alongside shadow decisions. `recommendation`
 records the ranking result, `selection` records the claimed slot, profile and
 admission, and `actual` comes from the linked attempt. Live rules capture observed
-identity from assistant events. A successful reply without the exact observed ID
-fails the attempt. Abstentions have no linked attempt and appear in `orch show`.
+identity from assistant events. Conflicting models or an assistant event missing
+its model invalidate an otherwise successful reply. Abstentions have no linked attempt and appear in `orch show`.
 Replay uses the pinned ranking inputs and makes no calls.
 
 The attempt ID identifies its reservation. Inspection derives reconciliation from

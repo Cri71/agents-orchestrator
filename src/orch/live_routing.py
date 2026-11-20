@@ -24,6 +24,7 @@ from .profiles import AgentProfile
 from .registry import Registry
 
 VALID_FOR = 24 * 60 * 60
+SANDBOX_TEMP_ROOTS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 
 
 class RoutingUnavailable(RuntimeError):
@@ -50,9 +51,13 @@ class Invocation:
 class VerifiedClaudeBackend(ClaudeBackend):
     """Use the assistant message's model as evidence of execution."""
 
+    bounded_cleanup = True
+    missing_model = False
+
     def command(self, prompt, profile, read_only=False):
         self.requested_model = profile.model
-        return super().command(prompt, profile, read_only)
+        return [*super().command(prompt, profile, read_only), "--setting-sources", "user",
+                "--strict-mcp-config"]
 
     def handle(self, obj, state, result):
         if obj.get("type") == "system":
@@ -62,13 +67,22 @@ class VerifiedClaudeBackend(ClaudeBackend):
         super().handle(obj, state, result)
         if obj.get("type") == "assistant":
             model = (obj.get("message") or {}).get("model")
-            if isinstance(model, str) and model and result.model_resolved in (None, self.requested_model):
-                result.model_resolved = model
+            if isinstance(model, str) and model:
+                if result.model_resolved in (None, self.requested_model):
+                    result.model_resolved = model
+            else:
+                self.missing_model = True
+
+    def finish(self, result):
+        if self.missing_model and result.model_resolved == self.requested_model:
+            result.model_resolved = None
 
 
 def _settings(cwd: Path) -> list[tuple[str, str]]:
     home = Path.home()
     paths = {home / ".claude" / "settings.json", Path("/etc/claude-code/managed-settings.json")}
+    if Path("/etc/claude-code/managed-mcp.json").exists():
+        raise RoutingUnavailable("managed_mcp_unverified")
     managed = Path("/etc/claude-code/managed-settings.d")
     if managed.exists():
         paths.update(managed.glob("*.json"))
@@ -85,6 +99,7 @@ def _settings(cwd: Path) -> list[tuple[str, str]]:
         if not isinstance(settings, dict) or settings.get("enabledPlugins") or settings.keys() & {
             "env", "apiKeyHelper", "model", "modelOverrides", "awsAuthRefresh",
             "awsCredentialExport", "gcpAuthRefresh", "agent", "fallbackModel", "hooks",
+            "permissions", "sandbox", "disableSandbox",
         }:
             raise RoutingUnavailable("claude_settings_unverified")
         result.append((str(path), hashlib.sha256(raw).hexdigest()))
@@ -116,12 +131,20 @@ def invocation(cfg: Config) -> Invocation:
         identity = _executable_identity(file)
         cwd = cfg.cwd.resolve(strict=True)
         search_path = tuple(Path(part) for part in os.get_exec_path())
-        if Path(binary).is_relative_to(cwd) or any(
-            not part.is_absolute() or part.resolve().is_relative_to(cwd) for part in search_path
+        roots = (cwd, *SANDBOX_TEMP_ROOTS)
+
+        def writable(path):
+            return any(path.is_relative_to(root) or path.resolve().is_relative_to(root)
+                       for root in roots)
+
+        if writable(Path(found).absolute()) or any(
+            not part.is_absolute() or writable(part) for part in search_path
         ):
             raise RoutingUnavailable("executable_path_unverified")
-        if _directory().resolve().is_relative_to(cwd):
-            raise RoutingUnavailable("attestation_storage_inside_workspace")
+        home = Path.home()
+        if any(writable(path) for path in (home, home / ".claude.json", home / ".claude",
+                                           home / ".claude" / ".credentials.json", _directory())):
+            raise RoutingUnavailable("attestation_storage_in_agent_write_scope")
         settings = _settings(cwd)
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "USER", "LOGNAME")
                if k in os.environ}
@@ -145,7 +168,8 @@ def invocation(cfg: Config) -> Invocation:
         # Only the digest stays in the private attestation. Emails, org IDs and
         # auth output never enter SQLite, diagnostics or the execution prompts.
         fingerprint = _hash((account["email"], account["orgId"], os.getuid(), str(cwd), env,
-                             binary, identity, version, settings, cfg.claude_permission_args()))
+                             binary, identity, version, settings, cfg.claude_permission_args(),
+                             "rules-verified-claude-v2"))
         return Invocation(binary, env, version, fingerprint)
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError, IndexError) as exc:
         raise RoutingUnavailable("account_or_environment_unverifiable") from exc
@@ -159,8 +183,7 @@ def _attestation_file(snapshot: Registry, profile: AgentProfile, scope: Invocati
     return _directory() / (_hash((snapshot.content_hash, profile.spec, scope.fingerprint)) + ".json")
 
 
-def _private(path: Path, *, directory: bool = False):
-    info = path.lstat()
+def _private(info: os.stat_result, *, directory: bool = False):
     check = stat.S_ISDIR if directory else stat.S_ISREG
     if not check(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RoutingUnavailable("attestation_storage_untrusted")
@@ -175,9 +198,11 @@ def evidence(snapshot: Registry, profile: AgentProfile, scope: Invocation, now: 
         return empty, CostEvidence(None, "estimate", "profile_unverified")
     path = _attestation_file(snapshot, profile, scope)
     try:
-        _private(path.parent, directory=True)
-        _private(path)
-        data = json.loads(path.read_bytes())
+        _private(path.parent.lstat(), directory=True)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd) as record:
+            _private(os.fstat(record.fileno()))
+            data = json.load(record)
         ref, timestamp, identity = data["reference"], data["verified_at"], tuple(data["identity"])
         estimate = data["estimate_usd"]
         if (type(timestamp) not in (float, int) or not isfinite(timestamp) or timestamp > now
@@ -229,16 +254,17 @@ async def verify(cfg: Config, snapshot: Registry, profile: AgentProfile, estimat
         raise RoutingUnavailable(checked.explanation)
     directory = _directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _private(directory, directory=True)
+    _private(directory.lstat(), directory=True)
     result = await run_agent(scope.executor(cfg), profile, "Reply ORCH_VERIFY and do not use tools.",
                              cfg.cwd, 60, 30)
     if not result.ok or result.model_resolved != profile.model:
         raise RoutingUnavailable("verification_did_not_observe_requested_model")
-    if result.cost_usd is None or not isfinite(result.cost_usd) or not 0 <= result.cost_usd <= estimate:
+    if (type(result.cost_usd) not in (int, float) or not isfinite(result.cost_usd)
+            or not 0 <= result.cost_usd <= estimate):
         raise RoutingUnavailable("verification_cost_missing_or_above_estimate")
     if invocation(cfg) != scope:
         raise RoutingUnavailable("invocation_context_changed")
-    _private(directory, directory=True)
+    _private(directory.lstat(), directory=True)
     path = _attestation_file(snapshot, profile, scope)
     now = time.time()
     ref = _hash((path.name, now, identity, estimate))

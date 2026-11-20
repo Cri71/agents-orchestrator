@@ -42,7 +42,7 @@ async def enroll(live, profiles=(A, B), estimates=(.5, .25)):
             for p, amount in zip(profiles, estimates)]
 
 
-def fake_agents(monkeypatch, *, count=1, worker=None):
+def fake_agents(monkeypatch, *, count=1, worker=None, role_cost=.25, review_failure=None):
     calls = []
 
     async def run(backend, profile, prompt, *args, **kwargs):
@@ -56,9 +56,9 @@ def fake_agents(monkeypatch, *, count=1, worker=None):
             plan = {"tasks": [{"id": f"t{i}", "title": f"Task {i}", "prompt": "Synthetic"}
                               for i in range(1, count + 1)]}
             return AgentResult(status="ok", text=json.dumps(plan), model_resolved=profile.model,
-                               cost_usd=.25)
-        return AgentResult(status="ok", text="reviewed", model_resolved=profile.model,
-                           cost_usd=.25)
+                               cost_usd=role_cost)
+        return AgentResult(status="failed" if review_failure else "ok", text="reviewed",
+                           model_resolved=profile.model, cost_usd=role_cost, error=review_failure)
 
     monkeypatch.setattr(supervisor, "run_agent", run)
     return calls
@@ -367,6 +367,14 @@ def test_local_probe_binds_executable_account_and_project_configuration(cfg, tmp
         return live_routing.subprocess.CompletedProcess(argv, 0, stdout, "")
 
     monkeypatch.setattr(live_routing.subprocess, "run", probe)
+    monkeypatch.setattr(live_routing, "SANDBOX_TEMP_ROOTS", (tmp_path,))
+    with pytest.raises(live_routing.RoutingUnavailable, match="executable_path_unverified"):
+        ctx(cfg)
+    monkeypatch.setattr(live_routing, "SANDBOX_TEMP_ROOTS", (home,))
+    with pytest.raises(live_routing.RoutingUnavailable, match="attestation_storage_in_agent_write_scope"):
+        ctx(cfg)
+    assert not probes
+    monkeypatch.setattr(live_routing, "SANDBOX_TEMP_ROOTS", ())
     first = ctx(cfg)
     assert first == ctx(cfg) and first.version == "9.8.7"
     assert [argv[1:] for argv in probes[:2]] == [["auth", "status", "--json"], ["--version"]]
@@ -413,7 +421,10 @@ async def test_inflight_decision_is_inspectable_without_exposing_account(live, s
     assert store.routing_decision(decision["id"])["reservation"]["state"] == "reconciled"
 
 
-async def test_fake_subprocess_verifies_and_dispatches_via_observed_model(cfg, tmp_path, monkeypatch, store):
+@pytest.mark.parametrize("fault", [None, "open_pipe", "missing_model"])
+async def test_fake_subprocess_verifies_and_dispatches_via_observed_model(
+    cfg, tmp_path, monkeypatch, store, fault,
+):
     home = tmp_path / "test-home"
     home.mkdir()
     workdir = tmp_path / "test-project"
@@ -427,9 +438,10 @@ async def test_fake_subprocess_verifies_and_dispatches_via_observed_model(cfg, t
     # The synthetic CLI must run in the same sealed environment as the real one,
     # independently of how the test-runner Python finds its shared libraries.
     monkeypatch.setenv("PATH", live_routing.os.defpath)
+    monkeypatch.setattr(live_routing, "SANDBOX_TEMP_ROOTS", ())
     binary = tmp_path / "fake-first-party-claude"
     binary.write_text("""#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 if args == ['--version']:
     print('9.8.7 (fixture)')
@@ -439,6 +451,7 @@ elif args == ['auth', 'status', '--json']:
 else:
     model = args[args.index('--model') + 1]
     assert args[args.index('--effort') + 1] == 'medium'
+    assert '--strict-mcp-config' in args and args[args.index('--setting-sources') + 1] == 'user'
     prompt = args[args.index('-p') + 1]
     if 'Your task (t' in prompt or 'ORCH_VERIFY' in prompt:
         output = 'OK'
@@ -446,20 +459,32 @@ else:
         output = json.dumps(dict(tasks=[dict(id='t1', title='One', prompt='Synthetic')]))
     print(json.dumps(dict(type='system', model='untrusted-init')))
     print(json.dumps(dict(type='assistant', message=dict(model=model))))
+    if 'Your task (t' in prompt and FAULT == 'missing_model':
+        print(json.dumps(dict(type='assistant', message={})))
+    if 'Your task (t' in prompt and FAULT == 'open_pipe':
+        # The CLI leader exits normally but the descendant keeps stderr open.
+        subprocess.Popen([sys.executable, '-c', 'import threading; threading.Event().wait(15)'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     print(json.dumps(dict(type='result', result=output, total_cost_usd=.125)))
-""")
+""".replace("FAULT", repr(fault)))
     binary.chmod(0o700)
     cfg = replace(cfg, router="rules", cwd=workdir, workspace="shared", claude_bin=str(binary),
-                  planner=B, profiles=[B], profiles_explicit=True, agents=1, max_cost=1, review=False)
+                  planner=B, profiles=[B], profiles_explicit=True, agents=1, max_cost=1,
+                  review=False, max_attempts=1)
     snapshot = catalog()
     cfg.registry_path = tmp_path / "test-catalog.json"
     cfg.registry_path.write_text(snapshot.payload)
     await live_routing.verify(cfg, snapshot, B, .25)
     sup = supervisor.Supervisor(cfg, store)
     run_id = await asyncio.wait_for(sup.run("fixture"), 5)
-    assert sup.phase == "done", list(sup.logs)
+    assert sup.phase == ("failed" if fault else "done"), list(sup.logs)
     rows = decisions(store, run_id)
-    assert [d["actual"]["model_resolved"] for d in rows] == [B.model, B.model], list(sup.logs)
+    assert [d["actual"]["model_resolved"] for d in rows] == [
+        B.model, None if fault == "missing_model" else B.model,
+    ], list(sup.logs)
+    assert sup.slots[0].status == "idle" and sup.slots[0].reserved == 0
+    if fault == "open_pipe":
+        assert store.attempts(run_id)[-1]["error"] == "subprocess_cleanup_timeout"
 
 
 async def test_corrupt_or_wrong_snapshot_attestations_fail_closed(live, store, monkeypatch):
@@ -528,3 +553,35 @@ async def test_reported_overrun_never_silently_skips_required_review(live, store
     assert d["role"] == "reviewer" and d["reason"] == "budget_blocks_candidates"
     assert d["actual"] is None and d["selection"] is None
     assert "budget_insufficient" in d["candidates"][0]["reasons"]
+
+
+async def test_failed_mandatory_reviewer_cannot_yield_success(live, store, monkeypatch):
+    cfg, _, _ = live
+    await enroll(live)
+    fake_agents(monkeypatch, review_failure="synthetic reviewer failure")
+    sup = supervisor.Supervisor(cfg, store)
+    run = await sup.run("fixture")
+    assert sup.phase == "failed"
+    assert decisions(store, run)[-1]["actual"]["status"] == "failed"
+    assert any("required_review_failed" in line for line in sup.logs)
+
+
+async def test_exact_decimal_limit_leaves_mandatory_review_affordable(live, store, monkeypatch):
+    cfg, _, _ = live
+    cfg.profiles, cfg.max_cost = [B], .4
+    from decimal import Decimal
+
+    async def verify_agent(backend, profile, *args, **kwargs):
+        return AgentResult(status="ok", model_resolved=profile.model, cost_usd=.01)
+
+    async def worker(profile, prompt):
+        return AgentResult(status="ok", model_resolved=profile.model, cost_usd=.2)
+
+    monkeypatch.setattr(live_routing, "run_agent", verify_agent)
+    await enroll(live, estimates=(.1, .2))
+    fake_agents(monkeypatch, worker=worker, role_cost=.1)
+    sup = supervisor.Supervisor(cfg, store)
+    run = await sup.run("fixture")
+    assert sup.phase == "done", list(sup.logs)
+    assert sup.spent == Decimal(".4")
+    assert decisions(store, run)[-1]["context"]["budget_state"]["accounted_spend"] == "0.3"

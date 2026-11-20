@@ -10,7 +10,8 @@ import sqlite3
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
-from math import fsum, isfinite
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -116,7 +117,7 @@ class Supervisor:
         self._held: set[str] = set()  # tasks whose hold-back was logged
         self._downgraded: set[str] = set()  # tasks the budget forced to a cheaper slot
         # --max-cost: actual spend, with an unknown attempt cost counted at its prediction
-        self.spent = 0.0
+        self.spent = Decimal(0) if cfg.router == "rules" else 0.0
         self.unknown_cost_attempts = 0
         self.budget_stop: str | None = None  # why dispatch stopped, once it has
         self.usage_limit: str | None = None  # the CLI's message, once a call hit the limit
@@ -214,7 +215,7 @@ class Supervisor:
                 self.final_output = (self.final_output or "") + "\n\n## Budget\n" + self._budget_report()
             failed = sum(t.status != "done" for t in self.tasks.values())
             final = "done" if failed == 0 else ("failed" if failed == len(self.tasks) else "partial")
-            if self.cfg.router == "rules" and (self.unknown_cost_attempts or self.spent > self.cfg.max_cost):
+            if self.cfg.router == "rules" and (self.unknown_cost_attempts or self.spent > Decimal(str(self.cfg.max_cost))):
                 self.log("rules budget outcome uncertain or above estimate; no further calls")
                 final = "failed"
             self._set_phase(final)
@@ -403,7 +404,7 @@ class Supervisor:
 
     def _committed(self) -> float:
         """Spent so far plus what the running attempts are expected to cost."""
-        return self.spent + sum(s.reserved for s in [*self.slots, self.special]
+        return float(self.spent) + sum(s.reserved for s in [*self.slots, self.special]
                                 if s.status == "busy")
 
     def _budget_gate(self, task: TaskState, slot: SlotState | None) -> SlotState | None:
@@ -598,6 +599,10 @@ class Supervisor:
                 self.log("reviewer flagged for rework: " + ", ".join(sorted(rework)))
             return answer
         self.log(f"reviewer failed: {res.error}")
+        if self.cfg.router == "rules":
+            from .live_routing import RoutingUnavailable
+
+            raise RoutingUnavailable("required_review_failed")
         return "\n\n".join(f"## {t.key}: {t.title} [{s}]\n{o}" for t, s, o in results)
 
     # checks
@@ -942,7 +947,7 @@ class Supervisor:
             "attempt_no": (task.attempts + (self.cfg.router == "rules" and task.status == "pending")
                            if task else None),
             "evaluated_at": time.time(),
-            "budget": {"max_cost": self.cfg.max_cost, "accounted_spend": self.spent,
+            "budget": {"max_cost": self.cfg.max_cost, "accounted_spend": float(self.spent),
                        "spent_and_reserved": self._committed(),
                        "unknown_cost_attempts": self.unknown_cost_attempts},
         }
@@ -995,8 +1000,8 @@ class Supervisor:
                                 f"legacy:{basis}", prediction_reference=basis)
 
         rules = self.cfg.router == "rules"
-        other_reserved = (fsum if rules else sum)(s.reserved for s in [*self.slots, self.special]
-                                                 if s is not slot and s.status == "busy")
+        active = [s.reserved for s in [*self.slots, self.special] if s is not slot and s.status == "busy"]
+        other_reserved = sum((Decimal(str(cost)) for cost in active), Decimal(0)) if rules else sum(active)
         # The actual worker might already have a legacy reservation. The quote
         # replaces it hypothetically, so only other attempts are counted here.
         state = BudgetState(self.cfg.max_cost, self.spent, other_reserved,
@@ -1181,7 +1186,8 @@ class Supervisor:
             res.status, res.error = "failed", str(exc)
             raise
         finally:
-            if rules and res.cost_usd is not None and (not isfinite(res.cost_usd) or res.cost_usd < 0):
+            if rules and (type(res.cost_usd) not in (int, float)
+                          or not isfinite(res.cost_usd) or res.cost_usd < 0):
                 res.cost_usd = None
             cost_source = "reported" if res.cost_usd is not None else None
             if not rules and res.cost_usd is None and (res.usage_reported or res.total_tokens):
@@ -1206,11 +1212,14 @@ class Supervisor:
             self.tokens += res.total_tokens
             self.cost += res.cost_usd or 0.0
             if res.cost_usd is not None:
-                self.spent += res.cost_usd
+                self.spent += Decimal(str(res.cost_usd)) if rules else res.cost_usd
             elif self.cfg.max_cost is not None and (not rules or call_started):
                 # Unknown incurred cost blocks further rules admission. Keep
                 # the estimate in the existing accounting for reporting.
-                self.spent += slot.reserved if rules else slot.reserved or self._attempt_cost(profile, task)[0]
+                if rules:
+                    self.spent += Decimal(str(slot.reserved))
+                else:
+                    self.spent += slot.reserved or self._attempt_cost(profile, task)[0]
                 self.unknown_cost_attempts += 1
             slot.reserved = 0.0
             if task is None:  # workers release their slot after checks and integration

@@ -53,8 +53,8 @@ def estimate_token_cost(
 @dataclass(frozen=True)
 class BudgetState:
     cap: float | None
-    accounted_spend: float | None
-    active_reservations: float | None
+    accounted_spend: float | Decimal | None
+    active_reservations: float | Decimal | None
     unknown_cost_attempts: int = 0
     unknown_costs_accounted: bool = False
     accounting_basis: Literal["legacy_accounted", "estimated", "actual_billed"] = "estimated"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, replace
+from decimal import Decimal
 from math import isfinite
 
 from .admission import (BudgetPolicy, BudgetState, CostEvidence, RequiredReserves,
@@ -149,7 +150,8 @@ class ShadowRouter:
             basis=requirements.budget_basis.value if requirements.budget_basis else "estimated",
             allow_accounted_unknowns=self.mode != "rules",
         )
-        context = {**context, "requirements": asdict(requirements), "budget_state": asdict(budget),
+        budget_facts = {k: str(v) if isinstance(v, Decimal) else v for k, v in asdict(budget).items()}
+        context = {**context, "requirements": asdict(requirements), "budget_state": budget_facts,
                    "tool_policy_hash": self.tool_policy_hash}
         candidates = []
         kind, difficulty = (task.type, task.difficulty) if task else (None, None)
