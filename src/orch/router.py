@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, replace
+from decimal import Decimal
 from math import isfinite
 
 from .admission import (BudgetPolicy, BudgetState, CostEvidence, RequiredReserves,
@@ -109,6 +110,7 @@ def recommend(candidates: list[dict], policy: dict) -> tuple[dict | None, str]:
 
 class ShadowRouter:
     def __init__(self, snapshot: Registry | None, cfg: Config):
+        self.mode = cfg.router if cfg.router == "rules" else "shadow"
         self.snapshot = snapshot
         self.snapshot_hash = snapshot.content_hash if snapshot else None
         self.models = snapshot.as_dict()["models"] if snapshot else []
@@ -121,7 +123,7 @@ class ShadowRouter:
             "scheduler": cfg.scheduler, "max_attempts": cfg.attempts_limit(),
             "profiles_explicit": cfg.profiles_explicit, "require_checks": cfg.checks_required(),
             "eligibility": asdict(EligibilityPolicy()),
-            "budget_admission": asdict(BudgetPolicy(allow_accounted_unknowns=True)),
+            "budget_admission": asdict(BudgetPolicy(allow_accounted_unknowns=self.mode != "rules")),
             "review_reserve": "maximum_approved_estimate" if cfg.review else "disabled",
             "ranking_policy": asdict(RankingPolicy(cfg.ranking_policy or DEFAULT_RANKING_POLICY)),
             "ranking_registry_hash": self.snapshot_hash,
@@ -131,7 +133,7 @@ class ShadowRouter:
 
     def observe(self, profiles, task, predictor: Predictor | None, context: dict, *,
                 requirements: TaskRequirements | None = None,
-                environments: dict[str, Environment] | None = None,
+                environments: dict[str | AgentProfile, Environment] | None = None,
                 budget: BudgetState | None = None,
                 reserves: RequiredReserves = RequiredReserves(),
                 estimates: dict[AgentProfile, CostEvidence] | None = None,
@@ -146,9 +148,10 @@ class ShadowRouter:
         eligibility_policy = EligibilityPolicy()
         budget_policy = BudgetPolicy(
             basis=requirements.budget_basis.value if requirements.budget_basis else "estimated",
-            allow_accounted_unknowns=True,
+            allow_accounted_unknowns=self.mode != "rules",
         )
-        context = {**context, "requirements": asdict(requirements), "budget_state": asdict(budget),
+        budget_facts = {k: str(v) if isinstance(v, Decimal) else v for k, v in asdict(budget).items()}
+        context = {**context, "requirements": asdict(requirements), "budget_state": budget_facts,
                    "tool_policy_hash": self.tool_policy_hash}
         candidates = []
         kind, difficulty = (task.type, task.difficulty) if task else (None, None)
@@ -165,7 +168,8 @@ class ShadowRouter:
                     "k": predictor.k if predictor.k is not None else bundle.k,
                 }
         for profile in dict.fromkeys(profiles):
-            supplied = (environments or {}).get(profile.backend) or Environment(now=0)
+            supplied = ((environments or {}).get(profile) or (environments or {}).get(profile.backend)
+                        or Environment(now=0))
             environment = replace(
                 supplied, now=context.get("evaluated_at", supplied.now),
                 cli_version=versions.get(profile.backend) if "cli_versions" in context else supplied.cli_version,
@@ -241,7 +245,7 @@ class ShadowRouter:
         policy = self.policy if budget_policy is None else {
             **self.policy, "budget_admission": asdict(budget_policy),
         }
-        return {"router_version": VERSION, "router_mode": "shadow",
+        return {"router_version": VERSION, "router_mode": self.mode,
                 "registry_hash": self.snapshot_hash, "policy": policy,
                 "policy_hash": self.policy_hash if policy == self.policy else _digest(policy),
                 "context": context,

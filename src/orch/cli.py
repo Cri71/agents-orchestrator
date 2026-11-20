@@ -31,12 +31,14 @@ EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--router", choices=("off", "shadow"), default="off",
-                   help="record model recommendations without changing dispatch (default: off)")
+    p.add_argument("--router", choices=("off", "shadow", "rules"), default="off",
+                   help="observe model selection or opt in to live rules routing (default: off)")
     p.add_argument("--registry", type=Path,
-                   help="registry snapshot for --router shadow (default: bundled)")
+                   help="registry snapshot for shadow or rules routing (default: bundled)")
     p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
-                   help="shadow recommendation policy (default: balanced)")
+                   help="ranking policy for shadow or rules routing (default: balanced)")
+    p.add_argument("--strict-billing", action="store_true",
+                   help="require a provider-enforced billing bound (unsupported by current CLIs)")
     p.add_argument("-n", "--agents", type=int, default=None,
                    help="parallel agents, 1-10 (default: one per --agent profile, else 10)")
     p.add_argument("-a", "--agent", action="append", default=[], metavar="SPEC",
@@ -61,9 +63,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--require-checks", action="store_true", default=None,
                    help="a failed --check after an attempt fails that attempt (default in high mode)")
     p.add_argument("--max-cost", type=float, metavar="USD",
-                   help="hard budget: cheaper slots as it gets close, then no new attempt "
-                        "(worker retry or review) starts that could pass it; the rest is "
-                        "skipped and orch exits 3")
+                   help="run admission limit for estimated costs (provider charges can exceed it)")
     p.add_argument("--scheduler", choices=SCHEDULERS, default="shadow",
                    help="shadow: first fit, the scheduler's choice only recorded (default). "
                         "live: the critical-path scheduler dispatches")
@@ -204,8 +204,17 @@ def build_parser() -> argparse.ArgumentParser:
     importing.add_argument("--output", type=Path, required=True,
                            help="new destination; must not already exist (never activates models)")
 
-    routing = sub.add_parser("routing", help="inspect a recorded shadow recommendation")
-    routing_show = routing.add_subparsers(dest="routing_cmd", required=True).add_parser("show")
+    routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
+    routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
+    routing_show = routing_commands.add_parser("show")
+    verify_access = routing_commands.add_parser("verify", help="verify an exact Claude model with one authorised call")
+    verify_access.add_argument("--agent", required=True, metavar="claude:MODEL[:EFFORT]")
+    verify_access.add_argument("--registry", type=Path)
+    verify_access.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
+    verify_access.add_argument("--estimate-usd", required=True, type=float,
+                               help="conservative operator estimate for each invocation")
+    verify_access.add_argument("--confirm-model-call", action="store_true",
+                               help="authorise one verification invocation that may incur charges")
     routing_show.add_argument("decision_id", type=int)
     routing_show.add_argument("--json", action="store_true", help="print decision JSON (default)")
     return parser
@@ -309,6 +318,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if prompt == "-":
         prompt = sys.stdin.read().strip()
     try:
+        if args.strict_billing:
+            raise ValueError("billing_bound_unsupported: current CLIs cannot guarantee a strict billing cap")
         profiles = [p for spec in args.agent for p in parse_spec(spec)]
         planner = parse_spec(args.planner) if args.planner else [None]
         if len(planner) != 1:
@@ -359,7 +370,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         return 2
     if cfg.topology == "solo" and (args.agents or 1) > 1:
         console.print("[yellow]--topology solo uses one agent; the extra slots are unused[/yellow]")
-    missing = [b for b in {*cfg.backends, cfg.planner.backend}
+    required_backends = {"claude"} if cfg.router == "rules" else {*cfg.backends, cfg.planner.backend}
+    missing = [b for b in required_backends
                if not shutil.which(cfg.claude_bin if b == "claude" else cfg.codex_bin)]
     if missing:
         console.print(f"[red]CLI not found on PATH: {', '.join(missing)}[/red]")
@@ -404,10 +416,30 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             return EXIT_BUDGET
         if args.apply:
             return _apply(store, run_id, args.force)
+        if cfg.router == "rules":
+            return 0 if store.run(run_id)["status"] == "done" else 1
     return 0
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "verify":
+        from . import registry
+        from .live_routing import RoutingUnavailable, verify
+
+        if not args.confirm_model_call:
+            print("orch routing: --confirm-model-call is required and may incur charges", file=sys.stderr)
+            return 2
+        try:
+            profiles = parse_spec(args.agent)
+            if len(profiles) != 1:
+                raise ValueError("--agent must specify one exact profile")
+            ref = asyncio.run(verify(Config(cwd=args.cwd.resolve(), workspace="shared"),
+                                     registry.load(args.registry), profiles[0], args.estimate_usd))
+        except (RoutingUnavailable, OSError, ValueError) as exc:
+            print(f"orch routing: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"attestation": ref, "profile": profiles[0].spec}))
+        return 0
     try:
         store = Store(args.db or default_db_path(), read_only=True)
         try:
@@ -535,7 +567,12 @@ def cmd_show(args: argparse.Namespace, store: Store) -> int:
                          str(a["permission_denials"] or 0), (a["error"] or "")[:60])
     console.print(attempts)
     if decision_ids:
-        console.print("Shadow routing decisions (attempt → decision): " + ", ".join(decision_ids))
+        rules = json.loads(run["config_json"]).get("router") == "rules"
+        prefix = "Live" if rules else "Shadow"
+        console.print(f"{prefix} routing decisions (attempt → decision): " + ", ".join(decision_ids))
+    abstentions = store.routing_abstentions(run["id"])
+    if abstentions:
+        console.print("Routing abstentions: " + ", ".join(f"#{decision}" for decision in abstentions))
     checks = store.checks(run["id"])
     if checks:
         ct = Table(title="Checks")

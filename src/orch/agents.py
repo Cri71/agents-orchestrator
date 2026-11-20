@@ -104,6 +104,8 @@ class _ParseState:
 
 class Backend:
     name = ""
+    environment: dict[str, str] | None = None
+    bounded_cleanup = False
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -254,6 +256,35 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+async def _close_verified_process(proc: asyncio.subprocess.Process, stderr_task: asyncio.Task,
+                                  *, abort: bool) -> int | None:
+    """Bound pipe and process cleanup for rules invocations, including descendants."""
+    def kill_group() -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    async def join() -> None:
+        await proc.wait()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+
+    if abort:
+        kill_group()
+    try:
+        await asyncio.wait_for(join(), 2)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        kill_group()
+        # Process has no public close for inherited pipe transports. Closing
+        # here releases handles even if a descendant escaped its process group.
+        proc._transport.close()
+        stderr_task.cancel()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return None
+    return proc.returncode
+
+
 async def run_agent(
     backend: Backend,
     profile: AgentProfile,
@@ -277,6 +308,7 @@ async def run_agent(
         proc = await asyncio.create_subprocess_exec(
             *backend.command(prompt, profile, read_only),
             cwd=str(cwd),
+            env=backend.environment,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -296,6 +328,7 @@ async def run_agent(
 
     stderr_task = asyncio.create_task(drain_stderr())
     deadline = started + timeout
+    abort = False
     try:
         assert proc.stdout
         while True:
@@ -325,18 +358,29 @@ async def run_agent(
             if on_event:
                 on_event(res)
     except asyncio.CancelledError:
-        _kill(proc)
+        abort = True
+        if not backend.bounded_cleanup:
+            _kill(proc)
         res.status, res.error = "cancelled", "cancelled"
         raise
+    except Exception:
+        abort = True
+        raise
     finally:
-        if res.status in ("timeout", "stalled"):
-            _kill(proc)
-        try:
-            res.exit_code = await asyncio.wait_for(proc.wait(), 10)
-        except asyncio.TimeoutError:
-            proc.kill()
-            res.exit_code = await proc.wait()
-        await asyncio.gather(stderr_task, return_exceptions=True)
+        timed_out = res.status in ("timeout", "stalled")
+        if backend.bounded_cleanup:
+            res.exit_code = await _close_verified_process(proc, stderr_task, abort=abort or timed_out)
+            if res.exit_code is None and not abort and not timed_out:
+                st.is_error, st.error = True, "subprocess_cleanup_timeout"
+        else:
+            if timed_out:
+                _kill(proc)
+            try:
+                res.exit_code = await asyncio.wait_for(proc.wait(), 10)
+            except asyncio.TimeoutError:
+                proc.kill()
+                res.exit_code = await proc.wait()
+            await asyncio.gather(stderr_task, return_exceptions=True)
         res.wall_ms = int((time.monotonic() - started) * 1000)
         if res.status == "cancelled":
             res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)

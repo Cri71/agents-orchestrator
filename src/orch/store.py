@@ -553,14 +553,30 @@ class Store:
         if decision_json is None:
             return self._insert("attempts", fields)
         with self.conn:
-            decision = self.conn.execute(
-                """INSERT INTO routing_decisions
-                   (run_id, task_id, role, sequence_no, created_at, decision_json)
-                   SELECT ?, ?, ?, COALESCE(MAX(sequence_no), 0) + 1, ?, ?
-                   FROM routing_decisions WHERE run_id = ?""",
-                (run_id, task_id, role, started, decision_json, run_id))
-            fields["routing_decision_id"] = decision.lastrowid
+            fields["routing_decision_id"] = self._insert_routing_decision(
+                run_id, task_id, role, decision_json, started)
             return self._insert("attempts", fields, transaction_open=True)
+
+    def _insert_routing_decision(self, run_id: int, task_id: int | None, role: str,
+                                 payload: str, created_at: float) -> int:
+        return self.conn.execute(
+            """INSERT INTO routing_decisions
+               (run_id, task_id, role, sequence_no, created_at, decision_json)
+               SELECT ?, ?, ?, COALESCE(MAX(sequence_no), 0) + 1, ?, ?
+               FROM routing_decisions WHERE run_id = ?""",
+            (run_id, task_id, role, created_at, payload, run_id)).lastrowid
+
+    def record_abstention(self, run_id: int, task_id: int | None, role: str, payload: str) -> int:
+        with self.conn:
+            return self._insert_routing_decision(run_id, task_id, role, payload, time.time())
+
+    def routing_abstentions(self, run_id: int) -> list[int]:
+        if self.schema_version() < 4:
+            return []
+        return [row[0] for row in self.conn.execute(
+            """SELECT d.id FROM routing_decisions d
+               LEFT JOIN attempts a ON a.routing_decision_id = d.id
+               WHERE d.run_id = ? AND a.id IS NULL ORDER BY d.sequence_no""", (run_id,))]
 
     def set_reviewer_score(self, attempt_id: int, score: float,
                            reviewer_attempt_id: int | None) -> bool:
@@ -716,9 +732,9 @@ class Store:
         row = self.conn.execute(
             """SELECT d.*, r.registry_snapshot_id,
                       a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
-                      a.model_resolved, a.status
-               FROM routing_decisions d JOIN attempts a ON a.routing_decision_id = d.id
-               JOIN runs r ON r.id = d.run_id
+                      a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason
+               FROM routing_decisions d JOIN runs r ON r.id = d.run_id
+               LEFT JOIN attempts a ON a.routing_decision_id = d.id
                WHERE d.id = ?""", (decision_id,)).fetchone()
         if row is None:
             return None
@@ -728,10 +744,22 @@ class Store:
         result.update(json.loads(row["decision_json"]))
         actual = {key: row[key] for key in
                   ("attempt_id", "agent", "backend", "model", "effort", "model_resolved", "status")}
-        result["actual"] = actual
+        result["actual"] = actual if row["attempt_id"] is not None else None
         recommended = result["recommendation"]
-        result["matches_requested_profile"] = (None if recommended is None else
+        result["matches_requested_profile"] = (None if recommended is None or row["attempt_id"] is None else
                                                all(actual[k] == v for k, v in recommended.items()))
+        if result.get("reservation") is not None:
+            reserve = result["reservation"]
+            if row["status"] != "running":
+                state = "reconciled" if row["cost_usd"] is not None else (
+                    "released" if row["retry_reason"] == "live_context_changed" else "released_cost_unknown")
+            else:
+                state = "active_or_interrupted"
+            reserve.update(id=row["attempt_id"], state=state, cost_usd=row["cost_usd"],
+                           cost_source=row["cost_source"])
+            if row["retry_reason"] in ("live_context_changed", "observed_model_unknown",
+                                       "observed_model_mismatch"):
+                result["dispatch_failure"] = row["retry_reason"]
         return result
 
     def runs(self, limit: int = 20) -> list[sqlite3.Row]:
