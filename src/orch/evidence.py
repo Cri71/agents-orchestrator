@@ -498,18 +498,21 @@ def _run_costs(cost_by_run, runs) -> dict:
     all_costs = CostSummary()
     without_review = CostSummary()
     complete_runs = 0
+    scope_closed = True
     verified_cost: dict = defaultdict(Decimal)
     labeled = complete_labeled = successes = 0
     for run in runs:
-        subtotal, subtotal_no_review, totals = cost_by_run[run["run_id"]]
+        subtotal, subtotal_no_review, totals, closed = cost_by_run[run["run_id"]]
+        scope_closed &= closed
+        run_cost_complete = closed and subtotal.complete
         all_costs.merge(subtotal)
         without_review.merge(subtotal_no_review)
-        complete_runs += subtotal.complete
+        complete_runs += run_cost_complete
         verified = run["verification"]["verified_success"]
         if verified is not None:
             labeled += 1
             successes += verified
-            if subtotal.complete:
+            if run_cost_complete:
                 complete_labeled += 1
                 with localcontext() as ctx:
                     ctx.prec = 50
@@ -521,14 +524,20 @@ def _run_costs(cost_by_run, runs) -> dict:
                         for (basis, currency), amount in sorted(verified_cost.items())}
                        if successes and complete_labeled == labeled else None)
     return {
-        "retry_and_review_inclusive": all_costs.report(distribution),
-        "retry_inclusive_excluding_review": without_review.report(distribution),
+        "retry_and_review_inclusive": _run_cost_summary(all_costs, scope_closed),
+        "retry_inclusive_excluding_review": _run_cost_summary(without_review, scope_closed),
         "complete_run_cost_count": complete_runs,
         "cost_per_verified_success": per_success,
         "independently_labeled_run_count": labeled,
         "complete_cost_labeled_run_count": complete_labeled,
         "verified_success_denominator": successes,
     }
+
+
+def _run_cost_summary(costs: CostSummary, closed: bool) -> dict:
+    summary = costs.report(distribution)
+    summary["complete"] &= closed
+    return summary
 
 
 def _cohort(dimensions, observations, runs_by_id, cost_by_run, relaxed) -> dict:
@@ -704,9 +713,10 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         verification = _verification(run, final_checks, bench[run_id], grader, expected_checks)
         runs_by_id[run_id] = _run_record(run, recorded, rows, verification, expected_checks)
         totals, without_review = _execution_cost(recorded)
-        cost_by_run[run_id] = (totals, without_review, totals.selected_subtotals())
+        closed = run["finished_at"] is not None
+        cost_by_run[run_id] = (totals, without_review, totals.selected_subtotals(), closed)
         if observations:
-            runs_by_id[run_id]["execution_cost"] = totals.report(distribution)
+            runs_by_id[run_id]["execution_cost"] = _run_cost_summary(totals, closed)
         for obs, row in zip(recorded, rows):
             if not row["matched"]:
                 continue

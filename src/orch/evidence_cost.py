@@ -90,7 +90,9 @@ def cost_evidence(row, facts: dict, identity: dict, usage: dict, snapshot: dict)
         amount = money(row["cost_usd"])
     if amount is not None:
         costs["cli_reported"] = {
-            "amount": str(amount), "currency": "USD", "complete": reported.get("complete", True),
+            "amount": str(amount), "currency": "USD",
+            "complete": reported.get("complete", row["status"] not in ("timeout", "stalled", "cancelled")
+                                     and (row["exit_code"] is None or row["exit_code"] >= 0)),
             "source": reported.get("source") or "legacy_attempt_cost_source",
         }
     # The legacy estimator may have used a request alias or an inferred zero.

@@ -75,7 +75,9 @@ uses estimates and gives no provider billing guarantee.
 
 Associated run cost includes all in-scope execution attempts regardless of the
 invocation filter, including planner, worker retries and review. It also shows
-totals excluding review. Benchmark grader calls are evaluation overhead and can be
+totals excluding review. An unfinished run has incomplete run cost even when every
+recorded attempt has known cost. Historical CLI amounts from interrupted attempts
+contribute as partial cost. Benchmark grader calls are evaluation overhead and can be
 inspected by role. Cost per verified success uses costs from all labeled runs,
 including failures, divided by labeled successes. It requires complete cost
 evidence on every labeled run. It describes the labeled subset in each currency
@@ -139,6 +141,7 @@ in-memory summary before JSON serialization. The selective query filters by
 backend and exact observed model. One warm-up precedes seven timed samples.
 
 Measured locally on WSL2 on a Ryzen 7 7840H with Python 3.13.18 and SQLite 3.53.1.
+The comparison uses the initial implementation (`e5246e3`) and optimization commit (`42f47e4`).
 
 | Database runs | Database attempts | Query | Matched attempts / runs | Before p50 / p90 (ms) | After p50 / p90 (ms) |
 | --- | --- | --- | --- | --- | --- |

@@ -404,3 +404,28 @@ async def test_concurrent_supervisor_invocations_keep_identity_local(cfg, store,
     assert {obs["requested_and_observed"]["requested_model"]:
             obs["requested_and_observed"]["observed_model"] for obs in data["observations"]} == {
                 "requested-a": "observed-a", "requested-b": "observed-b"}
+
+
+def test_run_cost_stays_partial_until_scope_closes(store):
+    run = make_run(store, status="running")
+    store.update_run(run, finished_at=None)
+    task = make_task(store, run)
+    make_attempt(store, run, task, evidence=facts())
+    filters = EvidenceFilters(run_id=run)
+    live = report(store, filters, observations=True)
+    assert live["cohorts"][0]["attempt_cost"]["complete"]
+    run_cost = live["cohorts"][0]["associated_run_cost"]
+    assert run_cost["complete_run_cost_count"] == 0
+    assert not run_cost["retry_and_review_inclusive"]["complete"]
+    assert not live["runs"][0]["execution_cost"]["complete"]
+
+    store.update_run(run, status="done", finished_at=110)
+    closed = report(store, filters, observations=True)
+    assert closed["runs"][0]["execution_cost"]["complete"]
+    assert closed["cohorts"][0]["associated_run_cost"]["complete_run_cost_count"] == 1
+
+    make_attempt(store, run, task, start=105, status="timeout",
+                 cost_source="reported", cost_usd=.2)
+    interrupted = report(store, filters, observations=True)
+    assert interrupted["runs"][0]["execution_cost"]["partial_cost_count"] == 1
+    assert not interrupted["runs"][0]["execution_cost"]["complete"]
