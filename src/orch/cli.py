@@ -188,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("suite", help="suite directory, or a name under ./bench/")
     report.add_argument("--bench", type=int, help="bench id (default: the latest for the suite)")
 
-    models = sub.add_parser("models", help="inspect or validate offline model registry facts")
+    models = sub.add_parser("models", help="inspect model registry and execution evidence")
     model_commands = models.add_subparsers(dest="models_cmd", required=True)
     listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
     listing.add_argument("--registry", type=Path, help="registry JSON (default: bundled snapshot)")
@@ -203,6 +203,34 @@ def build_parser() -> argparse.ArgumentParser:
     importing.add_argument("path", type=Path)
     importing.add_argument("--output", type=Path, required=True,
                            help="new destination; must not already exist (never activates models)")
+
+    for name, help_text in (
+        ("stats", "summarize model execution performance"),
+        ("evidence", "inspect model execution evidence and coverage"),
+    ):
+        inspection = model_commands.add_parser(name, help=help_text)
+        inspection.add_argument("--db", type=Path, default=argparse.SUPPRESS,
+                                help="existing schema-v4 SQLite file (required, read-only)")
+        inspection.add_argument("--json", action="store_true")
+        inspection.add_argument("--backend", choices=BACKENDS)
+        inspection.add_argument("--model", help="exact observed identity")
+        inspection.add_argument("--requested-model", help="exact configured identity (including aliases)")
+        inspection.add_argument("--model-version", help="explicitly observed version")
+        inspection.add_argument("--requested-effort")
+        inspection.add_argument("--observed-effort")
+        inspection.add_argument("--cli-version")
+        inspection.add_argument("--role")
+        inspection.add_argument("--run-id", type=int)
+        inspection.add_argument("--task-type")
+        inspection.add_argument("--difficulty")
+        inspection.add_argument("--size")
+        inspection.add_argument("--permission-profile")
+        inspection.add_argument("--workspace", choices=("worktree", "shared"))
+        inspection.add_argument("--since", type=float, help="inclusive UTC Unix timestamp (seconds)")
+        inspection.add_argument("--until", type=float, help="exclusive UTC Unix timestamp (seconds)")
+        inspection.add_argument("--cohort", choices=("exact", "task_type", "role"), default="exact")
+        inspection.add_argument("--observations", action="store_true",
+                                help="include per-attempt and associated run records (JSON only)")
 
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
@@ -235,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
             argv[i:i + 2] = [f"bench-{argv[i + 1]}"]
             break
     args = build_parser().parse_args(argv)
-    if args.cmd == "models":  # offline operations must never open or migrate a database
+    if args.cmd == "models":  # registry commands never open a database
         return cmd_models(args)
     if args.cmd == "routing":
         return cmd_routing(args)
@@ -278,6 +306,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
+    if args.models_cmd in ("stats", "evidence"):
+        return cmd_model_evidence(args)
+
     from . import registry
 
     try:
@@ -311,6 +342,68 @@ def cmd_models(args: argparse.Namespace) -> int:
     except (registry.Invalid, OSError) as exc:
         print(f"orch models: {exc}", file=sys.stderr)
         return 2
+
+
+def cmd_model_evidence(args: argparse.Namespace) -> int:
+    from dataclasses import fields
+
+    from .evidence import EvidenceFilters, report
+
+    try:
+        if args.db is None:
+            raise ValueError("--db is required and must point to an existing schema-v4 database")
+        if args.observations and not args.json:
+            raise ValueError("--observations requires --json")
+        filters = EvidenceFilters(**{f.name: getattr(args, f.name) for f in fields(EvidenceFilters)})
+        store = Store(args.db, read_only=True)
+        try:
+            data = report(store, filters, level=args.cohort, observations=args.observations)
+        finally:
+            store.close()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"orch models {args.models_cmd}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, indent=2, allow_nan=False))
+        return 0
+
+    console.print(f"{data['sample_count']} attempt(s), {data['run_count']} run(s), "
+                  f"{data['cohort_level']} grouping")
+    if data["filters"]:
+        console.print(Text(", ".join(f"{k}={v}" for k, v in data["filters"].items())))
+
+    def ratio(rate: dict) -> str:
+        return f"{rate['positive']}/{rate['known']} known, {rate['unknown']} unknown"
+
+    for cohort in data["cohorts"]:
+        dimensions = cohort["dimensions"]
+        title = " ".join(str(dimensions.get(k) or "unknown") for k in
+                         ("backend", "observed_model", "observed_version", "role"))
+        console.print(Text(title, style="bold"))
+        console.print(Text(", ".join(f"{key}={value}" for key, value in dimensions.items())))
+        console.print(f"  attempts {cohort['sample_count']} · runs {cohort['independent_run_count']} "
+                      f"· benchmark cases {cohort['independent_benchmark_case_count']}")
+        stats = cohort["reliability"]
+        console.print("  CLI completed " + ratio(stats["subprocess_completion"])
+                      + " · associated run verified " + ratio(stats["associated_run_verified"]))
+        console.print("  isolated checks " + ratio(stats["attempt_checks"])
+                      + " · retried runs " + ratio(stats["associated_run_retried"])
+                      + " · required review failed " + ratio(stats["associated_run_mandatory_review_failure"]))
+        cost = cohort["attempt_cost"]
+        console.print(Text(
+            f"  reported subtotal {cost['known_cost_subtotal']} · estimated subtotal "
+            f"{cost['estimated_cost_subtotal']} · complete {cost['complete_cost_count']} "
+            f"· partial {cost['partial_cost_count']} · missing {cost['missing_cost_count']}"))
+        latency = cohort["latency_ms"]["subprocess"]
+        console.print(f"  subprocess ms p50 {latency['p50']} · p90 {latency['p90']} "
+                      f"· p95 {latency['p95']} (measured n={latency['n']})")
+        end_to_end = cohort["latency_ms"]["run_end_to_end"]
+        console.print(f"  end-to-end run ms p50 {end_to_end['p50']} · p90 {end_to_end['p90']} "
+                      f"· p95 {end_to_end['p95']} (measured n={end_to_end['n']})")
+        if args.models_cmd == "evidence":
+            for key in ("usage_coverage", "reason_counts", "run_and_case_reason_counts"):
+                console.print(Text(f"  {key.replace('_', ' ')} {cohort[key]}"))
+    return 0
 
 
 def cmd_run(args: argparse.Namespace, store: Store) -> int:
