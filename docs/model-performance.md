@@ -35,18 +35,18 @@ digests. Registry and routing IDs refer to the original local records.
 | Evidence | Interpretation |
 | --- | --- |
 | Requested profile | The requested backend, model and effort on the attempt. A null requested model or effort represents the CLI default. |
-| Observed model | Claude assistant messages and positive per-model result usage, or Codex completed-turn metadata and typed records in a matching local rollout. Claude init and Codex thread configuration alone are insufficient to establish execution identity. Conflicting observed models are represented by null plus a conflict flag. |
+| Observed model | Claude assistant messages and positive per-model result usage, or Codex completed-turn metadata and typed records in a matching local rollout with execution evidence. Claude init and Codex thread configuration alone are insufficient to establish execution identity. Conflicting observed models are represented by null plus a conflict flag. |
 | Model version and effort | Captured when an execution event carries them. Recognized date-stamped Claude and Codex IDs can identify a snapshot through the ID itself while the separate version field remains null. An unversioned ID is potentially a moving alias and belongs to a descriptive cohort. |
 | Execution environment | Requested and executed backend, observed or probed CLI version and source, run and invocation workspace, role and subrole, permission profile, read-only flag, and tool or CLI override presence. Conflicting CLI versions are unknown. |
 | Historical rows | Legacy resolved model stays visible as legacy evidence when the row lacks the new facts. Positive legacy token counters are partial. Historical zero token defaults cannot establish that zero was reported. Historical estimates stay visible as legacy estimates with unknown rate basis. No history is repaired from today's Registry or prices. |
 | Usage | `complete` means the terminal stream establishes the backend's core token dimensions. `partial` covers incomplete results, nonterminal snapshots and incomplete invocations. `missing` means no usable counters. `ambiguous` covers conflicting or inconsistent accounting. Rollout usage carries an explicit fallback flag. |
 | Token basis | Claude input excludes cache read and write tokens. Codex input already includes cache, and its reasoning tokens are an output subset. Reported and calculated totals are distinct. Optional dimensions include reasoning, tool tokens, server tool requests and cache write TTLs. Optional unknowns stay null, reported zeros stay zero, and known subtotals across incomplete turns remain separate from invocation totals. Cohort usage subtotals carry per-dimension coverage and omit ambiguous counters. |
-| Event accounting | Codex cumulative snapshots replace prior snapshots. Completed turns with the same identity count once. Conflicting repeats and indistinguishable duplicate unkeyed turns are ambiguous. Claude terminal results supersede deduplicated assistant usage. Codex rollout fallback is scoped to the matching session and disabled with custom CLI arguments that may resume or alter the session. |
+| Event accounting | Codex cumulative snapshots replace prior snapshots. Completed turns with the same identity count once. A replay leaves unrelated pending turns open. Conflicting repeats and indistinguishable duplicate unkeyed turns are ambiguous. Claude terminal results supersede deduplicated assistant usage. Codex rollout fallback is scoped to the matching session and disabled with custom CLI arguments that may resume or alter the session. |
 | CLI duration | From immediately before launch through subprocess cleanup using the existing monotonic boundary. Spawn failures have no duration. Timeouts, stalls, cancellations and signal termination have censored duration when a boundary was recorded. |
 | Queue, worker span and retry | Ready-to-dispatch wait is separate from the worker span (including setup, checks, merge and release). Worker span minus CLI time is reported as an overhead measurement that includes setup. The retry gap is previous worker finish to next dispatch and includes retry queue wait. |
 | Review and run duration | Review phase wall time and reviewer subprocess time are separate. Checks report subprocess duration. Run makespan is the execution phase boundary and end-to-end time is run creation through finalization. Concurrent worker spans can overlap. |
 | Outcome | Subprocess completion and CLI success differ from task disposition and acceptance. Attempt checks are attributable in isolated worktrees with zero competing attempts. Shared-workspace checks stay visible with uncertain attribution. |
-| Verification and ratings | Run-level verification combines terminal run status with configured final checks or an independent benchmark result. An observed failure overrides a pass from the other source. Benchmark results carry case and hidden-file digests, grader profile and prompt provenance. Reviewer rework is an explicit negative review signal. Positive reviewer acceptance and human approval are unavailable in the existing contracts. Reviewer and human scores remain separate. |
+| Verification and ratings | Run-level verification combines terminal run status with configured final checks or an independent benchmark result. A benchmark run requires its own evaluation for a verified pass. An observed failure overrides a pass from the other source. A timed-out or signal-terminated check supplies censored timing and no verdict. Benchmark results carry case and hidden-file digests, grader profile and prompt provenance. Reviewer rework is an explicit negative review signal. Positive reviewer acceptance and human approval are unavailable in the existing contracts. Reviewer and human scores remain separate. |
 
 ## Cost coverage
 
@@ -61,8 +61,7 @@ Provider schedules with unresolved platform, tier or version are unavailable.
 
 Cached input is deducted from Codex input before applying fresh-input rates when
 the included cache counts are known. Missing units and missing rates for nonzero
-units leave null components. Estimates cover text tokens. A reported tool request
-with no rate or usage observed on an incomplete stream makes a quote partial.
+units leave null components. Estimates cover text tokens. Unpriced tool activity, unaccounted reported tokens, mixed cache-write TTLs with only a single write rate, and usage observed on an incomplete stream make a quote partial.
 Historical estimated amounts may have allowed implied zeros and requested model
 fallback. They appear as legacy values outside supported subtotals.
 
@@ -141,12 +140,24 @@ backend and exact observed model. One warm-up precedes seven timed samples.
 
 Measured locally on WSL2 on a Ryzen 7 7840H with Python 3.13.18 and SQLite 3.53.1.
 
-| Database runs | Database attempts | Query | Matched attempts | Matched runs | p50 (ms) | p90 (ms) |
-| --- | --- | --- | --- | --- | --- | --- |
-| 500 | 4,000 | All cohorts | 4,000 | 500 | 509.8 | 533.6 |
-| 500 | 4,000 | Exact observed model | 72 | 72 | 74.2 | 82.9 |
-| 5,000 | 40,000 | All cohorts | 40,000 | 5,000 | 6,113.8 | 6,422.8 |
-| 5,000 | 40,000 | Exact observed model | 750 | 750 | 810.8 | 875.1 |
+| Database runs | Database attempts | Query | Matched attempts / runs | Before p50 / p90 (ms) | After p50 / p90 (ms) |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 4,000 | All cohorts | 4,000 / 500 | 509.8 / 533.6 | 496.9 / 560.7 |
+| 500 | 4,000 | Exact observed model | 72 / 72 | 74.2 / 82.9 | 61.7 / 73.2 |
+| 5,000 | 40,000 | All cohorts | 40,000 / 5,000 | 6,113.8 / 6,422.8 | 5,885.6 / 5,933.3 |
+| 5,000 | 40,000 | Exact observed model | 750 / 750 | 810.8 / 875.1 | 676.1 / 685.2 |
+
+The baseline 40,000-attempt profile spent about 0.53 seconds of 6.36 seconds in
+SQLite execution and row fetching. The main attempt query took about 0.49
+seconds and used the existing run index. The exact-model selector used the
+backend prefix of the profile index and a temporary distinct-run B-tree. Check
+and benchmark rows were scanned once. In Python, observation construction
+dominated, followed by cohort aggregation. The audited version normalizes
+shared run context once and skips full observation construction for
+filtered-out attempts. The largest gain is for exact-model queries. Unfiltered
+reports still build every observation and calculate exact distributions at
+their respective scopes. If all-history latency becomes a requirement,
+streaming or a different aggregation plan should be evaluated separately.
 
 Phase 4B can consume the typed filter and report API, using aligned run and
 benchmark case units, explicit coverage, review-inclusive cost and censored

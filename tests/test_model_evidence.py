@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -312,3 +313,94 @@ def test_hidden_failure_overrides_final_checks_without_benchmark_result(store):
     cohort, = data["cohorts"]
     assert cohort["usage_known_subtotals"]["calculated_total_tokens"] == 121
     assert cohort["usage_known_subtotals"]["reasoning_tokens"] is None
+
+
+def test_timed_out_check_is_censored_and_bench_requires_evaluation(store):
+    run = make_run(store)
+    task = make_task(store, run)
+    attempt = make_attempt(store, run, task, evidence=facts())
+    for target in (attempt, None):
+        store.add_check(run, target, CheckResult(CHECK, "test", None, False, 1000, "timeout"))
+    data = report(store, EvidenceFilters(run_id=run), observations=True)
+    assert data["runs"][0]["verification"]["verified_success"] is None
+    assert data["observations"][0]["outcome"]["attempt_checks_passed"] is None
+    assert data["runs"][0]["final_checks_duration"]["status"] == "censored"
+    bench_id = store.create_bench(suite="suite", created_at=0)
+    benchmark_run = make_run(store)
+    store.update_run(benchmark_run, bench_id=bench_id)
+    make_attempt(store, benchmark_run, make_task(store, benchmark_run), evidence=facts())
+    check(store, benchmark_run)
+    delayed = report(store, EvidenceFilters(run_id=benchmark_run), observations=True)["runs"][0]
+    assert delayed["verification"]["final_checks_passed"] is True
+    assert delayed["verification"]["independent_evaluation_passed"] is None
+    assert delayed["verification"]["verified_success"] is None
+
+
+def test_partial_quote_for_unpriced_tools_and_mixed_cache_ttls(store):
+    run = make_run(store)
+    task = make_task(store, run)
+    evidence = facts(cost=None)
+    evidence["usage"].update(tool_tokens=1, cache_write_5m_tokens=2,
+                             cache_write_1h_tokens=3, cache_write_tokens=5)
+    evidence["token_rate_basis"] = {
+        "model": MODEL, "currency": "USD", "unit_tokens": 1_000_000,
+        "input": "1", "output": "1", "cache_read": "1", "cache_write": "1",
+    }
+    make_attempt(store, run, task, evidence=evidence)
+    data = report(store, EvidenceFilters(run_id=run), observations=True)
+    cost = data["observations"][0]["costs"]["token_estimate"]
+    assert cost["components"]["cache_write"] is None
+    assert not cost["complete"]
+    assert data["cohorts"][0]["attempt_cost"]["partial_cost_count"] == 1
+
+
+def test_filter_fast_path_preserves_all_run_context(store):
+    run = make_run(store, workspace="shared")
+    task = make_task(store, run)
+    make_attempt(store, run, task, evidence=facts())
+    make_attempt(store, run, task, role="worker", evidence=facts(model="different-20261101"),
+                 start=102, attempt_no=2)
+    make_attempt(store, run, role="reviewer", evidence=facts(model="reviewer"), start=104)
+    check(store, run)
+    filters = EvidenceFilters(model=MODEL)
+    detailed = report(store, filters, observations=True)
+    assert detailed["runs"][0]["worker_profile_count"] == 2
+    assert detailed["cohorts"][0]["reliability"]["aligned_worker_run_verified"]["known"] == 0
+    assert detailed["cohorts"][0]["associated_run_cost"]["retry_and_review_inclusive"]["observations"] == 3
+    del detailed["observations"]
+    del detailed["runs"]
+    assert report(store, filters) == detailed
+
+
+async def test_concurrent_supervisor_invocations_keep_identity_local(cfg, store, monkeypatch):
+    from orch import supervisor
+    from orch.agents import AgentResult
+    from orch.profiles import AgentProfile
+
+    profiles = [AgentProfile("claude", model) for model in ("requested-a", "requested-b")]
+    cfg = replace(cfg, profiles=profiles, profiles_explicit=True, agents=2,
+                  workspace="shared", review=False)
+    started = set()
+    both_started = asyncio.Event()
+
+    async def fake_agent(backend, profile, prompt, cwd, timeout, stall_timeout, on_event, read_only=False):
+        if "You are the planner" in prompt:
+            return AgentResult(status="ok", text=json.dumps({"tasks": [
+                {"id": name, "title": name, "prompt": f"task {name}"} for name in ("a", "b")
+            ]}))
+        result = AgentResult(status="ok", text="finished", exit_code=0)
+        result.facts = ExecutionFacts(process_started=True, process_status="ok", wall_ms=0)
+        result.facts.claude({"type": "assistant", "message": {"model": f"observed-{profile.model[-1]}"}})
+        started.add(profile.model)
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), 2)
+        on_event(result)
+        return result
+
+    monkeypatch.setattr(supervisor, "run_agent", fake_agent)
+    run = await Supervisor(cfg, store, log=lambda _: None).run(SECRET)
+    data = report(store, EvidenceFilters(run_id=run, role="worker"), observations=True)
+    assert {obs["requested_and_observed"]["requested_model"]:
+            obs["requested_and_observed"]["observed_model"] for obs in data["observations"]} == {
+                "requested-a": "observed-a", "requested-b": "observed-b"}

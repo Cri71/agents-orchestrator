@@ -229,30 +229,36 @@ class CodexBackend(Backend):
                 st.error = msg.get("message")
 
     def finish(self, res: AgentResult) -> None:
-        # Resolve the legacy metric as before. Evidence uses only typed records in
-        # the matching session's log and never searches arbitrary message text.
-        if not identifier(res.session_id):
+        if not res.session_id or (res.model_resolved and not identifier(res.session_id)):
             return
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         paths = sorted((home / "sessions").glob(f"*/*/*/rollout-*-{res.session_id}.jsonl"))
-        for path in paths:
-            try:
-                with path.open(errors="replace") as log:
-                    for line in log:
-                        if not res.model_resolved and (m := ROLLOUT_MODEL.search(line)):
-                            res.model_resolved = m.group(1)
-                        if len(paths) != 1 or self.cfg.codex_args:
-                            if res.model_resolved:
-                                return
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(obj, dict):
-                            res.facts.codex_log(obj)
-            except OSError:
-                return
+        # Keep the legacy model-resolution path used by pricing and scheduling.
+        if not res.model_resolved:
+            for path in paths:
+                try:
+                    with path.open() as log:
+                        match = next((match for line in log if (match := ROLLOUT_MODEL.search(line))), None)
+                except OSError:
+                    break
+                if match:
+                    res.model_resolved = match.group(1)
+                    break
+        if len(paths) != 1 or self.cfg.codex_args or not identifier(res.session_id):
+            return
+        try:
+            with paths[0].open(errors="replace") as log:
+                for line in log:
+                    try:
+                        obj = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(obj, dict):
+                        res.facts.codex_log(obj)
+        except OSError:
+            return
+        finally:
+            res.facts.finish_codex_log()
 
 
 def make_backend(name: str, cfg: Config) -> Backend:

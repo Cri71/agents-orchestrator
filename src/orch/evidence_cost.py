@@ -19,7 +19,13 @@ def _estimate(usage: dict, rates: dict) -> dict:
         cached = (counts["cache_read"], counts["cache_write"])
         counts["input"] = (None if None in cached else
                            count(counts["input"] - sum(cached)))
+    if (usage.get("cache_write_5m_tokens") or 0) > 0 and (usage.get("cache_write_1h_tokens") or 0) > 0:
+        # A single write rate cannot establish a mixed-TTL charge.
+        counts["cache_write"] = None
     components = {}
+    reported, calculated = usage.get("total_tokens"), usage.get("calculated_total_tokens")
+    unpriced = (reported is not None and calculated is not None and reported > calculated
+                or any(usage.get(key) for key in ("tool_tokens", "web_search_requests", "web_fetch_requests")))
     unit = count(rates.get("unit_tokens"))
     usable = unit and usage.get("status") not in ("missing", "ambiguous")
     with localcontext() as ctx:
@@ -35,7 +41,7 @@ def _estimate(usage: dict, rates: dict) -> dict:
         "amount": subtotal, "currency": rates["currency"], "rates": rates,
         "components": components,
         "complete": (len(known) == len(components) and usage.get("status") == "complete"
-                     and not any(usage.get(k) for k in ("web_search_requests", "web_fetch_requests"))),
+                     and not unpriced),
         "scope": "text_tokens",
         "cache_basis": "input_includes_cache" if usage.get("cache_in_input") else "cache_separate",
     }

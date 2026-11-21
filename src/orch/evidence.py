@@ -83,7 +83,7 @@ def _dated_id(backend: str, model: str | None) -> bool:
     return True
 
 
-def _identity(row, run, facts: dict) -> dict:
+def _identity(row, cli_versions: dict, facts: dict) -> dict:
     raw = mapping(facts.get("identity"))
     recorded = mapping(facts.get("context"))
     model = identifier(raw.get("model"))
@@ -93,7 +93,7 @@ def _identity(row, run, facts: dict) -> dict:
     version_conflict = bool(raw.get("version_conflict"))
     cli_event = identifier(raw.get("cli_version"))
     probe = identifier(recorded.get("cli_version_probe"))
-    historic = identifier(mapping(_json(run["cli_versions"], {})).get(row["backend"]))
+    historic = cli_versions.get(row["backend"])
     conflict = bool(raw.get("cli_version_conflict") or (cli_event and probe and cli_event != probe))
     version = None if conflict else cli_event or probe or historic
     return {
@@ -137,7 +137,7 @@ def _check_details(rows: list) -> list[dict]:
     return [{"id": row["id"], "kind": identifier(row["kind"]),
              "protocol_component": _digest([row["kind"], row["command"]]),
              "passed": bool(row["passed"]), "concurrent_attempts": row["concurrent_attempts"],
-             "timing": _timing(row["wall_ms"], "check_subprocess", row["exit_code"] is None)}
+             "timing": _timing(row["wall_ms"], "check_subprocess", (row["exit_code"] is None or row["exit_code"] < 0))}
             for row in rows]
 
 
@@ -146,11 +146,15 @@ def _expected_checks(run) -> list | None:
     return configured if isinstance(configured, list) else None
 
 
-def _check_pass(rows: list, run) -> bool | None:
-    expected = _expected_checks(run)
-    if any(not row["passed"] for row in rows):
+def _check_pass(rows: list, expected: list | None) -> bool | None:
+    if any(_check_failed(row) for row in rows):
         return False
-    return True if rows and expected == [row["command"] for row in rows] else None
+    return True if rows and all(row["passed"] for row in rows) and expected == [
+        row["command"] for row in rows] else None
+
+
+def _check_failed(row) -> bool:
+    return not row["passed"] and row["exit_code"] is not None and row["exit_code"] > 0
 
 
 @dataclass
@@ -170,11 +174,12 @@ class Observation:
     reasons: list[str]
 
 
-def _observation(row, run, checks, snapshot) -> Observation:
+def _observation(row, run, checks, snapshot, *, dimensions_for_run, cli_versions,
+                 expected_checks, context_only: bool) -> Observation:
     facts = mapping(_json(row["facts"], {}))
     if facts.get("version") != VERSION:
         facts = {}
-    identity = _identity(row, run, facts)
+    identity = _identity(row, cli_versions, facts)
     usage = {
         **dict.fromkeys(TOKEN_KEYS), "calculated_total_tokens": None, "status": "missing",
         "source": None, "cache_in_input": row["backend"] == "codex", "from_fallback": False,
@@ -197,9 +202,23 @@ def _observation(row, run, checks, snapshot) -> Observation:
              or (not facts and status in ("timeout", "stalled", "cancelled")))
     wall_ms = process.get("wall_ms") if facts else (
         row["wall_ms"] if exit_code is not None else None)
+    subprocess = _timing(wall_ms, "monotonic_subprocess_boundary" if facts
+                         else "legacy_agent_wall", abort or exit_code is None)
+    dimensions = {
+        "backend": identity["requested_backend"], "observed_model": identity["observed_model"],
+        "observed_version": identity["observed_version"], "version_basis": identity["version_basis"],
+        "requested_model": identity["requested_model"], "requested_effort": identity["requested_effort"],
+        "observed_effort": identity["observed_effort"], "cli_version": identity["cli_version"],
+        "role": identifier(row["role"]),
+    }
+    if context_only:
+        return Observation(row["id"], row["run_id"], row["task_id"], row["started_at"],
+                           row["attempt_no"], identity, {}, dimensions, usage, costs,
+                           {"subprocess": subprocess},
+                           {"task_marked_done": row["task_status"] == "done",
+                            "attempt_status": identifier(status)}, [])
     timing = {
-        "subprocess": _timing(wall_ms, "monotonic_subprocess_boundary" if facts
-                              else "legacy_agent_wall", abort or exit_code is None),
+        "subprocess": subprocess,
         "queue_wait": _timing(row["queue_wait_ms"], "ready_to_attempt_start"),
         "worker_span": _timing(row["execution_span_ms"], "worker_execution_boundary",
                                status in ("cancelled", "running", "timeout", "stalled")),
@@ -226,7 +245,7 @@ def _observation(row, run, checks, snapshot) -> Observation:
             row["id"] == row["accepted_attempt_id"]
             if row["task_id"] is not None and row["task_status"] not in ("pending", "running")
             else None),
-        "attempt_checks_passed": _check_pass(checks, run) if attributable else None,
+        "attempt_checks_passed": _check_pass(checks, expected_checks) if attributable else None,
         "attempt_checks": _check_details(checks),
         "attempt_check_attribution": ("isolated_attempt" if attributable else
                                       "uncertain" if checks else None),
@@ -236,26 +255,20 @@ def _observation(row, run, checks, snapshot) -> Observation:
         "reviewer_accepted": False if row["rework_source"] == "reviewer" else None,
         "excluded_by_operator": bool(row["excluded"]),
     }
-    dimensions = {
-        "backend": identity["requested_backend"], "observed_model": identity["observed_model"],
-        "observed_version": identity["observed_version"], "version_basis": identity["version_basis"],
-        "requested_model": identity["requested_model"], "requested_effort": identity["requested_effort"],
-        "observed_effort": identity["observed_effort"], "cli_version": identity["cli_version"],
-        "role": identifier(row["role"]),
+    dimensions.update({
         "subrole": identifier(mapping(facts.get("context")).get("subrole")),
         "task_type": identifier(row["task_type"]),
         "difficulty": identifier(row["difficulty"]), "size": identifier(row["size"]),
-        "permission_profile": identifier(run["permission_profile"]), "workspace": identifier(run["workspace"]),
+        "permission_profile": dimensions_for_run["permission_profile"],
+        "workspace": dimensions_for_run["workspace"],
         "invocation_workspace": ("benchmark_clone" if row["role"] == "grader" else
                                  "run_directory" if row["role"] == "planner" else
-                                 identifier(run["workspace"])),
+                                 dimensions_for_run["workspace"]),
         "read_only": identity["read_only"], "custom_config": identity["custom_config"],
-        "topology": identifier(run["topology"]),
-        "mode": identifier(run["mode"]), "router": identifier(run["router"]) or "off",
-        "execution_protocol": identifier(run["prompts_hash"]),
-        "orch_version": identifier(run["orch_version"]), "stall_timeout_seconds": run["stall_timeout"],
+        **{key: dimensions_for_run[key] for key in ("topology", "mode", "router",
+            "execution_protocol", "orch_version", "stall_timeout_seconds")},
         "eligibility": "descriptive_only",
-    }
+    })
     reasons = []
     if not identity["observed_model"]:
         reasons.append("missing_observed_model")
@@ -321,9 +334,9 @@ def _observation(row, run, checks, snapshot) -> Observation:
                        timing, outcome, reasons)
 
 
-def _verification(run, checks, bench, grader) -> dict:
+def _verification(run, checks, bench, grader, expected) -> dict:
     final = [c for c in checks if c["kind"] != "hidden"]
-    final_passed = _check_pass(final, run)
+    final_passed = _check_pass(final, expected)
     bench_labels = [{
         "id": item["id"], "case_identity": _digest([item["suite"], item["case_id"]]),
         "case_hash": identifier(item["case_hash"]), "hidden_hash": identifier(item["hidden_hash"]),
@@ -332,14 +345,21 @@ def _verification(run, checks, bench, grader) -> dict:
         "passed": None if item["passed"] is None else bool(item["passed"]), "score": item["score"],
     } for item in bench]
     hidden = [c for c in checks if c["kind"] == "hidden"]
-    hidden_failed = any(not c["passed"] for c in hidden)
-    bench_passed = (False if hidden_failed or any(label["passed"] is False for label in bench_labels) else
-                    True if bench_labels and all(label["passed"] is True for label in bench_labels) else None)
-    # Contradicting deterministic evidence always blocks verified success.
+    hidden_failed = any(_check_failed(c) for c in hidden)
+    hidden_interrupted = any(not c["passed"] and not _check_failed(c) for c in hidden)
+    benchmark_expected = run["bench_id"] is not None or bool(bench_labels or hidden)
+    bench_passed = None
+    if hidden_failed:
+        bench_passed = False
+    elif not hidden_interrupted and bench_labels:
+        if any(label["passed"] is False for label in bench_labels):
+            bench_passed = False
+        elif all(label["passed"] is True for label in bench_labels):
+            bench_passed = True
+    confirmed = bench_passed is True if benchmark_expected else final_passed is True
     verified = (False if False in (final_passed, bench_passed) else
-                run["status"] == "done" if True in (final_passed, bench_passed)
-                and run["finished_at"] is not None else None)
-    expected = _expected_checks(run)
+                run["status"] == "done" if confirmed and run["finished_at"] is not None
+                and run["status"] != "cancelled" else None)
     protocol = {
         "deterministic_checks": _digest(expected) if expected else None,
         "historical_final_check_protocol": (
@@ -351,10 +371,13 @@ def _verification(run, checks, bench, grader) -> dict:
             {key: label[key] for key in ("case_identity", "case_hash", "hidden_hash",
                                          "grader_profile", "prompts_hash")} for label in bench_labels],
         "grader_execution": grader,
+        **({"unlinked_hidden_checks": _digest([c["command"] for c in hidden])}
+           if hidden and not bench_labels else {}),
     }
     provenance_complete = (
         verified is not None
         and (not final or protocol["check_base_commit"] is not None)
+        and (not benchmark_expected or bool(bench_labels))
         and all(label["case_hash"] is not None for label in bench_labels)
         and all(all(execution[key] is not None for key in
                     ("observed_model", "version_basis", "observed_effort", "cli_version"))
@@ -377,7 +400,7 @@ def _by_run(data: list) -> dict:
     return result
 
 
-def _run_record(run, observations, rows, verification) -> dict:
+def _run_record(run, observations, rows, verification, expected_checks) -> dict:
     workers = [(obs, row) for obs, row in zip(observations, rows) if row["role"] == "worker"]
     reviews = [o for o in observations if o.dimensions["role"] == "reviewer"]
     required = run["router"] == "rules" and bool(run["review_enabled"])
@@ -402,7 +425,7 @@ def _run_record(run, observations, rows, verification) -> dict:
                            if any(t["ms"] is not None for t in check_times) else None,
                            "run_final_check_subprocesses",
                            any(t["status"] != "measured" for t in check_times)
-                           or (bool(_expected_checks(run)) and len(check_times) != len(_expected_checks(run))))
+                           or (bool(expected_checks) and len(check_times) != len(expected_checks)))
     return {
         "run_id": run["id"], "status": identifier(run["status"]),
         "run_human_score": run["human_score"], "verification": verification,
@@ -661,12 +684,25 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                 attempt_checks[check["attempt_id"]].append(check)
         rows = attempts[run_id]
         snapshot = snapshots.get(run["registry_snapshot_id"], {})
-        recorded = [_observation(row, run, attempt_checks[row["id"]], snapshot) for row in rows]
+        expected_checks = _expected_checks(run)
+        cli_versions = {backend: identifier(version)
+                        for backend, version in mapping(_json(run["cli_versions"], {})).items()}
+        dimensions_for_run = {
+            **{key: identifier(run[key]) for key in
+               ("permission_profile", "workspace", "topology", "mode", "orch_version")},
+            "router": identifier(run["router"]) or "off",
+            "execution_protocol": identifier(run["prompts_hash"]),
+            "stall_timeout_seconds": run["stall_timeout"],
+        }
+        recorded = [_observation(row, run, attempt_checks.get(row["id"], ()), snapshot,
+                                 dimensions_for_run=dimensions_for_run, cli_versions=cli_versions,
+                                 expected_checks=expected_checks,
+                                 context_only=not row["matched"] and not observations) for row in rows]
         grader = [{key: o.requested_and_observed[key] for key in
                    ("observed_model", "observed_version", "version_basis", "observed_effort", "cli_version")}
                   for o in recorded if o.dimensions["role"] == "grader"]
-        verification = _verification(run, final_checks, bench[run_id], grader)
-        runs_by_id[run_id] = _run_record(run, recorded, rows, verification)
+        verification = _verification(run, final_checks, bench[run_id], grader, expected_checks)
+        runs_by_id[run_id] = _run_record(run, recorded, rows, verification, expected_checks)
         totals, without_review = _execution_cost(recorded)
         cost_by_run[run_id] = (totals, without_review, totals.selected_subtotals())
         if observations:

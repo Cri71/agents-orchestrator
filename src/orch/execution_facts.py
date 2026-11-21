@@ -76,6 +76,17 @@ def _combine_usage(records) -> dict:
             if all(key in record for record in records)}
 
 
+def _invalid_usage(values: dict, cache_in_input: bool) -> bool:
+    cached = sum(values.get(k, 0) for k in ("cache_read_tokens", "cache_write_tokens"))
+    if cache_in_input and cached > values.get("input_tokens", cached):
+        return True
+    reasoning = values.get("reasoning_tokens", 0)
+    if cache_in_input and reasoning > values.get("output_tokens", reasoning):
+        return True
+    ttl_writes = sum(values.get(k, 0) for k in ("cache_write_5m_tokens", "cache_write_1h_tokens"))
+    return ttl_writes > values.get("cache_write_tokens", ttl_writes)
+
+
 @dataclass
 class ExecutionFacts:
     """Evidence counters remain independent of the historical accounting counters."""
@@ -137,6 +148,8 @@ class ExecutionFacts:
                 self._cost = amount
 
     def _observe_model(self, data: dict, source: str) -> None:
+        if identifier(data.get("model")) is None:
+            return
         self.observe("model", data.get("model"), source)
         self.observe("version", data.get("model_version"), source)
         self.observe("effort", data.get("reasoning_effort"), source)
@@ -145,7 +158,7 @@ class ExecutionFacts:
         kind = obj.get("type")
         if kind == "turn.started":
             turn_id = identifier(obj.get("turn_id"))
-            if turn_id is None and self._active_turn in self._pending:
+            if turn_id in self._turns or (turn_id is None and self._active_turn in self._pending):
                 return
             self._turn += 1
             self._active_turn = turn_id or self._turn
@@ -153,9 +166,10 @@ class ExecutionFacts:
                 self._pending.add(self._active_turn)
         elif kind == "turn.completed":
             turn = identifier(obj.get("turn_id")) or self._active_turn
-            self._pending.discard(turn)
-            if isinstance(self._active_turn, int):
+            if (turn not in self._turns and turn not in self._pending
+                    and isinstance(self._active_turn, int)):
                 self._pending.discard(self._active_turn)
+            self._pending.discard(turn)
             self._terminal = True
             self._observe_model(obj, "codex_turn_completed")
             usage = _usage(obj.get("usage"), CODEX_KEYS)
@@ -190,12 +204,23 @@ class ExecutionFacts:
         kind, data = obj.get("type"), mapping(obj.get("payload"))
         if kind == "turn_context":
             self._observe_model(data, "codex_rollout")
-            self.observe("effort", data.get("effort"), "codex_rollout")
+            if identifier(data.get("model")) is not None:
+                self.observe("effort", data.get("effort"), "codex_rollout")
         elif kind == "session_meta":
             self.observe("cli_version", data.get("cli_version"), "codex_rollout")
         elif (kind == "event_msg" and not any(self._turns.values())
               and not self._snapshots.get("codex_token_count")):
             self._codex_snapshot(data, "codex_rollout")
+
+    def finish_codex_log(self) -> None:
+        """Rollout context alone may describe a turn that never reached the model."""
+        if not (self._terminal or self._snapshots.get("codex_rollout")
+                or self._snapshots.get("codex_token_count")):
+            for field_name in ("model", "version", "effort"):
+                for value, sources in list(self._identity[field_name].items()):
+                    sources.discard("codex_rollout")
+                    if not sources:
+                        del self._identity[field_name][value]
 
     def truncated(self) -> None:
         self._stream_incomplete = True
@@ -223,19 +248,17 @@ class ExecutionFacts:
         if not cache_in_input:
             required.append("cache_write_tokens")
         accounted = ["input_tokens", "output_tokens"] if cache_in_input else required
-        subcounts = sum(values.get(k, 0) for k in ("cache_read_tokens", "cache_write_tokens"))
-        invalid_cache = cache_in_input and subcounts > values.get("input_tokens", subcounts)
+        inconsistent = _invalid_usage(values, cache_in_input) or any(
+            _invalid_usage(record, cache_in_input) for record in records)
         calculated = sum(values[k] for k in accounted) if all(k in values for k in accounted) else None
         # Providers may include additional dimensions in a reported total.
         invalid_total = calculated is not None and values.get("total_tokens", calculated) < calculated
         alternate = self._snapshots.get("codex_token_count", {})
         conflicting_formats = source == "codex_completed_turns" and any(
             k in alternate and values[k] != alternate[k] for k in values)
-        invalid_reasoning = cache_in_input and values.get("reasoning_tokens", 0) > values.get(
-            "output_tokens", values.get("reasoning_tokens", 0))
         message_conflict = source == "claude_assistant_messages" and self._claude_message_conflict
-        if (self._usage_conflict or invalid_cache or invalid_total
-                or conflicting_formats or invalid_reasoning or message_conflict):
+        if (self._usage_conflict or inconsistent or invalid_total
+                or conflicting_formats or message_conflict):
             status = "ambiguous"
         elif not values:
             status = "partial" if source is not None else "missing"

@@ -783,7 +783,7 @@ class Store:
             "runs": f"""SELECT r.id, r.status, r.created_at, r.finished_at,
                             r.execution_started_at, r.execution_finished_at, r.cli_versions,
                             r.registry_snapshot_id, r.workspace, r.permission_profile,
-                            r.topology, r.mode, r.prompts_hash, r.orch_version, r.human_score, r.base_commit,
+                            r.topology, r.mode, r.prompts_hash, r.orch_version, r.human_score, r.base_commit, r.bench_id,
                             json_extract(({config}), '$.router') AS router,
                             json_extract(({config}), '$.review') AS review_enabled,
                             json_extract(({config}), '$._review_started_at') AS review_started_at,

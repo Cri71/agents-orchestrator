@@ -194,3 +194,48 @@ def test_codex_fallback_does_not_reuse_session_totals_with_custom_resume(cfg, tm
     result = AgentResult(session_id="exact")
     CodexBackend(cfg).finish(result)
     assert result.facts.usage("codex")["status"] == "missing"
+
+
+def test_replayed_codex_events_do_not_close_another_turn(cfg):
+    backend = CodexBackend(cfg)
+    first = {"type": "turn.started", "turn_id": "first"}
+    completion = {"type": "turn.completed", "turn_id": "first",
+                  "usage": {"input_tokens": 12, "output_tokens": 2, "cached_input_tokens": 4}}
+    for replay in ([completion], [first, completion]):
+        result = capture(backend, [first, completion, {"type": "turn.started"}, *replay])
+        assert result.facts.usage("codex")["status"] == "partial"
+        assert result.facts.usage("codex")["input_tokens"] == 12
+
+
+def test_qualifiers_without_model_do_not_describe_other_assistant_message(cfg):
+    result = capture(ClaudeBackend(cfg), [
+        {"type": "assistant", "message": {"model": "claude-example"}},
+        {"type": "assistant", "message": {"model_version": "revision-2", "reasoning_effort": "low"}},
+    ])
+    identity = result.facts.identity()
+    assert identity["model"] == "claude-example"
+    assert identity["version"] is None
+    assert identity["effort"] is None
+
+
+def test_codex_unexecuted_rollout_context_is_not_observed(cfg):
+    folder = cfg.cwd / "codex-home/sessions/2026/11/21"
+    folder.mkdir(parents=True)
+    (folder / "rollout-date-exact.jsonl").write_text(
+        '{"type":"turn_context","payload":{"model":"configured","effort":"high"}}\n')
+    result = AgentResult(session_id="exact")
+    CodexBackend(cfg).finish(result)
+    assert result.model_resolved == "configured"  # legacy accounting retains its historical input
+    assert result.facts.identity()["model"] is None
+    assert result.facts.identity()["effort"] is None
+
+
+def test_valid_invocation_sum_cannot_hide_impossible_cache_count_in_one_turn(cfg):
+    result = capture(CodexBackend(cfg), [
+        {"type": "turn.completed", "turn_id": "a",
+         "usage": {"input_tokens": 10, "cached_input_tokens": 12, "output_tokens": 1}},
+        {"type": "turn.completed", "turn_id": "b",
+         "usage": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 1}},
+    ])
+    assert result.facts.usage("codex")["status"] == "ambiguous"
+    assert result.facts.usage("codex")["calculated_total_tokens"] is None
