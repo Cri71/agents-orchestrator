@@ -22,12 +22,13 @@ from pathlib import Path
 from typing import Callable
 
 from . import gitutil
-from .agents import UsageLimitError, make_backend, run_agent, usage_limit_error
+from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import run_check
 from .config import TOPOLOGIES, Config
+from .execution_facts import encode
 from .modes import MODES
+from .prices import estimate_cost, execution_rate_basis, load_prices
 from .profiles import AgentProfile, parse_spec
-from .prices import estimate_cost
 from .prompt_files import prompts_hash, render
 from .store import Store
 from .supervisor import Supervisor
@@ -471,16 +472,33 @@ class Bench:
                                               self.grader.label())
         cfg = replace(self.base, cwd=clone)
         # read-only: the grader judges the result and must not be able to change it
-        res = await run_agent(make_backend(self.grader.backend, cfg), self.grader, prompt, clone,
-                              cfg.task_timeout, cfg.stall_timeout, read_only=True)
-        cost_source = "reported" if res.cost_usd is not None else None
-        if res.cost_usd is None:
-            res.cost_usd = estimate_cost(
-                self.grader.backend, res.model_resolved or self.grader.model, res.input_tokens,
-                res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
-            cost_source = "estimated" if res.cost_usd is not None else None
-        self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
-                                  cost_source=cost_source, **res.metrics())
+        res = AgentResult(status="cancelled", error="cancelled")
+
+        def on_event(result: AgentResult) -> None:
+            nonlocal res
+            res = result
+
+        try:
+            res = await run_agent(make_backend(self.grader.backend, cfg), self.grader, prompt, clone,
+                                  cfg.task_timeout, cfg.stall_timeout, on_event, read_only=True)
+        except Exception:
+            res.status = "failed"
+            raise
+        finally:
+            custom_args = cfg.claude_args if self.grader.backend == "claude" else cfg.codex_args
+            facts = res.facts.record(self.grader.backend, read_only=True, cli_version=None,
+                                     custom_config=bool(custom_args or cfg.allowed_tools))
+            cost_source = "reported" if res.cost_usd is not None else None
+            if res.cost_usd is None and res.status != "cancelled":
+                price_model = res.model_resolved or self.grader.model
+                prices = load_prices()
+                facts["token_rate_basis"] = execution_rate_basis(facts["identity"]["model"], prices)
+                res.cost_usd = estimate_cost(
+                    self.grader.backend, price_model, res.input_tokens, res.output_tokens,
+                    res.cache_read_tokens, res.cache_write_tokens, prices)
+                cost_source = "estimated" if res.cost_usd is not None else None
+            self.store.finish_attempt(attempt_id, label=self.grader.label(res.model_resolved),
+                                      cost_source=cost_source, result_json=encode(facts), **res.metrics())
         if limit := usage_limit_error(res):
             raise UsageLimitError(f"the grader hit the usage limit: {limit}")
         grades = parse_grades(res.text, ids) if res.ok else None

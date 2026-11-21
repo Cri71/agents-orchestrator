@@ -672,6 +672,14 @@ class Store:
         fields.setdefault("finished_at", time.time())
         self._update("attempts", attempt_id, fields)
 
+    def set_attempt_handoff(self, attempt_id: int, handoff: dict) -> None:
+        """Keep structured worker output beside the reserved invocation facts."""
+        from .execution_facts import KEY
+
+        fields = {key: value for key, value in handoff.items() if key != KEY}
+        self._exec("""UPDATE attempts SET result_json = json_patch(COALESCE(result_json, '{}'), ?)
+                      WHERE id = ?""", (json.dumps(fields), attempt_id))
+
     def update_attempt(self, attempt_id: int, **fields: Any) -> None:
         self._update("attempts", attempt_id, fields)
 
@@ -726,6 +734,92 @@ class Store:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
 
     # queries
+    def evidence_rows(self, filters: dict) -> dict:
+        """Query a matched run set, including unfiltered attempts for run-level evidence."""
+        from .execution_facts import KEY, VERSION
+
+        facts = (f"CASE WHEN json_valid(a.result_json) THEN "
+                 f"CASE WHEN json_extract(a.result_json, '$.{KEY}.version') = {VERSION} THEN "
+                 f"json_extract(a.result_json, '$.{KEY}') END END")
+        cli_versions = "CASE WHEN json_valid(r.cli_versions) THEN r.cli_versions END"
+        config = "CASE WHEN json_valid(r.config_json) THEN r.config_json END"
+        event_version = f"json_extract(({facts}), '$.identity.cli_version')"
+        probe_version = f"json_extract(({facts}), '$.context.cli_version_probe')"
+        observed_model = f"json_extract(({facts}), '$.identity.model')"
+        observed_version = f"json_extract(({facts}), '$.identity.version')"
+        columns = {
+            "backend": "a.backend", "requested_model": "a.model",
+            "model": observed_model,
+            "model_version": f"CASE WHEN {observed_model} IS NOT NULL "
+                             f"THEN NULLIF({observed_version}, {observed_model}) END",
+            "requested_effort": "a.effort",
+            "observed_effort": f"CASE WHEN {observed_model} IS NOT NULL "
+                               f"THEN json_extract(({facts}), '$.identity.effort') END",
+            "cli_version": f"CASE WHEN NOT COALESCE(json_extract(({facts}), "
+                           f"'$.identity.cli_version_conflict'), 0) AND "
+                           f"NOT COALESCE({event_version} <> {probe_version}, 0) "
+                           f"THEN COALESCE({event_version}, {probe_version}, "
+                           f"json_extract(({cli_versions}), '$.' || a.backend)) END",
+            "role": "a.role", "run_id": "a.run_id", "task_type": "t.type",
+            "difficulty": "t.difficulty", "size": "t.size",
+            "permission_profile": "r.permission_profile", "workspace": "r.workspace",
+        }
+        conditions = [f"{columns[key]} = :{key}" for key in filters if key in columns]
+        if "since" in filters:
+            conditions.append("a.started_at >= :since")
+        if "until" in filters:
+            conditions.append("a.started_at < :until")
+        predicate = " AND ".join(conditions) or "1"
+        joins = """FROM attempts a LEFT JOIN tasks t ON a.task_id = t.id
+                   JOIN runs r ON r.id = a.run_id"""
+        select_runs = (f"SELECT DISTINCT a.run_id {joins} WHERE {predicate}" if conditions
+                       else "SELECT DISTINCT run_id FROM attempts")
+        run_ids = [row[0] for row in self.conn.execute(select_runs, filters)]
+        scoped = "(SELECT value FROM json_each(:matched_runs))"
+        if not run_ids:
+            return dict.fromkeys(("runs", "checks", "bench", "snapshots", "attempts"), ())
+        params = {**filters, "matched_runs": json.dumps(run_ids)}
+        statements = {
+            "runs": f"""SELECT r.id, r.status, r.created_at, r.finished_at,
+                            r.execution_started_at, r.execution_finished_at, r.cli_versions,
+                            r.registry_snapshot_id, r.workspace, r.permission_profile,
+                            r.topology, r.mode, r.prompts_hash, r.orch_version, r.human_score, r.base_commit,
+                            json_extract(({config}), '$.router') AS router,
+                            json_extract(({config}), '$.review') AS review_enabled,
+                            json_extract(({config}), '$._review_started_at') AS review_started_at,
+                            json_extract(({config}), '$._review_finished_at') AS review_finished_at,
+                            json_extract(({config}), '$._execution_boundary_complete') AS execution_complete,
+                            json_extract(({config}), '$.checks') AS expected_checks,
+                            COALESCE(json_extract(({config}), '$.require_checks'),
+                                     json_extract(({config}), '$.resolved.require_checks')) AS require_checks,
+                            json_extract(({config}), '$.task_timeout') AS timeout,
+                            json_extract(({config}), '$.stall_timeout') AS stall_timeout
+                         FROM runs r WHERE r.id IN {scoped}""",
+            "checks": f"""SELECT id, run_id, attempt_id, kind, command, passed, wall_ms,
+                               concurrent_attempts, exit_code
+                          FROM checks WHERE run_id IN {scoped} ORDER BY id""",
+            "bench": f"""SELECT b.id, b.run_id, b.suite, b.case_id, b.case_hash, b.hidden_hash,
+                              b.passed, b.score, e.grader_profile, e.prompts_hash
+                         FROM bench_results b JOIN benches e ON b.bench_id = e.id
+                         WHERE b.run_id IN {scoped} ORDER BY b.id""",
+            "snapshots": f"""SELECT id, content_hash, payload_json FROM model_registry_snapshots
+                              WHERE id IN (SELECT registry_snapshot_id FROM runs
+                                           WHERE id IN {scoped})""",
+        }
+        statements["attempts"] = f"""
+                SELECT a.id, a.run_id, a.task_id, a.backend, a.model, a.model_resolved, a.effort,
+                       a.role, a.status, a.exit_code, a.attempt_no, a.started_at, a.finished_at,
+                       a.wall_ms, a.queue_wait_ms, a.execution_span_ms, a.execution_finished_at,
+                       a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens,
+                       a.retry_reason, a.cost_usd, a.cost_source, a.reviewer_score,
+                       a.reviewer_attempt_id, a.human_score, a.rework_source,
+                       a.routing_decision_id, a.excluded_reason IS NOT NULL AS excluded,
+                       t.type AS task_type, t.difficulty, t.size, t.status AS task_status,
+                       t.accepted_attempt_id, t.execution_span_ms AS task_span_ms,
+                       {facts} AS facts, CASE WHEN {predicate} THEN 1 ELSE 0 END AS matched
+                {joins} WHERE a.run_id IN {scoped} ORDER BY a.run_id, a.id"""
+        return {key: self.conn.execute(sql, params).fetchall() for key, sql in statements.items()}
+
     def routing_decision(self, decision_id: int) -> dict | None:
         if self.schema_version() < 4:
             return None

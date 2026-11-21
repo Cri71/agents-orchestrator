@@ -346,7 +346,21 @@ requires explicit authorization for one model request that may incur charges.
 See the [verification and run example](docs/model-router.md#phase-3c-live-rules-routing)
 for account scoping, accepted profiles and budget limits.
 
-### Data for choosing models
+### Model performance evidence
+
+Use an explicit SQLite file for read-only inspection.
+
+```bash
+orch models stats --db PATH --model claude-sonnet-4-5-20250929 --role worker
+orch models stats --db PATH --backend claude --cohort task_type --json
+orch models evidence --db PATH --run-id 42 --observations --json
+```
+
+Reports distinguish the requested profile from observed model evidence, track their
+coverage, and keep check, benchmark, review and human outcomes separate.
+See [model performance evidence](docs/model-performance.md).
+
+### Legacy model statistics
 
 Every attempt stores its profile in separate columns, so you can compare models directly:
 

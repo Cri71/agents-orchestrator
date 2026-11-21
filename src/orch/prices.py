@@ -52,3 +52,17 @@ def estimate_cost(backend: str, model: str | None, input_tokens: int, output_tok
             + output_tokens * price.get("output", 0)
             + cache_read * price.get("cache_read", 0)
             + cache_write * price.get("cache_write", 0)) / 1e6
+
+
+def execution_rate_basis(model: str | None,
+                         prices: dict[str, dict[str, float]]) -> dict | None:
+    """Capture the observed model's entry from the effective execution-time table."""
+    rate = prices.get(model or "")
+    if not rate:
+        return None
+    from .execution_facts import money
+
+    fields = {key: str(amount) if (amount := money(rate.get(key))) is not None else None
+              for key in ("input", "output", "cache_read", "cache_write")}
+    return {"source": "orch_prices_effective_table", "model": model,
+            "currency": "USD", "unit_tokens": 1000000, "effective_from": None, **fields}

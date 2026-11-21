@@ -68,6 +68,11 @@ A live abstention can have no linked attempt. Requested and observed model, rese
 reconciliation and execution status come from the linked attempt when present.
 See [Model Router](model-router.md) for the decision payload and replay contract.
 
+Phase 4A stores versioned invocation evidence at `attempts.result_json._execution_facts`.
+Worker handoff fields keep their existing keys in the same object. Run phase observations
+use reserved keys in `runs.config_json`. Historical rows are read with unknown evidence
+where provenance is absent. See the [execution evidence contract](model-performance.md).
+
 ### `runs`
 
 | Column | Since | Meaning |

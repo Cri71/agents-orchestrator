@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config
+from .execution_facts import ExecutionFacts, identifier
 from .profiles import AgentProfile
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
@@ -62,6 +63,8 @@ class AgentResult:
     model_resolved: str | None = None  # the model the CLI reports it used
     num_turns: int | None = None
     skills: list[tuple[str, float]] = field(default_factory=list)  # (skill, time loaded)
+
+    facts: ExecutionFacts = field(default_factory=ExecutionFacts, repr=False, compare=False)
 
     def add_skill(self, name: str) -> None:
         if name and name not in {s for s, _ in self.skills}:
@@ -134,6 +137,7 @@ class ClaudeBackend(Backend):
         return cmd + self.cfg.claude_permission_args(read_only) + self.cfg.claude_args
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
+        res.facts.claude(obj)
         kind = obj.get("type")
         if kind == "system":
             res.session_id = obj.get("session_id") or res.session_id
@@ -183,6 +187,7 @@ class CodexBackend(Backend):
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         res.cache_in_input = True
+        res.facts.codex(obj)
         kind = obj.get("type")
         if kind == "thread.started":
             res.session_id = obj.get("thread_id")
@@ -224,18 +229,28 @@ class CodexBackend(Backend):
                 st.error = msg.get("message")
 
     def finish(self, res: AgentResult) -> None:
-        # `codex exec --json` doesn't name the model, so its cost can't be priced; the
-        # session's rollout log ($CODEX_HOME/sessions/Y/M/D/rollout-*-<id>.jsonl) does
-        if res.model_resolved or not res.session_id:
+        # Resolve the legacy metric as before. Evidence uses only typed records in
+        # the matching session's log and never searches arbitrary message text.
+        if not identifier(res.session_id):
             return
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        for path in sorted((home / "sessions").glob(f"*/*/*/rollout-*-{res.session_id}.jsonl")):
+        paths = sorted((home / "sessions").glob(f"*/*/*/rollout-*-{res.session_id}.jsonl"))
+        for path in paths:
             try:
-                with path.open() as f:
-                    for line in f:
-                        if m := ROLLOUT_MODEL.search(line):
+                with path.open(errors="replace") as log:
+                    for line in log:
+                        if not res.model_resolved and (m := ROLLOUT_MODEL.search(line)):
                             res.model_resolved = m.group(1)
-                            return
+                        if len(paths) != 1 or self.cfg.codex_args:
+                            if res.model_resolved:
+                                return
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict):
+                            res.facts.codex_log(obj)
             except OSError:
                 return
 
@@ -316,9 +331,12 @@ async def run_agent(
             start_new_session=True,
         )
     except (FileNotFoundError, PermissionError) as exc:
+        res.facts.process_started = False
+        res.facts.process_status = "spawn_failed"
         res.error = f"could not start {backend.name}: {exc}"
         return res
 
+    res.facts.process_started = True
     stderr_tail: deque[str] = deque(maxlen=20)
 
     async def drain_stderr() -> None:
@@ -352,6 +370,9 @@ async def run_agent(
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
+                res.facts.truncated()
+                continue
+            if not isinstance(obj, dict):
                 continue
             res.events += 1
             backend.handle(obj, st, res)
@@ -382,7 +403,10 @@ async def run_agent(
                 res.exit_code = await proc.wait()
             await asyncio.gather(stderr_task, return_exceptions=True)
         res.wall_ms = int((time.monotonic() - started) * 1000)
-        if res.status == "cancelled":
+        res.facts.wall_ms = res.wall_ms
+        if abort:
+            res.facts.truncated()
+            res.facts.process_status = res.status
             res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
             backend.finish(res)
             if on_event:
@@ -391,10 +415,12 @@ async def run_agent(
     res.text = st.final_text if st.final_text is not None else "\n\n".join(st.messages)
     backend.finish(res)
     if res.status in ("timeout", "stalled"):
+        res.facts.process_status = res.status
         return res
     if st.is_error or res.exit_code != 0:
         res.status = "failed"
         res.error = st.error or (stderr_tail[-1] if stderr_tail else None) or f"exit code {res.exit_code}"
     else:
         res.status = "ok"
+    res.facts.process_status = res.status
     return res

@@ -19,11 +19,12 @@ from . import __version__, gitutil, predictions
 from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import CheckResult, run_check
 from .config import PERMISSION_PROFILES, Config
+from .execution_facts import encode
 from .metrics import finish_run_metrics
 from .planner import (PlannedTask, handoff_text, parse_plan, parse_tags, planner_prompt,
                       reviewer_prompt, shared_files, split_result, split_review, tagger_prompt,
                       worker_prompt)
-from .prices import estimate_cost, fallback_attempt_cost
+from .prices import estimate_cost, execution_rate_basis, fallback_attempt_cost, load_prices
 from .prompt_files import prompts_hash
 from .scheduler import Predictor, Scheduler, SlotView, TaskView
 from .profiles import AgentProfile
@@ -141,6 +142,9 @@ class Supervisor:
         if self.cfg.router == "off":
             del cfg_dict["router"], cfg_dict["registry_path"], cfg_dict["ranking_policy"]
         cfg_dict["resolved"] = self.cfg.resolved()
+        cfg_dict["_review_started_at"] = None
+        cfg_dict["_review_finished_at"] = None
+        cfg_dict["_execution_boundary_complete"] = None
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
         self.run_id = self.store.create_run(
@@ -194,8 +198,10 @@ class Supervisor:
             self.log(f"plan ready: {len(plan)} task(s)")
             self._log_critical_path()
             self._set_phase("running")
+            cfg_dict["_execution_boundary_complete"] = False
             try:
                 await self._execute()
+                cfg_dict["_execution_boundary_complete"] = True
             finally:
                 if self.store.run(self.run_id)["execution_started_at"] is not None:
                     self.store.update_run(self.run_id, execution_finished_at=time.time())
@@ -204,8 +210,12 @@ class Supervisor:
                 await self._final_checks()
             if (self.cfg.review and any(t.status == "done" for t in self.tasks.values())
                     and (self.cfg.router == "rules" or self._review_fits_budget())):
+                cfg_dict["_review_started_at"] = time.time()
                 self._set_phase("reviewing")
-                self.final_output = await self._review()
+                try:
+                    self.final_output = await self._review()
+                finally:
+                    cfg_dict["_review_finished_at"] = time.time()
             else:
                 self.final_output = "\n\n".join(
                     f"## {t.key}: {t.planned.title} [{t.status}]\n{t.output or t.last_error or ''}"
@@ -240,6 +250,7 @@ class Supervisor:
             self.finished = time.time()
             self.store.update_run(self.run_id, status=self.phase,
                                   final_output=self.final_output, finished_at=self.finished,
+                                  config_json=json.dumps(cfg_dict, default=str),
                                   budget_stop=self._budget_report() if self.budget_stop else None)
             try:
                 finish_run_metrics(self.store, self.run_id, len(self.slots),
@@ -783,7 +794,7 @@ class Supervisor:
                 _, result = split_result(res.text)
                 task.result = result
                 if result:
-                    self.store.update_attempt(attempt_id, result_json=json.dumps(result))
+                    self.store.set_attempt_handoff(attempt_id, result)
             if res.ok and self.cfg.checks and self.cfg.checks_per_attempt():
                 failed = await self._attempt_checks(task, slot, cwd, attempt_id)
                 if failed is not None:
@@ -1190,10 +1201,23 @@ class Supervisor:
                           or not isfinite(res.cost_usd) or res.cost_usd < 0):
                 res.cost_usd = None
             cost_source = "reported" if res.cost_usd is not None else None
+            version = slot.invocation.version if rules and slot.invocation else (
+                self._shadow_cli_versions.get(profile.backend))
+            custom_args = self.cfg.claude_args if profile.backend == "claude" else self.cfg.codex_args
+            if not call_started:
+                res.facts.process_started = False
+            facts = res.facts.record(
+                profile.backend, read_only=read_only, cli_version=version,
+                custom_config=bool(custom_args or self.cfg.allowed_tools))
+            facts["context"]["subrole"] = (
+                "tagger" if role == "planner" and self.topology == "solo" else role)
             if not rules and res.cost_usd is None and (res.usage_reported or res.total_tokens):
+                price_model = res.model_resolved or profile.model
+                prices = load_prices()
+                facts["token_rate_basis"] = execution_rate_basis(facts["identity"]["model"], prices)
                 res.cost_usd = estimate_cost(
-                    profile.backend, res.model_resolved or profile.model, res.input_tokens,
-                    res.output_tokens, res.cache_read_tokens, res.cache_write_tokens)
+                    profile.backend, price_model, res.input_tokens, res.output_tokens,
+                    res.cache_read_tokens, res.cache_write_tokens, prices)
                 cost_source = "estimated" if res.cost_usd is not None else None
             metrics = res.metrics()
             if not res.usage_reported and not res.total_tokens:
@@ -1205,7 +1229,7 @@ class Supervisor:
             elif rules and res.error in ("observed_model_unknown", "observed_model_mismatch"):
                 reason = res.error
             self.store.finish_attempt(attempt_id, label=slot.label, cost_source=cost_source,
-                                      retry_reason=reason, **metrics)
+                                      retry_reason=reason, result_json=encode(facts), **metrics)
             self.store.add_skills(attempt_id, res.skills)
             slot.tokens += res.total_tokens
             slot.cost += res.cost_usd or 0.0
