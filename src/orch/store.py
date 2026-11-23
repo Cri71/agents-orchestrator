@@ -777,12 +777,16 @@ class Store:
         run_ids = [row[0] for row in self.conn.execute(select_runs, filters)]
         scoped = "(SELECT value FROM json_each(:matched_runs))"
         if not run_ids:
-            return dict.fromkeys(("runs", "checks", "bench", "snapshots", "attempts"), ())
+            keys = ("runs", "checks", "bench", "snapshots", "attempts")
+            return dict.fromkeys((*keys, "case_links") if calibration else keys, ())
         params = {**filters, "matched_runs": json.dumps(run_ids)}
         run_calibration = f""",
             json_extract(({config}), '$.agents') AS configured_agents,
             json_extract(({config}), '$.resolved.max_attempts') AS retry_limit,
             json_extract(({config}), '$.scheduler') AS scheduler_mode,
+            json_extract(({config}), '$.resolved.explore') AS explore_rate,
+            json_extract(({config}), '$.max_tasks') AS task_limit,
+            json_extract(({config}), '$.ranking_policy') AS ranking_policy,
             json_extract(({config}), '$.max_cost') AS budget_limit,
             json_type(({config}), '$.max_cost') IS NOT NULL AS budget_recorded,
             json_extract(({config}), '$.reset_on_retry') AS reset_on_retry,
@@ -822,6 +826,14 @@ class Store:
                               WHERE id IN (SELECT registry_snapshot_id FROM runs
                                            WHERE id IN {scoped})""",
         }
+        if calibration:
+            # Family linkage is global within the historical window. A model or
+            # role filter must not hide a rename witnessed by another run.
+            case_window = "WHERE b.created_at < :until AND r.created_at < :until" if "until" in filters else ""
+            statements["case_links"] = f"""
+                SELECT b.suite, b.case_id, b.case_hash, b.created_at, r.created_at AS run_created_at
+                FROM bench_results b JOIN runs r ON r.id = b.run_id
+                {case_window} ORDER BY b.id"""
         statements["attempts"] = f"""
                 SELECT a.id, a.run_id, a.task_id, a.backend, a.model, a.model_resolved, a.effort,
                        a.role, a.status, a.exit_code, a.attempt_no, a.started_at, a.finished_at,

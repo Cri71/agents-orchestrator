@@ -17,6 +17,7 @@ from orch.calibration_artifact import build, load, save
 from orch.calibration_stats import binary, cost_per_success, quantiles, wilson
 from orch.cli import main
 from orch.evidence import EvidenceFilters, report
+from orch.execution_facts import encode
 from orch.store import Store
 
 OTHER = "claude-other-4-5-20250929"
@@ -28,7 +29,8 @@ def add_run(store, start, *, model=MODEL, passed=True, case=None, case_hash=None
             attempt_status="ok", review=False, retry=False, bench_id=None, predict=True):
     run = make_run(
         store, created=start, checks=() if case else ("pytest",), review=review,
-        agents=2, resolved={"max_attempts": 2}, scheduler="shadow", reset_on_retry=False,
+        agents=2, resolved={"max_attempts": 2, "explore": 0}, scheduler="shadow", reset_on_retry=False,
+        max_tasks=20,
         max_cost=None, planner={"backend": "claude", "model": "planner"},
     )
     store.update_run(run, orch_commit="revision", bench_id=bench_id)
@@ -291,3 +293,142 @@ def test_done_with_unrecorded_acceptance_link_is_missing(store):
     assert cohort["training"]["rates"]["acceptance"]["missing"] == 1
     error = cohort["training"]["dispatch_diagnostics"]["metrics"]["acceptance"]["frozen_predictor"]
     assert error["n"] == 0 and error["brier_interval"] is None
+
+
+def test_cross_model_bridge_and_late_metadata_cannot_admit_seen_holdout(store):
+    suite = bench(store)
+    add_run(store, 100, case="old", case_hash="original", bench_id=suite)
+    # This bridge links the old case to the new content. It is invisible to the
+    # model filter, and its result arrives after the training cutoff.
+    add_run(store, 980, model=OTHER, case="old", case_hash="renamed-content",
+            label_at=1040, bench_id=suite)
+    add_run(store, 1080, case="renamed", case_hash="renamed-content", bench_id=suite)
+    add_run(store, 1130, case="new", case_hash="unrelated", bench_id=suite)
+    selected = EvidenceFilters(model=MODEL, role="worker")
+    dataset = collect(store, selected, 1000, 1500, "exact")
+    result = analyze(dataset, cutoff=1000, until=1500, level="exact",
+                     benchmark_pool=True, policy=POLICY)
+    cohort, = result["cohorts"].values()
+    assert result["scoped_runs"] == 3
+    assert result["split_exclusions"]["case_family_seen_before_cutoff"] == 1
+    assert cohort["training"]["independent_benchmark_cases"] == 1
+    assert cohort["evaluation"]["independent_benchmark_cases"] == 1
+
+
+def test_invisible_pre_window_cases_still_screen_the_holdout(store):
+    suite = bench(store)
+    add_run(store, 100, case="once-seen", bench_id=suite)
+    add_run(store, 300, case="training", bench_id=suite)
+    add_run(store, 1100, case="once-seen", bench_id=suite)
+    filters = EvidenceFilters(role="worker", since=200)
+    dataset = collect(store, filters, 1000, 1500, "exact")
+    result = analyze(dataset, cutoff=1000, until=1500, level="exact",
+                     benchmark_pool=True, policy=POLICY)
+    cohort, = result["cohorts"].values()
+    assert result["split_exclusions"]["case_family_seen_before_cutoff"] == 1
+    assert cohort["evaluation"]["independent_runs"] == 0
+
+
+def test_validation_uses_matched_holdout_even_if_marginal_average_is_perfect(store):
+    suite = bench(store)
+    for index in range(4):
+        add_run(store, 100 + 50 * index, case=f"train{index}", bench_id=suite, passed=index < 2)
+        add_run(store, 120 + 50 * index, case=f"train{index}", bench_id=suite,
+                model=OTHER, passed=index < 2)
+        add_run(store, 1100 + 50 * index, case=f"test{index}", bench_id=suite, passed=index < 3)
+        add_run(store, 1120 + 50 * index, case=f"test{index}", bench_id=suite,
+                model=OTHER, passed=index < 2)
+    for index in range(2):
+        add_run(store, 1400 + 30 * index, case=f"unmatched{index}", passed=False, bench_id=suite)
+    policy = Policy(min_units=2, max_interval_width=1, min_overlap=.6, max_calibration_gap=.1)
+    result = analyze_fixture(store, until=2000, pool=True, policy=policy)
+    cohort_id, cohort = next((key, value) for key, value in result["cohorts"].items()
+                             if value["dimensions"]["observed_model"] == MODEL)
+    assert cohort["evaluation"]["independent_success"]["estimate"] == cohort["fit"]["verified_success"] == .5
+    pair, = result["comparisons"]
+    side = "left" if pair["left_cohort"] == cohort_id else "right"
+    assert pair["evaluation"]["matched_forecasts"][side]["calibration_gap"] == .25
+    assert cohort["readiness"] == "comparison_eligible"
+    assert any(c["readiness"] == "calibration_validated" for c in result["cohorts"].values())
+
+
+def test_explicit_post_dispatch_bundle_and_nonfinite_forecast_are_not_scored(store):
+    past = add_run(store, 100)
+    store.update_attempt(store.attempts(past)[0]["id"], pred_cost=float("inf"))
+    future_bundle = add_run(store, 1100)
+    store.update_run(future_bundle, predictions=json.dumps({
+        "source": "bundled", "generated_at": "1970-01-01T00:20:00Z", "path": SECRET,
+    }))
+    add_run(store, 1300)
+    artifact = build(store, FILTERS, cutoff=1000, until=1500, data_kind="synthetic")
+    cohort, = artifact["analysis"]["cohorts"].values()
+    estimates = cohort["evaluation"]["dispatch_diagnostics"]
+    assert estimates["forecast_exclusions"] == {"bundle_generated_after_dispatch": 1}
+    assert estimates["metrics"]["subprocess_ms"]["frozen_predictor"]["n"] == 1
+    assert estimates["metrics"]["subprocess_ms"]["calibrated_all_observed"]["n"] == 2
+    assert cohort["training"]["dispatch_diagnostics"]["metrics"]["cli_cost_usd"]["frozen_predictor"]["n"] == 0
+    assert SECRET not in json.dumps(artifact)
+
+
+def test_same_currency_different_cost_bases_do_not_complete_run(store):
+    run = add_run(store, 100, review=True)
+    reviewer = next(row for row in store.attempts(run) if row["role"] == "reviewer")
+    evidence = facts(cost=None)
+    evidence["token_rate_basis"] = {
+        "model": MODEL, "currency": "USD", "unit_tokens": 1_000_000,
+        "input": "1", "output": "1", "cache_read": "1", "cache_write": "1",
+    }
+    store.update_attempt(reviewer["id"], result_json=encode(evidence))
+    cohort, = analyze_fixture(store)["cohorts"].values()
+    totals = cohort["training"]["cost"]["retry_and_review_inclusive"]
+    assert totals["recorded_attempt_costs"]["by_basis"]["cli_reported"]["USD"]["subtotal"] == "0.3"
+    assert totals["recorded_attempt_costs"]["by_basis"]["token_estimate"]["USD"]["complete"] == 1
+    assert all(not quotes for quotes in totals["complete_runs_by_basis"].values())
+
+
+def test_execution_policy_split_preserves_selection_conditions(store):
+    add_run(store, 100)
+    run = add_run(store, 200)
+    config = json.loads(store.run(run)["config_json"])
+    config["resolved"]["explore"] = .15
+    store.update_run(run, config_json=json.dumps(config))
+    summary = analyze_fixture(store)
+    assert {c["dimensions"]["run_policy"]["explore_rate"] for c in summary["cohorts"].values()} == {0, .15}
+
+
+def test_interval_scale_and_domains():
+    assert wilson(91, 100, .99)[1] > wilson(91, 100, .90)[1]
+    assert wilson(91, 100, .99)[0] < wilson(91, 100, .90)[0]
+    with pytest.raises(ValueError):
+        wilson(.5, 1)
+    q = quantiles(range(100), .95, independent=True)
+    assert q["p50"]["estimate"] == 49
+    assert q["p90"]["estimate"] == 89
+    assert q["p95"]["estimate"] == 94 and q["p95"]["interval"][1] is None
+
+
+def test_case_bridge_after_holdout_deadline_is_unavailable(store):
+    suite = bench(store)
+    add_run(store, 100, case="old", case_hash="prior", bench_id=suite)
+    add_run(store, 1100, case="old", case_hash="replacement", label_at=1700,
+            model=OTHER, bench_id=suite)
+    add_run(store, 1150, case="new", case_hash="replacement", bench_id=suite)
+    result = analyze_fixture(store, until=1500, pool=True)
+    assert result["split_exclusions"] == {"unfinished_or_late_evidence": 1}
+    cohort, = result["cohorts"].values()
+    assert cohort["evaluation"]["independent_benchmark_cases"] == 1
+
+
+async def test_supervisor_config_supplies_calibration_policy_fields(cfg, store):
+    from dataclasses import replace
+
+    from orch.supervisor import Supervisor
+
+    run = await Supervisor(replace(cfg, topology="solo", review=False), store, log=lambda _: None).run("test")
+    artifact = build(store, EvidenceFilters(run_id=run, role="worker"), cutoff=4_000_000_000, until=None,
+                     data_kind="synthetic")
+    cohort, = artifact["analysis"]["cohorts"].values()
+    assert cohort["dimensions"]["run_policy"]["slots"] == 1
+    assert cohort["dimensions"]["run_policy"]["task_limit"] == cfg.max_tasks
+    assert cohort["dimensions"]["run_policy"]["explore_rate"] == cfg.params["explore"]
+    assert "execution_context_unknown" not in cohort["training"]["reasons"]

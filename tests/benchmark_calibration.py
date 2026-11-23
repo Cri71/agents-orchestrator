@@ -21,7 +21,7 @@ CONFIG = json.dumps({
     "checks": ["pytest"], "review": True, "agents": 4, "max_cost": None,
     "task_timeout": 300, "scheduler": "shadow", "reset_on_retry": False,
     "planner": {"backend": "claude", "model": "synthetic-planner"},
-    "resolved": {"max_attempts": 2},
+    "resolved": {"max_attempts": 2, "explore": 0}, "max_tasks": 20,
 })
 
 

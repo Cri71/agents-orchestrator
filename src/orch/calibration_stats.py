@@ -9,7 +9,8 @@ from statistics import NormalDist, fmean, median, stdev
 
 def wilson(positive: int, n: int, confidence: float = .95) -> list[float] | None:
     """Two-sided Wilson score interval for Bernoulli probability."""
-    if not 0 <= positive <= n or not 0 < confidence < 1:
+    if type(positive) is not int or type(n) is not int or not (
+            0 <= positive <= n and 0 < confidence < 1):
         raise ValueError("invalid binomial counts or confidence")
     if not n:
         return None
@@ -38,16 +39,19 @@ def quantiles(values, confidence: float, *, independent: bool, decimal: bool = F
     values = sorted(values)
     n = len(values)
 
-    def quantile(p):
-        if not n or not 0 < p <= 1:
+    def order_statistic(rank):
+        if not 1 <= rank <= n:
             return None
-        value = values[ceil(n * p) - 1]
+        value = values[rank - 1]
         return str(value) if decimal else value
+
+    def quantile(p):
+        return order_statistic(ceil(n * p)) if 0 < p <= 1 else None
 
     epsilon = sqrt(log(2 / (1 - confidence)) / (2 * n)) if n and independent else None
     return {"n": n, "method": "nearest_rank", "interval_method": "dkw" if independent else None,
             "confidence": confidence if independent else None,
-            **{f"p{k}": {"estimate": quantile(k / 100),
+            **{f"p{k}": {"estimate": order_statistic((n * k + 99) // 100),
                          "interval": ([quantile(k / 100 - epsilon),
                                        quantile(k / 100 + epsilon)] if epsilon is not None else None)}
                for k in (50, 90, 95)}}
@@ -77,6 +81,8 @@ def probability_errors(pairs, confidence=.95) -> dict:
     pairs = list(pairs)
     buckets: list[list] = [[] for _ in range(5)]
     for predicted, actual in pairs:
+        if not (0 <= predicted <= 1 and actual in (False, True)):
+            raise ValueError("invalid probability forecast or binary label")
         buckets[min(int(predicted * 5), 4)].append((predicted, actual))
     brier = fmean((predicted - actual) ** 2 for predicted, actual in pairs) if pairs else None
     radius = sqrt(log(2 / (1 - confidence)) / (2 * len(pairs))) if pairs else None
@@ -90,7 +96,7 @@ def probability_errors(pairs, confidence=.95) -> dict:
             {"bounds": [i / 5, (i + 1) / 5], "n": len(bucket),
              "mean_prediction": fmean(p for p, _ in bucket) if bucket else None,
              "observed_frequency": fmean(y for _, y in bucket) if bucket else None,
-             "observed_frequency_interval": wilson(sum(y for _, y in bucket), len(bucket), confidence)}
+             "observed_frequency_interval": wilson(sum(int(y) for _, y in bucket), len(bucket), confidence)}
             for i, bucket in enumerate(buckets)],
     }
 

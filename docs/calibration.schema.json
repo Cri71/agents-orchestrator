@@ -8,7 +8,7 @@
     "created_at", "analysis_sha256"],
   "properties": {
     "format_version": {"const": 1},
-    "method_version": {"const": "orch-calibration-v1"},
+    "method_version": {"enum": ["orch-calibration-v1", "orch-calibration-v1.1"]},
     "kind": {"enum": ["calibration", "backtest"]},
     "evidence_kind": {"enum": ["historical", "synthetic"]},
     "created_at": {"type": "string", "format": "date-time"},
@@ -24,7 +24,7 @@
       "properties": {
         "schema_version": {"const": 4},
         "snapshot_sha256": {"$ref": "#/$defs/sha256"},
-        "fingerprint_method": {"const": "canonical_filtered_evidence_v1"}
+        "fingerprint_method": {"enum": ["canonical_filtered_evidence_v1", "canonical_filtered_and_family_evidence_v2"]}
       }
     },
     "window": {

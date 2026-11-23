@@ -46,8 +46,9 @@ and observed effort, CLI version, invocation role, workload tags, permissions,
 workspace, tool override presence and verification protocol. `task_type` relaxes
 size and difficulty. `role` also relaxes task type. The artifact lists every
 relaxed dimension. For run-level results, the cohort additionally holds fixed
-the recorded orchestration revision, slot count, scheduler, retry limit,
-budget configuration, reset behavior, review and planner/reviewer configuration.
+the recorded orchestration revision, slot count, scheduler, exploration rate,
+plan and retry limits, ranking configuration, budget configuration, reset
+behavior, review and planner/reviewer configuration.
 Unknown dimensions and moving aliases remain visible in descriptive strata.
 
 The sample unit is one finalized run whose worker attempts all belong to the
@@ -56,12 +57,14 @@ spread across multiple workload strata contributes descriptive attempt evidence.
 A benchmark contributes the earliest eligible run per cohort and case family,
 regardless of its outcome or whether its label is missing. Case families link
 records sharing a suite/case identity or an exact case file hash transitively.
-Later aliases can disqualify holdout cases already related to training but cannot
-merge training units retrospectively. New IDs with changed content can evade
+Case linkage uses benchmark metadata across models and outside the selected
+training window. Training families are frozen from metadata available before
+the cutoff. Metadata available before the holdout deadline can veto previously
+seen families, including links learned late, while training units stay frozen. New IDs with changed content can evade
 this linkage because v4 lacks an authoritative case-family ID. Operational runs
 have no safe workload-family identifier.
 
-Exact benchmark protocol includes case identity and version. The explicit
+Exact benchmark protocol includes case identity, version and evaluator code revision. The explicit
 `--benchmark-pool` option holds suite, benchmark code revision, evaluator
 execution, grader profile and prompt version fixed while relaxing the case
 identity in the protocol. Original Phase 4A protocol counts are retained.
@@ -106,7 +109,7 @@ can still confound a matched difference.
 
 The default research gates are 20 labeled units, 80% label coverage, 80% matched
 overlap (matched labeled families divided by the union of observed case
-families), 95% confidence, and a Wilson interval at most 0.4 wide. The paired
+families), 95% confidence, and a Wilson interval at most 0.4 wide. Both matched sides must also meet the Wilson width limit. The paired
 interval width is limited to twice that value because the difference has twice
 the probability range. Counts alone are insufficient.
 
@@ -115,7 +118,7 @@ the probability range. Counts alone are insufficient.
 | `insufficient_evidence` | Fewer labeled training units than the declared minimum. |
 | `descriptive_only` | Counts permit a description, with incomplete provenance, imprecision, or without an eligible matched comparison. |
 | `comparison_eligible` | Both cohorts meet the label, provenance and precision gates, with common run conditions and adequate overlap and precision on matched cases. |
-| `calibration_validated` | An eligible comparison also meets the gates on fresh prospective-in-time cases. The fixed training forecast's absolute holdout frequency gap is within the declared tolerance (0.15 by default) and its Brier score is at most the fixed 0.5 baseline's Brier score. |
+| `calibration_validated` | An eligible comparison also meets the gates on fresh prospective-in-time cases. On the matched holdout cases, the frozen training forecast's absolute frequency gap is within the declared tolerance (0.15 by default) and its Brier score is at most the fixed 0.5 baseline's Brier score. |
 
 Readiness refers to verification forecasts and the policy in the artifact.
 Time and cost retain separate coverage and uncertainty. Sensitivity to label
@@ -132,8 +135,12 @@ milliseconds. Cost compares `pred_cost` with complete CLI-reported USD amounts.
 Acceptance compares `pred_success` with the final accepted-attempt link. It is
 separate from the calibrated independent verification probability. The original
 Predictor can use a bundled prior or local history. Its original training split
-cannot be reconstructed for every historical row. Source and available bundle
-revision provenance are recorded, and predictions are never recomputed here.
+cannot be reconstructed for every historical row. The baseline is the forecast
+as deployed at each dispatch. Its local history can include earlier holdout runs.
+A bundle with a recorded generation date after dispatch is excluded from baseline
+scoring. Unknown or invalid recorded source provenance and invalid recorded
+bundle timestamps also exclude the forecast. The analysis records available
+source and bundle revisions and uses the frozen values.
 
 Report MAE, median absolute error, and signed prediction-minus-observation bias
 for numeric targets. For acceptance and verification, report Brier and five
@@ -154,7 +161,8 @@ The [JSON schema](calibration.schema.json) validates the versioned envelope,
 cohort structure, and readiness decisions. The artifact records the analysis
 window, cohort rules, thresholds, method version, Orch revision when available,
 counts, estimates, intervals, provenance, and missingness. The evidence
-fingerprint hashes the ordered projection of the filtered SQLite snapshot.
+fingerprint hashes the ordered projection of the filtered SQLite snapshot and
+the model-independent benchmark-family metadata.
 Canonical JSON uses sorted keys and compact UTF-8 encoding. The analysis digest
 excludes the creation timestamp so reruns of the same inputs and Orch revision
 have the same digest. The timestamp is recorded separately. A digest detects
@@ -164,7 +172,10 @@ replace an existing path.
 Artifacts omit raw prompts, check commands, paths, outputs, account identifiers,
 and rating notes. Historical operator exclusions are analysis-time vetoes because
 Schema v4 lacks exclusion timestamps. Manual ratings are not verification
-labels. Compare runs under the same filters, source snapshot and policy.
+labels. Compare runs under the same filters, source snapshot and policy. Archive the evidence database
+snapshot and recorded Orch revision to reproduce an analysis after its source
+changes. The artifact hash identifies inputs and results without embedding
+per-run evidence.
 
 A future Phase 4C consumer can use `orch.calibration_artifact.load(path)` to
 validate the version and digest and then check the exact dimensions, scope,
@@ -181,9 +192,21 @@ projection once. Analysis includes aggregating cohorts and hashing the
 artifact. File publication and JSON output are outside the timings. Each query
 has one warm-up and seven timed samples on Python 3.13.18.
 
-| Database attempts | Scope | Matched attempts / runs | Query p50 / p90 (ms) | Analysis p50 / p90 (ms) |
+| Database attempts | Scope | Matched attempts / runs | Query before → after p50 / p90 (ms) | Analysis before → after p50 / p90 (ms) |
 | ---: | --- | ---: | ---: | ---: |
-| 4,000 | All workers | 3,000 / 500 | 162.0 / 212.6 | 169.0 / 170.7 |
-| 4,000 | Exact observed model | 78 / 13 | 11.3 / 11.7 | 6.4 / 7.0 |
-| 40,000 | All workers | 30,000 / 5,000 | 2,901.8 / 2,995.6 | 1,540.7 / 1,582.2 |
-| 40,000 | Exact observed model | 750 / 125 | 109.7 / 111.9 | 38.7 / 44.6 |
+| 4,000 | All workers | 3,000 / 500 | 156.8 / 210.7 → 167.4 / 227.4 | 166.8 / 174.6 → 151.6 / 155.2 |
+| 4,000 | Exact observed model | 78 / 13 | 11.0 / 11.6 → 11.6 / 12.4 | 5.9 / 6.1 → 5.6 / 6.0 |
+| 40,000 | All workers | 30,000 / 5,000 | 2,911.9 / 2,977.2 → 2,941.8 / 3,063.6 | 1,551.3 / 1,579.6 → 1,288.4 / 1,597.8 |
+| 40,000 | Exact observed model | 750 / 125 | 113.1 / 114.0 → 113.1 / 119.6 | 38.7 / 41.3 → 31.8 / 33.7 |
+
+Both revisions used the same fixture generator and Python environment. The
+baseline is `c6eac7a`. The audit profiler attributed 3.20 seconds of the
+4.34-second profiled collection to observation construction and 0.28 seconds
+to the SQLite query layer. On the analysis side, fingerprint serialization and
+repeated cohort and rate-basis hashing dominated. Grouping identical attempt
+contexts within each run before hashing and aggregating repeated CLI rate labels
+reduced the 40,000-attempt all-worker analysis median by 16.9%. Query time
+remained close to baseline, with higher p90 in this measurement. The fixture has
+no benchmark rows, so it measures execution evidence scaling separately from
+cross-model family linkage. The audit adds one bounded, metadata-only family
+query for correctness.

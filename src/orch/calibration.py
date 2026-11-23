@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from decimal import Decimal, localcontext
 from itertools import combinations
 from math import isfinite, log, sqrt
@@ -23,7 +24,7 @@ from .evidence_cost import BASES
 from .execution_facts import money
 
 FORMAT = 1
-METHOD_VERSION = "orch-calibration-v1"
+METHOD_VERSION = "orch-calibration-v1.1"
 FIXED = {"probability": .5, "subprocess_ms": 60_000, "cli_cost_usd": 1.0}
 IDENTITY_FIELDS = {"observed_model", "observed_version", "version_basis", "requested_model"}
 TIMING_FIELDS = ("subprocess", "worker_span", "queue_wait")
@@ -77,8 +78,8 @@ class Sample:
         return ("case", self.family) if self.family else ("run", self.run["run_id"])
 
 
-def _families(runs, cutoff: float, until: float | None) -> tuple[dict, set]:
-    """Connect case identities and version hashes without letting later rows refit training."""
+def _families(runs, links, cutoff: float, until: float | None) -> tuple[dict, set]:
+    """Freeze training families and use later links only to screen the holdout."""
     parent: dict[str, str] = {}
 
     def root(value):
@@ -88,41 +89,47 @@ def _families(runs, cutoff: float, until: float | None) -> tuple[dict, set]:
             value = parent[value]
         return value
 
-    def connect(run, nodes):
-        if len(run["case_contexts"]) == 1:
-            case = run["case_contexts"][0]
-            first = "id:" + case["case_identity"]
-            nodes[run["run_id"]] = first
-            if case["case_hash"]:
-                a, b = sorted((root(first), root("hash:" + case["case_hash"])))
-                if a != b:
-                    parent[b] = a
+    def node(case):
+        return "id:" + case["case_identity"]
 
-    training = {}
-    evaluation = {}
-    for run in runs.values():
-        if run["created_at"] < cutoff and run["available_at"] < cutoff and run["finished_at"] is not None:
-            connect(run, training)
-    frozen = {key: root(node) for key, node in training.items()}
-    if until is not None:
-        for run in runs.values():
-            if run["created_at"] >= cutoff and run["available_at"] < until and run["finished_at"] is not None:
-                connect(run, evaluation)
-    # Future aliases may disqualify test cases, but never change training unit selection.
-    seen = {root(node) for node in training.values()}
-    return {**frozen, **{key: root(node) for key, node in evaluation.items()}}, seen
+    def connect(case):
+        if case["case_hash"]:
+            a, b = sorted((root(node(case)), root("hash:" + case["case_hash"])))
+            if a != b:
+                parent[b] = a
+
+    cases_by_run = {run_id: run["case_contexts"][0] for run_id, run in runs.items()
+                    if len(run["case_contexts"]) == 1}
+    training = [link for link in links if link["available_at"] < cutoff]
+    for link in training:
+        connect(link)
+    frozen = {key: root(node(case)) for key, case in cases_by_run.items()
+              if runs[key]["created_at"] < cutoff}
+    if until is None:
+        return frozen, set()
+
+    visible = [link for link in links if link["available_at"] < until]
+    for link in visible:
+        connect(link)
+    seen = {root(node(link)) for link in visible if link["run_created_at"] < cutoff}
+    return {**frozen, **{key: root(node(case)) for key, case in cases_by_run.items()
+                        if runs[key]["created_at"] >= cutoff}}, seen
 
 
 def _cohort_dimensions(obs, sample_run, level, benchmark_pool) -> tuple[dict, bool]:
     dimensions = {key: value for key, value in obs.dimensions.items() if key not in LEVELS[level]}
     policy = sample_run["run_policy"]
     known = (all(policy[key] is not None for key in
-                 ("slots", "retry_limit", "scheduler", "review", "reset_on_retry", "orch_commit"))
+                 ("slots", "retry_limit", "scheduler", "review", "reset_on_retry",
+                  "orch_commit", "explore_rate", "task_limit"))
              and policy["budget_recorded"] and policy["planner_profile"]["backend"] is not None)
     dimensions["run_policy"] = policy
     protocol = sample_run["verification"]["protocol"]
     cases = sample_run["case_contexts"]
     dimensions["evaluation_scope"] = "benchmark" if sample_run["benchmark_expected"] else "run_checks"
+    if sample_run["benchmark_expected"]:
+        dimensions["benchmark_revision"] = cases[0]["evaluation_revision"] if len(cases) == 1 else None
+        known = known and dimensions["benchmark_revision"] is not None
     if benchmark_pool and len(cases) == 1:
         case, = cases
         rubric, = protocol["cases"]
@@ -139,7 +146,7 @@ def _cohort_dimensions(obs, sample_run, level, benchmark_pool) -> tuple[dict, bo
 
 def _groups(data, cutoff, until, level, benchmark_pool):
     runs = data["runs"]
-    families, pre_cutoff = _families(runs, cutoff, until)
+    families, pre_cutoff = _families(runs, data["case_links"], cutoff, until)
     groups: dict = {}
     excluded: Counter = Counter()
     observations: dict = defaultdict(list)
@@ -161,13 +168,13 @@ def _groups(data, cutoff, until, level, benchmark_pool):
             continue
         by_cohort: dict = defaultdict(list)
         for obs in scoped:
-            dimensions, known = _cohort_dimensions(obs, run, level, benchmark_pool)
+            by_cohort[tuple((k, v) for k, v in obs.dimensions.items() if k not in LEVELS[level])].append(obs)
+        worker_ids = set(run["worker_attempt_ids"])
+        for selected in by_cohort.values():
+            dimensions, known = _cohort_dimensions(selected[0], run, level, benchmark_pool)
             key = digest(dimensions)
-            by_cohort[key].append(obs)
             groups.setdefault(key, (dimensions, known, []))
-        for key, selected in by_cohort.items():
             selected.sort(key=lambda obs: (obs.started_at, obs.attempt_id))
-            worker_ids = set(run["worker_attempt_ids"])
             aligned = bool(worker_ids) and worker_ids == {obs.attempt_id for obs in selected}
             cases = run["case_contexts"]
             match = None
@@ -226,6 +233,19 @@ def _latency(samples, reps, confidence):
     }
 
 
+def _rate_basis_counts(entries):
+    counts: Counter = Counter()
+    sources: Counter = Counter()
+    for _, entry in entries:
+        if "rates" in entry:
+            counts[digest(entry["rates"])] += 1
+        else:
+            sources[entry.get("source")] += 1
+    for source, count in sources.items():
+        counts[digest(source)] += count
+    return dict(counts)
+
+
 def _cost_distribution(invocations, confidence):
     result = {}
     for basis in BASES:
@@ -241,8 +261,7 @@ def _cost_distribution(invocations, confidence):
                 "complete": sum(entry["complete"] for _, entry in entries),
                 "partial": sum(not entry["complete"] for _, entry in entries),
                 "missing": len(invocations) - len(entries),
-                "rate_basis_counts": dict(Counter(digest(entry.get("rates", entry.get("source")))
-                                                 for _, entry in entries)),
+                "rate_basis_counts": _rate_basis_counts(entries),
                 "distribution": quantiles([value for value, _ in entries], confidence,
                                           independent=False, decimal=True),
             }
@@ -355,10 +374,30 @@ def _dispatch_fit(reps):
     }
 
 
+def _forecast_exclusion(sample: Sample, frozen: dict) -> str | None:
+    source = frozen["pred_source"]
+    if source is None:
+        return "missing_dispatch_source"
+    if source not in ("hardcoded", "bundled", "local", "blended"):
+        return "unknown_dispatch_source"
+    generated = sample.run["bundle_generated_at"]
+    if generated and source != "hardcoded":
+        try:
+            parsed = datetime.fromisoformat(generated.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return "invalid_bundle_timestamp"
+            if parsed.timestamp() > sample.first.started_at:
+                return "bundle_generated_after_dispatch"
+        except (ValueError, OverflowError, OSError):
+            return "invalid_bundle_timestamp"
+    return None
+
+
 def _dispatch_diagnostics(reps, predictions, fitted, confidence) -> dict:
     sources: Counter = Counter()
     bundles: Counter = Counter()
     bundle_revisions: Counter = Counter()
+    exclusions: Counter = Counter()
     joined = []
     for sample in reps:
         frozen = predictions[sample.first.attempt_id]
@@ -366,7 +405,10 @@ def _dispatch_diagnostics(reps, predictions, fitted, confidence) -> dict:
         bundles[sample.run["bundle_source"] or "unknown"] += 1
         if sample.run["bundle_trainer_commit"] or sample.run["bundle_generated_at"]:
             bundle_revisions[(sample.run["bundle_trainer_commit"], sample.run["bundle_generated_at"])] += 1
-        joined.append((frozen, _actual_dispatch(sample)))
+        exclusion = _forecast_exclusion(sample, frozen)
+        if exclusion:
+            exclusions[exclusion] += 1
+        joined.append((frozen, _actual_dispatch(sample), exclusion))
     metrics = {}
     for key, pred_key, fixed in (
         ("subprocess_ms", "pred_ms", FIXED["subprocess_ms"]),
@@ -375,8 +417,9 @@ def _dispatch_diagnostics(reps, predictions, fitted, confidence) -> dict:
     ):
         probability = key == "acceptance"
         score = probability_errors if probability else numeric_errors
-        actual_known = [(row, actual[key]) for row, actual in joined if actual[key] is not None]
-        paired = [(pred, actual) for row, actual in actual_known if row["pred_source"]
+        actual_known = [(row, actual[key], exclusion) for row, actual, exclusion in joined
+                        if actual[key] is not None]
+        paired = [(pred, actual) for row, actual, exclusion in actual_known if exclusion is None
                   and (pred := _number(row[pred_key], probability=probability)) is not None]
         calibratable = fitted.get(key)
         metrics[key] = {
@@ -385,7 +428,7 @@ def _dispatch_diagnostics(reps, predictions, fitted, confidence) -> dict:
             "fixed_baseline_same_rows": score(((fixed, y) for _, y in paired), confidence),
             "calibrated_same_rows": score(((calibratable, y) for _, y in paired
                                            if calibratable is not None), confidence),
-            "calibrated_all_observed": score(((calibratable, y) for _, y in actual_known
+            "calibrated_all_observed": score(((calibratable, y) for _, y, _ in actual_known
                                               if calibratable is not None), confidence),
         }
     return {
@@ -393,7 +436,8 @@ def _dispatch_diagnostics(reps, predictions, fitted, confidence) -> dict:
         "n": len(reps), "dispatch_sources": dict(sources), "bundle_sources": dict(bundles),
         "bundle_revisions": [{"trainer_commit": commit, "generated_at": generated, "n": n}
                              for (commit, generated), n in sorted(bundle_revisions.items(), key=repr)],
-        "metrics": metrics,
+        "frozen_baseline_scope": "as_deployed_dispatch_forecasts",
+        "forecast_exclusions": dict(exclusions), "metrics": metrics,
         "quality": {"reason": "independent_attempt_quality_target_unavailable"},
         "prediction_interval_coverage": {"reason": "dispatch_prediction_intervals_unavailable"},
     }
@@ -427,7 +471,8 @@ def _summary(samples, policy, fit, predictions, *, holdout):
     if any(o.timing["subprocess"]["status"] == "censored" for o in attempts) or any(
             s.run["end_to_end"]["status"] == "censored" for s in reps):
         reasons.add("censored_durations")
-    if any(not predictions[s.first.attempt_id]["pred_source"] for s in reps) or not reps:
+    dispatch = _dispatch_diagnostics(reps, predictions, fit or {}, policy.confidence)
+    if dispatch["forecast_exclusions"] or not reps:
         reasons.add("prediction_provenance_unavailable")
 
     # Independent-unit intervals use the same selection for every outcome.
@@ -467,7 +512,7 @@ def _summary(samples, policy, fit, predictions, *, holdout):
             key: dict(Counter(str(o.outcome[key]) for o in attempts))
             for key in ("subprocess_completed", "attempt_checks_passed", "reviewer_accepted", "attempt_status")},
         "cost": costs, "latency_ms": _latency(samples, reps, policy.confidence),
-        "dispatch_diagnostics": _dispatch_diagnostics(reps, predictions, fit or {}, policy.confidence),
+        "dispatch_diagnostics": dispatch,
         "reasons": sorted(reasons),
     }
     if holdout:
@@ -505,8 +550,12 @@ def _paired(left, right, policy):
     union_size = len({s.family for s in (*left, *right) if s.family})
     overlap = len(labeled) / union_size if union_size else 0.0
     enough = len(labeled) >= policy.min_units and overlap >= policy.min_overlap
+    matched = {"left": [a[key] for key in labeled], "right": [b[key] for key in labeled]}
+    marginals = {side: binary(outcomes, policy.confidence, "matched_case_family")
+                 for side, outcomes in matched.items()}
     result = {"labeled_matched_cases": len(labeled), "case_overlap": overlap,
               "case_union": union_size, "eligible_overlap": enough,
+              "matched_success": marginals,
               "difference_left_minus_right": None, "interval": None, "precise": False,
               "interval_width": None, "method": "paired_difference_hoeffding",
               "confidence": policy.confidence}
@@ -515,11 +564,29 @@ def _paired(left, right, policy):
         radius = sqrt(2 * log(2 / (1 - policy.confidence)) / len(labeled))
         interval = [max(-1.0, point - radius), min(1.0, point + radius)]
         width = interval[1] - interval[0]
-        precise = width <= 2 * policy.max_interval_width
+        precise = width <= 2 * policy.max_interval_width and all(
+            estimate["interval"][1] - estimate["interval"][0] <= policy.max_interval_width
+            for estimate in marginals.values())
         result.update(interval_width=width, precise=precise)
         if precise:
             result.update(difference_left_minus_right=point, interval=interval)
-    return result
+    return result, matched
+
+
+def _matched_validation(cohort, labels, policy):
+    p = cohort["fit"]["verified_success"]
+    calibrated = probability_errors(((p, y) for y in labels if p is not None), policy.confidence)
+    fixed = probability_errors(((FIXED["probability"], y) for y in labels), policy.confidence)
+    gap = abs(p - fmean(labels)) if p is not None else None
+    reasons = []
+    if gap is None:
+        reasons.append("missing_training_forecast")
+    elif gap > policy.max_calibration_gap:
+        reasons.append("holdout_calibration_gap_exceeds_policy")
+    if calibrated["brier"] is not None and calibrated["brier"] > fixed["brier"]:
+        reasons.append("holdout_brier_worse_than_fixed")
+    return {"calibration_gap": gap, "calibrated": calibrated, "fixed_baseline": fixed,
+            "validated": not reasons, "reasons": reasons}
 
 
 def _comparisons(cohorts, units, policy, backtest):
@@ -535,7 +602,7 @@ def _comparisons(cohorts, units, policy, backtest):
                     b["dimensions"]["observed_model"], b["dimensions"]["observed_version"]):
                 continue
             # Run-policy signatures and evaluation protocol are required to match by construction.
-            pair = _paired(units[left][0], units[right][0], policy)
+            pair, _ = _paired(units[left][0], units[right][0], policy)
             reasons = ["observational_selection_bias"]
             if not pair["eligible_overlap"]:
                 reasons.append("insufficient_task_overlap")
@@ -551,18 +618,21 @@ def _comparisons(cohorts, units, policy, backtest):
                         c["readiness"] = "comparison_eligible"
             validation = None
             if eligible and backtest:
-                validation = _paired(units[left][1], units[right][1], policy)
+                validation, matched = _paired(units[left][1], units[right][1], policy)
                 if not all(_ready(c["evaluation"], policy) for c in (a, b)):
-                    validation.update(difference_left_minus_right=None, interval=None)
-                elif validation["eligible_overlap"] and validation["precise"]:
-                    for c in (a, b):
-                        ev = c["evaluation"]
-                        metrics = ev["verification_backtest"]
-                        estimated = c["fit"]["verified_success"]
-                        observed = ev["independent_success"]["estimate"]
-                        if (estimated is not None and abs(estimated - observed) <= policy.max_calibration_gap
-                                and metrics["calibrated"]["brier"] <= metrics["fixed_baseline"]["brier"]):
-                            c["readiness"] = "calibration_validated"
+                    validation.update(difference_left_minus_right=None, interval=None,
+                                      reason="holdout_cohort_not_comparison_ready")
+                elif not validation["eligible_overlap"]:
+                    validation["reason"] = "insufficient_holdout_overlap"
+                elif not validation["precise"]:
+                    validation["reason"] = "insufficient_holdout_precision"
+                else:
+                    validation["matched_forecasts"] = {}
+                    for side, cohort in (("left", a), ("right", b)):
+                        score = _matched_validation(cohort, matched[side], policy)
+                        validation["matched_forecasts"][side] = score
+                        if score["validated"]:
+                            cohort["readiness"] = "calibration_validated"
             result.append({"left_cohort": left, "right_cohort": right, "comparison_eligible": eligible,
                            "reasons": reasons, "training": pair, "evaluation": validation})
     return result
@@ -643,6 +713,8 @@ def snapshot_fingerprint(data) -> str:
     payload = hashlib.sha256()
     for run_id, run in sorted(data["runs"].items()):
         payload.update(canonical(["run", run_id, run]) + b"\n")
+    for link in data["case_links"]:
+        payload.update(canonical(["benchmark_family_link", link]) + b"\n")
     for obs in sorted(data["observations"], key=lambda row: (row.run_id, row.attempt_id)):
         payload.update(canonical(["attempt", vars(obs), data["predictions"][obs.attempt_id]]) + b"\n")
     return payload.hexdigest()

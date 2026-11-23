@@ -655,6 +655,13 @@ def _cohort(dimensions, observations, runs_by_id, cost_by_run, relaxed) -> dict:
     }
 
 
+def _case_link(row) -> dict:
+    return {"case_identity": _digest([row["suite"], row["case_id"]]),
+            "case_hash": identifier(row["case_hash"]),
+            "available_at": max(row["created_at"], row["run_created_at"]),
+            "run_created_at": row["run_created_at"]}
+
+
 def _calibration_run(run, rows, recorded, checks, bench, run_record) -> dict:
     """Attach availability and accounting to the shared Phase 4A reduction."""
     def profile(value):
@@ -680,6 +687,10 @@ def _calibration_run(run, rows, recorded, checks, bench, run_record) -> dict:
         "run_policy": {
             "slots": 1 if run["topology"] == "solo" else count(run["configured_agents"]),
             "retry_limit": count(run["retry_limit"]), "scheduler": identifier(run["scheduler_mode"]),
+            "task_limit": count(run["task_limit"]),
+            "explore_rate": (run["explore_rate"] if type(run["explore_rate"]) in (int, float)
+                             and 0 <= run["explore_rate"] <= 1 else None),
+            "ranking_policy": identifier(run["ranking_policy"]),
             "budget_limit": (run["budget_limit"] if type(run["budget_limit"]) in (int, float)
                              and isfinite(run["budget_limit"]) else None),
             "budget_recorded": bool(run["budget_recorded"]),
@@ -783,9 +794,11 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                 obs.reasons.append("incomplete_evaluation_provenance")
             if _calibration:
                 frozen_predictions[obs.attempt_id] = {
-                    key: identifier(row[key]) if key == "pred_source" else row[key]
-                    for key in ("pred_ms", "pred_cost", "pred_success", "pred_quality",
-                                "pred_source", "pred_n", "pred_w")
+                    **{key: (value if type(value := row[key]) in (int, float) and isfinite(value)
+                             else None)
+                       for key in ("pred_ms", "pred_cost", "pred_success", "pred_quality",
+                                   "pred_n", "pred_w")},
+                    "pred_source": identifier(row["pred_source"]),
                 }
             else:
                 dimensions = tuple((key, val) for key, val in obs.dimensions.items() if key not in relaxed)
@@ -793,7 +806,8 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
             matched.append(obs)
     if _calibration:
         return {"schema_version": version, "runs": runs_by_id,
-                "observations": matched, "predictions": frozen_predictions}
+                "observations": matched, "predictions": frozen_predictions,
+                "case_links": [_case_link(row) for row in data["case_links"]]}
     environments = defaultdict(set)
     for obs in matched:
         d = obs.dimensions
