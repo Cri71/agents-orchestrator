@@ -420,3 +420,10 @@ The next extensions are scoped verification for other executors and workspace
 types, calibrated cost evidence, and explicit task tool or context requirements.
 A richer policy can consume comparable latency and reliability observations when
 they become available.
+
+## Phase 4B offline calibration
+
+Model calibration and backtesting read Schema v4 execution evidence with explicit
+time windows and frozen Predictor inputs. They publish versioned artifacts with
+coverage, intervals and readiness. Production ranking, dispatch and budget policy
+remain independent of those artifacts. See the [calibration contract](model-calibration.md).

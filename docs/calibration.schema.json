@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orch offline calibration artifact v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "method_version", "kind", "evidence_kind", "orch",
+    "evidence_source", "window", "cohort_definition", "policy", "analysis",
+    "created_at", "analysis_sha256"],
+  "properties": {
+    "format_version": {"const": 1},
+    "method_version": {"const": "orch-calibration-v1"},
+    "kind": {"enum": ["calibration", "backtest"]},
+    "evidence_kind": {"enum": ["historical", "synthetic"]},
+    "created_at": {"type": "string", "format": "date-time"},
+    "analysis_sha256": {"$ref": "#/$defs/sha256"},
+    "orch": {
+      "type": "object",
+      "required": ["version", "revision"],
+      "properties": {"version": {"type": "string"}, "revision": {"type": ["string", "null"]}}
+    },
+    "evidence_source": {
+      "type": "object",
+      "required": ["schema_version", "snapshot_sha256", "fingerprint_method"],
+      "properties": {
+        "schema_version": {"const": 4},
+        "snapshot_sha256": {"$ref": "#/$defs/sha256"},
+        "fingerprint_method": {"const": "canonical_filtered_evidence_v1"}
+      }
+    },
+    "window": {
+      "type": "object",
+      "required": ["since", "cutoff", "until", "time_basis"],
+      "properties": {
+        "since": {"type": ["number", "null"]}, "cutoff": {"type": "number"},
+        "until": {"type": ["number", "null"]}, "time_basis": {"type": "string"}
+      }
+    },
+    "cohort_definition": {
+      "type": "object",
+      "required": ["level", "benchmark_suite_pooling", "filters"],
+      "properties": {
+        "level": {"enum": ["exact", "task_type", "role"]},
+        "benchmark_suite_pooling": {"type": "boolean"}, "filters": {"type": "object"}
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": ["thresholds", "fixed_baselines", "training", "evaluation",
+        "unit_selection", "exclusions", "intervals", "forecast"]
+    },
+    "analysis": {
+      "type": "object",
+      "required": ["cohorts", "comparisons", "split_exclusions", "reasons", "scoped_attempts", "scoped_runs"],
+      "properties": {
+        "cohorts": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/sha256"},
+          "additionalProperties": {"$ref": "#/$defs/cohort"}
+        },
+        "comparisons": {"type": "array", "items": {"type": "object"}},
+        "split_exclusions": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}},
+        "reasons": {"$ref": "#/$defs/reasons"},
+        "scoped_attempts": {"$ref": "#/$defs/count"},
+        "scoped_runs": {"$ref": "#/$defs/count"}
+      }
+    }
+  },
+  "allOf": [{
+    "if": {"properties": {"kind": {"const": "backtest"}}},
+    "then": {"properties": {"window": {"properties": {"until": {"type": "number"}}}}},
+    "else": {"properties": {"window": {"properties": {"until": {"type": "null"}}}}}
+  }],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "count": {"type": "integer", "minimum": 0},
+    "reasons": {"type": "array", "items": {"type": "string"}},
+    "cohort": {
+      "type": "object",
+      "required": ["dimensions", "kind", "relaxed_dimensions", "training", "fit", "readiness", "reasons"],
+      "properties": {
+        "dimensions": {"type": "object"},
+        "kind": {"enum": ["exact", "explicitly_broadened", "identity_uncertain", "non_comparable"]},
+        "relaxed_dimensions": {"$ref": "#/$defs/reasons"},
+        "training": {"$ref": "#/$defs/summary"},
+        "evaluation": {"$ref": "#/$defs/summary"},
+        "fit": {"type": "object"},
+        "readiness": {"enum": ["insufficient_evidence", "descriptive_only",
+          "comparison_eligible", "calibration_validated"]},
+        "reasons": {"$ref": "#/$defs/reasons"}
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["attempts", "associated_runs", "independent_runs", "independent_benchmark_cases",
+        "independent_success", "exclusions", "rates", "cost", "latency_ms", "dispatch_diagnostics", "reasons"],
+      "properties": {
+        "attempts": {"$ref": "#/$defs/count"}, "associated_runs": {"$ref": "#/$defs/count"},
+        "independent_runs": {"$ref": "#/$defs/count"},
+        "independent_benchmark_cases": {"$ref": "#/$defs/count"},
+        "independent_success": {"type": "object", "required": ["labeled", "missing", "coverage", "estimate", "interval", "method", "sample_unit"]},
+        "reasons": {"$ref": "#/$defs/reasons"}
+      }
+    }
+  }
+}

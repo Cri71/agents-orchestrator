@@ -232,6 +232,33 @@ def build_parser() -> argparse.ArgumentParser:
         inspection.add_argument("--observations", action="store_true",
                                 help="include per-attempt and associated run records (JSON only)")
 
+    for name, help_text in (("calibrate", "estimate model performance before a historical cutoff"),
+                            ("backtest", "evaluate frozen estimates on a later holdout")):
+        analysis = model_commands.add_parser(name, help=help_text)
+        analysis.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="read-only Schema v4 file")
+        analysis.add_argument("--cutoff", required=True, metavar="YYYY-MM-DD")
+        analysis.add_argument("--since", metavar="YYYY-MM-DD", help="inclusive training start")
+        if name == "backtest":
+            analysis.add_argument("--until", required=True, metavar="YYYY-MM-DD", help="exclusive holdout end")
+        analysis.add_argument("--output", type=Path, required=True, help="new JSON artifact")
+        analysis.add_argument("--backend", choices=BACKENDS)
+        analysis.add_argument("--model", help="exact observed identity")
+        analysis.add_argument("--task-type")
+        analysis.add_argument("--role", default="worker")
+        analysis.add_argument("--cohort", choices=("exact", "task_type", "role"), default="exact")
+        analysis.add_argument("--benchmark-pool", action="store_true", help="pool cases under a fixed suite protocol")
+        analysis.add_argument("--data-kind", choices=("historical", "synthetic"), default="historical")
+        analysis.add_argument("--min-units", type=int)
+        for threshold in ("min-coverage", "min-overlap", "confidence",
+                          "max-interval-width", "max-calibration-gap"):
+            analysis.add_argument("--" + threshold, type=float)
+        analysis.add_argument("--json", action="store_true", help="also print the full artifact")
+    artifacts = model_commands.add_parser("calibration", help="inspect a saved offline analysis")
+    artifact_commands = artifacts.add_subparsers(dest="calibration_cmd", required=True)
+    show_artifact = artifact_commands.add_parser("show", help="validate and show an artifact")
+    show_artifact.add_argument("path", type=Path)
+    show_artifact.add_argument("--json", action="store_true")
+
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
     routing_show = routing_commands.add_parser("show")
@@ -308,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     if args.models_cmd in ("stats", "evidence"):
         return cmd_model_evidence(args)
+    if args.models_cmd in ("calibrate", "backtest", "calibration"):
+        return cmd_calibration(args)
 
     from . import registry
 
@@ -403,6 +432,60 @@ def cmd_model_evidence(args: argparse.Namespace) -> int:
         if args.models_cmd == "evidence":
             for key in ("usage_coverage", "reason_counts", "run_and_case_reason_counts"):
                 console.print(Text(f"  {key.replace('_', ' ')} {cohort[key]}"))
+    return 0
+
+
+def cmd_calibration(args: argparse.Namespace) -> int:
+    from dataclasses import fields
+
+    from .calibration import Policy
+    from .calibration_artifact import build, load, save
+    from .evidence import EvidenceFilters
+
+    def epoch(day: str) -> float:
+        date = dt.date.fromisoformat(day)
+        if date.isoformat() != day:
+            raise ValueError("use YYYY-MM-DD for time boundaries")
+        return dt.datetime.combine(date, dt.time(), tzinfo=dt.timezone.utc).timestamp()
+
+    try:
+        if args.models_cmd == "calibration":
+            artifact = load(args.path)
+        else:
+            if args.db is None:
+                raise ValueError("--db is required and must point to an existing schema-v4 database")
+            filters = EvidenceFilters(backend=args.backend, model=args.model, task_type=args.task_type,
+                                      role=args.role, since=epoch(args.since) if args.since else None)
+            policy = Policy(**{f.name: value for f in fields(Policy)
+                               if (value := getattr(args, f.name)) is not None})
+            with_store = Store(args.db, read_only=True)
+            try:
+                artifact = build(
+                    with_store, filters, cutoff=epoch(args.cutoff),
+                    until=epoch(args.until) if args.models_cmd == "backtest" else None,
+                    level=args.cohort, benchmark_pool=args.benchmark_pool,
+                    policy=policy, data_kind=args.data_kind,
+                )
+            finally:
+                with_store.close()
+            save(args.output, artifact)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"orch models {args.models_cmd}: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        analysis = artifact["analysis"]
+        console.print(f"{artifact['evidence_kind']} {artifact['kind']} · {analysis['scoped_runs']} runs · "
+                      f"{analysis['scoped_attempts']} attempts · {len(analysis['cohorts'])} cohorts")
+        console.print(Text(", ".join(analysis["reasons"])))
+        for cohort in analysis["cohorts"].values():
+            label = cohort["dimensions"]["observed_model"] or "unknown observed model"
+            estimate = cohort["training"]["independent_success"]
+            console.print(Text(f"{label} · {cohort['readiness']} · {estimate['positive']}/"
+                               f"{estimate['labeled']} verified labels · {estimate['missing']} missing"))
+        console.print(f"Analysis SHA-256 {artifact['analysis_sha256']}")
     return 0
 
 

@@ -132,7 +132,7 @@ backend-dependent. Off and shadow executions expose the recorded CLI permission
 policy and override presence; those observations do not fully attest external
 CLI configuration or account conditions.
 
-## Query latency and Phase 4B
+## Query latency
 
 Reproduce with `python tests/benchmark_evidence.py --runs 500 5000 --repeats 7`.
 It uses synthetic Schema v4 databases with eight attempts per run, 40 model IDs,
@@ -167,3 +167,5 @@ benchmark case units, explicit coverage, review-inclusive cost and censored
 timing. Calibrate against independently verified data with matched cases and
 protocols. Keep rate bases separate when defining total expected cost or
 promotion criteria.
+
+Phase 4B adds [offline calibration and chronological backtesting](model-calibration.md) over this evidence.
