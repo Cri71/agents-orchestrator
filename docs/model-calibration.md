@@ -238,6 +238,28 @@ The evaluation reports directly observed outcomes separately from the
 policy-agreement subsets. Its metrics include verified-label coverage and
 success, retries, review completion, p50/p90/p95 wall time, cost coverage by
 accounting basis, abstention, fallback and recorded constraint violations.
+The population includes rules and shadow worker attempts and compatible worker
+routing decisions, including preflight abstentions that never created an
+attempt. Planner-only runs without a worker decision stay outside this scope.
+
+`observed_routing` reports the original decisions. `stratum_routing` uses
+the same units within each stratum. The recorded abstention rate uses decision
+rows as its denominator, and includes shadow advice that abstained while
+ordinary execution proceeded. Rejection codes are counted once per decision.
+Policy replay has a separate abstention rate over the decisions evaluated for
+that policy. Dispatch coverage counts distinct requests (run and task ID,
+with one run-level request for decisions lacking a task ID) and distinct runs.
+A linked attempt records dispatch. Subprocess evidence determines execution
+and completion, with separate counts for unknown status. `selected` counts
+explicitly recorded profile selections.
+
+Observed outcome metrics use distinct runs. Attemptless runs have missing worker
+verification and retry outcomes, and appear as `not_dispatched` in duration
+coverage. Recorded planner and other non-grader costs remain in run cost,
+with known amounts in incomplete runs reported separately by currency and
+accounting basis. Agreement metrics still require matching worker attempts and
+count at most one run per matched benchmark family.
+
 Label sensitivity bounds allow every unobserved result to be either outcome.
 Cost and latency regression bounds for unobserved choices remain unavailable.
 There are no logged selection propensities for unbiased off-policy

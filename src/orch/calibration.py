@@ -116,8 +116,8 @@ def _families(runs, links, cutoff: float, until: float | None) -> tuple[dict, se
                         if runs[key]["created_at"] >= cutoff}}, seen
 
 
-def _cohort_dimensions(obs, sample_run, level, benchmark_pool) -> tuple[dict, bool]:
-    dimensions = {key: value for key, value in obs.dimensions.items() if key not in LEVELS[level]}
+def _cohort_dimensions(observed_dimensions, sample_run, level, benchmark_pool) -> tuple[dict, bool]:
+    dimensions = {key: value for key, value in observed_dimensions.items() if key not in LEVELS[level]}
     policy = sample_run["run_policy"]
     known = (all(policy[key] is not None for key in
                  ("slots", "retry_limit", "scheduler", "review", "reset_on_retry",
@@ -171,7 +171,7 @@ def _groups(data, cutoff, until, level, benchmark_pool):
             by_cohort[tuple((k, v) for k, v in obs.dimensions.items() if k not in LEVELS[level])].append(obs)
         worker_ids = set(run["worker_attempt_ids"])
         for selected in by_cohort.values():
-            dimensions, known = _cohort_dimensions(selected[0], run, level, benchmark_pool)
+            dimensions, known = _cohort_dimensions(selected[0].dimensions, run, level, benchmark_pool)
             key = digest(dimensions)
             groups.setdefault(key, (dimensions, known, []))
             selected.sort(key=lambda obs: (obs.started_at, obs.attempt_id))

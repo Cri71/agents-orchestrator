@@ -709,13 +709,15 @@ def _calibration_run(run, rows, recorded, checks, bench, run_record) -> dict:
     }
 
 
-def calibration_evidence(store: Store, filters: EvidenceFilters, *, level: str) -> dict:
+def calibration_evidence(store: Store, filters: EvidenceFilters, *, level: str,
+                         include_run_ids: tuple[int, ...] = ()) -> dict:
     """Project one snapshot with frozen predictions, evaluation dates and run scope."""
-    return report(store, filters, level=level, _calibration=True)
+    return report(store, filters, level=level, _calibration=True, _include_run_ids=include_run_ids)
 
 
 def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level: str = "exact",
-           observations: bool = False, _calibration: bool = False) -> dict:
+           observations: bool = False, _calibration: bool = False,
+           _include_run_ids: tuple[int, ...] = ()) -> dict:
     """Return descriptive cohorts and optionally per-attempt and per-run evidence."""
     if level not in LEVELS:
         raise ValueError(f"unknown cohort level {level!r}")
@@ -728,7 +730,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         version = store.schema_version()
         if version != SCHEMA_VERSION:
             raise ValueError(f"execution evidence requires schema {SCHEMA_VERSION}; found {version}")
-        data = store.evidence_rows(params, calibration=_calibration)
+        data = store.evidence_rows(params, calibration=_calibration, include_run_ids=_include_run_ids)
     finally:
         if own_transaction:
             conn.rollback()
@@ -737,6 +739,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                  for row in data["snapshots"]}
     matched = []
     runs_by_id = {}
+    run_dimensions = {}
     cost_by_run = {}
     frozen_predictions = {}
     groups = defaultdict(list)
@@ -775,6 +778,8 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         if _calibration:
             runs_by_id[run_id] = _calibration_run(run, rows, recorded, run_checks,
                                                   bench[run_id], runs_by_id[run_id])
+            if _include_run_ids:
+                run_dimensions[run_id] = {**dimensions_for_run, "verification_protocol": verification["protocol_id"]}
         else:
             totals, without_review = _execution_cost(recorded)
             closed = run["finished_at"] is not None
@@ -807,6 +812,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
     if _calibration:
         return {"schema_version": version, "runs": runs_by_id,
                 "observations": matched, "predictions": frozen_predictions,
+                **({"run_dimensions": run_dimensions} if _include_run_ids else {}),
                 "case_links": [_case_link(row) for row in data["case_links"]]}
     environments = defaultdict(set)
     for obs in matched:

@@ -22,6 +22,7 @@ from .adaptive import (
     hard_admitted,
     make_policy,
     metadata,
+    number,
 )
 from .calibration import (
     Policy,
@@ -37,6 +38,7 @@ from .calibration import (
 from .calibration_artifact import load
 from .calibration_stats import binary, cost_per_success, quantiles
 from .evidence import EvidenceFilters, calibration_evidence
+from .execution_facts import identifier, money
 from .profiles import AgentProfile
 from .router import apply_adaptive, recommend, replay_ranking
 from .store import SCHEMA_VERSION
@@ -80,7 +82,7 @@ def inspect(path: Path, registry, *, source=None) -> dict:
 
 
 def _metrics(runs, *, independent=False) -> dict:
-    labels = [r["verification"]["verified_success"] for r in runs]
+    labels = [r["verification"]["verified_success"] if r["worker_attempt_ids"] else None for r in runs]
     independent_n = len(runs) if independent else None
 
     def rate(values):
@@ -89,20 +91,32 @@ def _metrics(runs, *, independent=False) -> dict:
             result.update(interval=None, confidence=None, method="descriptive_only")
         return result
 
-    wall = [r["end_to_end"]["ms"] for r in runs if r["end_to_end"]["status"] == "measured"]
+    attempted = [r for r in runs if r["worker_attempt_ids"]]
+    wall = [r["end_to_end"]["ms"] for r in attempted if r["end_to_end"]["status"] == "measured"]
+    wall_coverage = Counter(r["end_to_end"]["status"] for r in attempted)
+    if len(attempted) != len(runs):
+        wall_coverage["not_dispatched"] = len(runs) - len(attempted)
     totals = {}
     with localcontext() as ctx:
         ctx.prec = 50
         for basis in ("actual_billed", "cli_reported", "token_estimate", "api_list_estimate"):
-            money = defaultdict(list)
+            by_currency = defaultdict(list)
+            partial = defaultdict(Decimal)
             for r, label in zip(runs, labels):
-                if quote := _full_run_cost(r["non_grader_attempt_costs"], basis):
+                costs = r["non_grader_attempt_costs"]
+                if quote := _full_run_cost(costs, basis):
                     currency, cost = quote
-                    money[currency].append((cost, label))
-            totals[basis] = {"complete_runs": sum(map(len, money.values())),
-                             "missing_or_partial_runs": len(runs) - sum(map(len, money.values())),
+                    by_currency[currency].append((cost, label))
+                else:
+                    for cost in costs:
+                        entry = cost[basis]
+                        if entry and entry["currency"] and (amount := money(entry["amount"])) is not None:
+                            partial[entry["currency"]] += amount
+            complete = sum(map(len, by_currency.values()))
+            totals[basis] = {"complete_runs": complete, "missing_or_partial_runs": len(runs) - complete,
+                             "known_subtotals_in_partial_runs": {key: str(value) for key, value in partial.items()},
                              "currencies": {}}
-            for currency, pairs in sorted(money.items()):
+            for currency, pairs in sorted(by_currency.items()):
                 labeled = [(amount, yes) for amount, yes in pairs if yes is not None]
                 ratio = (cost_per_success(labeled, .95, 20) if labeled and
                          len(labeled) == sum(yes is not None for yes in labels) else None)
@@ -120,11 +134,57 @@ def _metrics(runs, *, independent=False) -> dict:
 
     return {"runs": len(runs), "independent_case_units": independent_n,
             "verified_success": rate(labels),
-            "retry": rate(r["retry_count"] > 0 for r in runs),
+            "retry": rate(r["retry_count"] > 0 if r["worker_attempt_ids"] else None for r in runs),
             "required_review_completion": rate(review_outcome(r) for r in runs if r["review"]["required"]),
             "duration_ms": {**quantiles(wall, .95, independent=independent),
-                            "coverage": dict(Counter(r["end_to_end"]["status"] for r in runs))},
+                            "coverage": dict(wall_coverage)},
             "run_cost": totals}
+
+
+def _routing_coverage(records, attempts) -> dict:
+    """Count logged decisions and dispatch coverage by distinct request and run."""
+    requests, dispatched_requests = set(), set()
+    runs, dispatched_runs = set(), set()
+    abstention_reasons, candidate_reasons = Counter(), Counter()
+    counts = Counter()
+    for row, record in records:
+        run = row["run_id"]
+        request = (run, row["task_id"])
+        requests.add(request)
+        runs.add(run)
+        counts["decisions"] += 1
+        counts["recommended"] += record.get("recommendation") is not None
+        counts["selected"] += record.get("selection") is not None
+        counts["abstained"] += record.get("abstained") is True
+        if record.get("abstained") is True:
+            counts["abstained_without_dispatch"] += row["attempt_id"] is None
+            abstention_reasons[identifier(record.get("reason")) or "unknown"] += 1
+            candidate_reasons.update({code for candidate in record["candidates"]
+                                      for reason in candidate.get("reasons", ())
+                                      if (code := identifier(reason)) is not None})
+        if row["attempt_id"] is not None:
+            dispatched_requests.add(request)
+            dispatched_runs.add(run)
+            counts["dispatched"] += 1
+            attempt = attempts.get(row["attempt_id"])
+            outcome = attempt.outcome if attempt is not None else {}
+            for field, evidence in (("executed", "subprocess_started"), ("completed", "subprocess_completed")):
+                value = outcome.get(evidence)
+                counts[field] += value is True
+                counts[f"unknown_{field}"] += value is None
+
+    def coverage(units, dispatched):
+        return {"eligible": len(units), "dispatched": len(dispatched),
+                "coverage": len(dispatched) / len(units) if units else None}
+
+    return {
+        **{key: counts[key] for key in ("decisions", "recommended", "selected", "abstained",
+                                       "abstained_without_dispatch", "dispatched", "executed", "completed",
+                                       "unknown_executed", "unknown_completed")},
+        "abstention_rate": counts["abstained"] / counts["decisions"] if counts["decisions"] else None,
+        "abstention_reasons": dict(abstention_reasons), "abstention_candidate_reasons": dict(candidate_reasons),
+        "requests": coverage(requests, dispatched_requests), "runs": coverage(runs, dispatched_runs),
+    }
 
 
 def _recommendations(record, frozen, meta, protocol, fixed, fallback):
@@ -168,64 +228,80 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
         frozen = FrozenEvidence("artifact_invalid", "historical_source_mismatch")
         meta = {**meta, **metadata(frozen)}
     effective_kind = "synthetic" if "synthetic" in (data_kind, artifact["evidence_kind"]) else "historical"
+    exclusions = Counter()
     store.conn.execute("BEGIN")
     try:
+        records = []
+        for row in store.adaptive_evaluation_rows(end, until):
+            record = json.loads(row["decision_json"])
+            if (record.get("router_version") not in (3, 4)
+                    or record.get("router_mode") not in ("rules", "shadow")
+                    or record.get("registry_hash") != registry.content_hash
+                    or record["policy"].get("ranking_registry_hash") != registry.content_hash
+                    or record.get("context", {}).get("subrole", "worker") != "worker"):
+                exclusions["incompatible_decision"] += 1
+                continue
+            # Rules startup can abstain before it builds an invocation context.
+            evaluated = number(record["context"].get("evaluated_at", row["created_at"]))
+            if evaluated is None:
+                exclusions["incompatible_decision"] += 1
+                continue
+            if evaluated < end:
+                exclusions["decision_precedes_frozen_evidence"] += 1
+                continue
+            if evaluated >= until:
+                exclusions["decision_outside_observation_window"] += 1
+                continue
+            records.append((row, record))
         data = calibration_evidence(store, EvidenceFilters(role="worker", since=end, until=until),
-                                    level="exact")
-        records = store.adaptive_evaluation_rows(end, until)
+                                    level="exact", include_run_ids=tuple(row["run_id"] for row, _ in records))
     finally:
         store.conn.rollback()
     scoped_runs = data["runs"]
-    observations = defaultdict(list)
-    for obs in data["observations"]:
-        observations[obs.run_id].append(obs)
     eligible_runs = {}
-    exclusions = Counter()
+    routing_run_ids = {row["run_id"] for row, _ in records}
+    routing_run_ids.update(obs.run_id for obs in data["observations"]
+                           if obs.dimensions["router"] in ("rules", "shadow"))
     families, seen = _families(scoped_runs, [*source_links, *data["case_links"]], end, until)
     for run_id, run in scoped_runs.items():
+        if run_id not in routing_run_ids:
+            continue
         if run["created_at"] < end or run["finished_at"] is None or run["available_at"] >= until:
             exclusions["outside_observation_window"] += 1
         elif families.get(run_id) in seen:
             exclusions["previously_seen_benchmark_family"] += 1
         else:
             eligible_runs[run_id] = run
-    by_attempt = {obs.attempt_id: obs.requested_and_observed for obs in data["observations"]}
+    by_attempt = {obs.attempt_id: obs for obs in data["observations"]}
     choices = defaultdict(lambda: defaultdict(list))
     counts = defaultdict(Counter)
     strata = defaultdict(set)
+    stratum_records = defaultdict(list)
     stratum_definitions = {}
-    for row in records:
+    for row, record in records:
         run = eligible_runs.get(row["run_id"])
         if run is None:
             continue
-        record = json.loads(row["decision_json"])
-        if (record.get("router_version") not in (3, 4) or record.get("registry_hash") != registry.content_hash
-                or record["policy"].get("ranking_registry_hash") != registry.content_hash
-                or record.get("context", {}).get("subrole") != "worker"):
-            exclusions["incompatible_decision"] += 1
-            continue
-        obs = observations[row["run_id"]][0]
+        run_dimensions = data["run_dimensions"][row["run_id"]]
         scope = record["context"].get("adaptive_scope")
         if scope is None and record.get("router_mode") == "rules":
             record["context"]["adaptive_scope"] = {
                 "invocation_kind": "rules_verified_claude", "router": "rules",
-                **{key: obs.dimensions[key] for key in ("orch_version", "execution_protocol",
-                                                      "stall_timeout_seconds", "mode")},
+                **{key: run_dimensions[key] for key in ("orch_version", "execution_protocol",
+                                                       "stall_timeout_seconds", "mode")},
                 "run_policy": {**{key: run["run_policy"][key] for key in RUN_POLICY},
                                "ranking_policy": run["run_policy"]["ranking_policy"] or "balanced"},
             }
-        if record["context"].get("evaluated_at", -1) < end:
-            exclusions["decision_precedes_frozen_evidence"] += 1
-            continue
-        dimensions, _ = _cohort_dimensions(obs, run, "exact", True)
+        dimensions, _ = _cohort_dimensions(run_dimensions, run, "exact", True)
         definition = {
             "protocol": dimensions["verification_protocol"],
-            "workspace": obs.dimensions["workspace"], "topology": obs.dimensions["topology"],
-            "permissions": obs.dimensions["permission_profile"], "run_policy": run["run_policy"],
+            "workspace": run_dimensions["workspace"], "topology": run_dimensions["topology"],
+            "permissions": run_dimensions["permission_profile"], "run_policy": run["run_policy"],
             "pool": sorted((c["profile"] for c in record["candidates"] if c.get("profile")), key=canonical),
         }
         stratum = digest(definition)
         stratum_definitions[stratum] = definition
+        stratum_records[stratum].append((row, record))
         strata[row["run_id"]].add(stratum)
         for key, profile, fallback_used, violation in _recommendations(record, frozen, meta, protocol, fixed, fallback):
             count = counts[stratum, key]
@@ -241,7 +317,8 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
                                                 for check in c["constraint_evaluation"]["constraints"])
                 for c in record["candidates"])
             actual = {name: row[name] for name in ("backend", "model", "effort")} if row["attempt_id"] else None
-            observed = by_attempt.get(row["attempt_id"], {})
+            attempt = by_attempt.get(row["attempt_id"])
+            observed = attempt.requested_and_observed if attempt is not None else {}
             identity = next((c["constraint_evaluation"].get("identity") for c in record["candidates"]
                              if c["profile"] == profile), None)
             agreement = (profile is not None and actual == profile and not violation
@@ -286,6 +363,9 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
         "window": {"since": end, "until": until}, "declared_protocol": protocol, "fixed_profile": asdict(fixed),
         "source_check": source_result, "exclusions": dict(exclusions), "strata": results,
         "stratum_definitions": stratum_definitions,
+        "observed_routing": _routing_coverage(
+            ((row, record) for row, record in records if row["run_id"] in eligible_runs), by_attempt),
+        "stratum_routing": {key: _routing_coverage(items, by_attempt) for key, items in stratum_records.items()},
         "observed_outcomes": _metrics(list(eligible_runs.values())),
         "matched_comparisons": "observed_agreement_subsets_within_recorded_conditions",
         "prediction_based_scenarios": {"status": "unused", "reason": "dispatch_forecasts_are_not_outcomes"},

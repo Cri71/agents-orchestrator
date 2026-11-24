@@ -734,7 +734,8 @@ class Store:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
 
     # queries
-    def evidence_rows(self, filters: dict, *, calibration: bool = False) -> dict:
+    def evidence_rows(self, filters: dict, *, calibration: bool = False,
+                      include_run_ids: tuple[int, ...] = ()) -> dict:
         """Query a matched run set, including unfiltered attempts for run-level evidence."""
         from .execution_facts import KEY, VERSION
 
@@ -774,12 +775,13 @@ class Store:
                    JOIN runs r ON r.id = a.run_id"""
         select_runs = (f"SELECT DISTINCT a.run_id {joins} WHERE {predicate}" if conditions
                        else "SELECT DISTINCT run_id FROM attempts")
-        run_ids = [row[0] for row in self.conn.execute(select_runs, filters)]
+        run_ids = dict.fromkeys(row[0] for row in self.conn.execute(select_runs, filters))
+        run_ids.update(dict.fromkeys(include_run_ids))
         scoped = "(SELECT value FROM json_each(:matched_runs))"
         if not run_ids:
             keys = ("runs", "checks", "bench", "snapshots", "attempts")
             return dict.fromkeys((*keys, "case_links") if calibration else keys, ())
-        params = {**filters, "matched_runs": json.dumps(run_ids)}
+        params = {**filters, "matched_runs": json.dumps(list(run_ids))}
         run_calibration = f""",
             json_extract(({config}), '$.agents') AS configured_agents,
             json_extract(({config}), '$.resolved.max_attempts') AS retry_limit,
@@ -852,7 +854,8 @@ class Store:
     def adaptive_evaluation_rows(self, since: float, until: float) -> list[sqlite3.Row]:
         """Read worker decision inputs and their actual attempt linkage."""
         return self.conn.execute(
-            """SELECT d.decision_json, d.run_id, a.id AS attempt_id, a.backend, a.model, a.effort
+            """SELECT d.decision_json, d.run_id, d.task_id, d.created_at,
+                      a.id AS attempt_id, a.backend, a.model, a.effort
                FROM routing_decisions d LEFT JOIN attempts a ON a.routing_decision_id = d.id
                WHERE d.role = 'worker' AND d.created_at >= ? AND d.created_at < ?
                ORDER BY d.run_id, d.sequence_no""", (since, until)).fetchall()

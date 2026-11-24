@@ -1,5 +1,6 @@
 import json
 import time
+from contextlib import closing
 from dataclasses import asdict, replace
 
 import pytest
@@ -375,6 +376,173 @@ def test_observational_evaluation_does_not_assign_unselected_outcomes(package, t
     finally:
         source.close()
         store.close()
+
+
+@pytest.fixture
+def later_evidence(package, tmp_path):
+    snapshot, catalog_path, _, _, _ = package
+    with closing(Store(tmp_path / "later.db")) as store:
+        bench = store.create_bench(suite="synthetic", orch_commit="fixture-revision",
+                                   created_at=END, prompts_hash="fixture-rubric")
+        yield store, snapshot, routing_config(catalog_path), bench
+
+
+def routing_fixture_run(store, snapshot, cfg, start, *, finish=None):
+    config = {**asdict(cfg), "resolved": cfg.resolved()}
+    run = store.create_run("synthetic", "", config, created_at=start, finished_at=finish or start + 10,
+                           status="failed", workspace="shared", topology="fanout",
+                           permission_profile="edit-sandbox", orch_version=__version__, mode=cfg.mode,
+                           orch_commit="fixture-revision", prompts_hash=prompts_hash())
+    store.pin_registry(run, snapshot)
+    return run
+
+
+def append_unlinked_decision(store, run, task, record, *, when, role="worker"):
+    decision_id = store.record_abstention(run, task, role, encode(record))
+    with store.conn:
+        store.conn.execute("UPDATE routing_decisions SET created_at=? WHERE id=?", (when, decision_id))
+
+
+def fixture_abstention(package, when, *, rules=None):
+    result = observe(package, router=rules, spend=10,
+                     changed_context=lambda context: context.update(evaluated_at=when))
+    assert result["abstained"]
+    return {**result, "selection": None, "reservation": None}
+
+
+def later_report(package, store, *, source=None):
+    snapshot, _, _, path, protocol = package
+    return evaluate(store, path, snapshot, protocol=protocol, until=END + 1000, fixed=A,
+                    data_kind="synthetic", source=source)
+
+
+@pytest.mark.parametrize("mode", ["rules", "shadow"])
+def test_only_attemptless_abstention_is_evaluated(package, later_evidence, mode):
+    store, snapshot, cfg, bench = later_evidence
+    router = ShadowRouter(snapshot, replace(cfg, router="rules")) if mode == "rules" else None
+    run = routing_fixture_run(store, snapshot, replace(cfg, router=mode), END + 10)
+    # A real rules startup failure can be recorded before the planner, with no context or task.
+    decision = (router.unavailable({}) if router else fixture_abstention(package, END + 12))
+    append_unlinked_decision(store, run, None, decision, when=END + 12)
+    if mode == "rules":
+        # A harness can record the run's failure even though it never tested worker output.
+        store.add_bench_result(bench_id=bench, suite="synthetic", case_id="not-dispatched",
+                               config=B.spec, repeat_no=0, case_hash="hash-not-dispatched",
+                               hidden_hash="hidden-not-dispatched", run_id=run, passed=0,
+                               score=0, created_at=END + 22)
+
+    result = later_report(package, store)
+    routing = result["observed_routing"]
+    assert routing["decisions"] == routing["abstained"] == routing["abstained_without_dispatch"] == 1
+    assert routing["recommended"] == routing["selected"] == routing["dispatched"] == 0
+    assert routing["executed"] == routing["completed"] == 0
+    assert routing["requests"] == routing["runs"] == {"eligible": 1, "dispatched": 0, "coverage": 0}
+    assert routing["abstention_reasons"] == {decision["reason"]: 1}
+    observed = result["observed_outcomes"]
+    assert observed["runs"] == observed["verified_success"]["missing"] == observed["retry"]["missing"] == 1
+    assert observed["verified_success"]["estimate"] is None
+    assert observed["duration_ms"]["n"] == observed["run_cost"]["cli_reported"]["complete_runs"] == 0
+    assert observed["duration_ms"]["coverage"] == {"not_dispatched": 1}
+    stratum, = result["strata"].values()
+    assert stratum["adaptive:balanced"]["decisions"] == 1
+    assert stratum["adaptive:balanced"]["abstention_rate"] == 1
+    assert stratum["adaptive:balanced"]["observed_agreement"]["runs"] == 0
+    assert stratum["adaptive:balanced"]["worst_case_label_sensitivity"] == [0, 1]
+
+
+@pytest.mark.parametrize("partial_cost", [False, True])
+def test_mixed_population_preserves_observed_metrics_and_planner_cost(package, later_evidence, partial_cost):
+    store, snapshot, cfg, bench = later_evidence
+    chosen = observe(package)
+    append_benchmark(store, snapshot, cfg, bench, END + 100, "new", 0, B, True, decision=chosen)
+    original = later_report(package, store)["observed_outcomes"]
+
+    run = routing_fixture_run(store, snapshot, cfg, END + 110)
+    task = make_task(store, run)
+    other = store.create_task(run, "other", "other", "", [], None)
+    if partial_cost:
+        unknown = store.start_attempt(run, None, "planner", "planner", "claude", A.model, A.effort,
+                                      started_at=END + 110)
+        store.finish_attempt(unknown, status="failed", finished_at=END + 111, exit_code=1)
+    planner = store.start_attempt(run, None, "planner", "planner", "claude", A.model, A.effort,
+                                  started_at=END + 111)
+    store.finish_attempt(planner, status="ok", finished_at=END + 112, exit_code=0,
+                         result_json=encode_facts(facts(model=A.model, cost=".25", cli_version=CLI)))
+    rejected = fixture_abstention(package, END + 113)
+    append_unlinked_decision(store, run, task, rejected, when=END + 113)
+    append_unlinked_decision(store, run, task, rejected, when=END + 114)
+    append_unlinked_decision(store, run, other, chosen, when=END + 115)
+
+    report = later_report(package, store)
+    routing = report["observed_routing"]
+    assert routing["decisions"] == 4 and routing["recommended"] == 2
+    assert routing["dispatched"] == routing["executed"] == routing["completed"] == 1
+    assert routing["abstained_without_dispatch"] == 2 and routing["abstention_rate"] == .5
+    assert routing["abstention_candidate_reasons"]["budget_insufficient"] == 2
+    assert routing["requests"] == {"eligible": 3, "dispatched": 1, "coverage": 1 / 3}
+    assert routing["runs"] == {"eligible": 2, "dispatched": 1, "coverage": .5}
+    observed = report["observed_outcomes"]
+    assert observed["verified_success"]["labeled"] == original["verified_success"]["labeled"] == 1
+    assert observed["verified_success"]["estimate"] == original["verified_success"]["estimate"] == 1
+    assert observed["verified_success"]["missing"] == 1
+    assert observed["duration_ms"]["p50"] == original["duration_ms"]["p50"]
+    cost = observed["run_cost"]["cli_reported"]
+    assert cost["currencies"]["USD"]["subtotal"] == ("0.7" if partial_cost else "0.95")
+    assert cost["known_subtotals_in_partial_runs"] == ({"USD": "0.25"} if partial_cost else {})
+
+
+def test_retry_concurrent_worker_and_later_abstention_are_distinct(package, later_evidence):
+    store, snapshot, cfg, bench = later_evidence
+    chosen = observe(package)
+    run = append_benchmark(store, snapshot, cfg, bench, END + 100, "new", 0, B, True, decision=chosen)
+    task, = store.tasks(run)
+    first, = store.attempts(run)
+    store.finish_attempt(first["id"], status="failed", finished_at=END + 104, exit_code=1,
+                         result_json=encode_facts(facts(model=B.model, status="failed")))
+    other = store.create_task(run, "other", "other", "", [], None)
+    for task_id, seq, start in ((other, 1, END + 103), (task["id"], 2, END + 105)):
+        attempt = store.start_attempt(run, task_id, "worker", "agent", "claude", B.model, B.effort,
+                                      started_at=start, decision_json=encode(chosen), attempt_no=seq)
+        store.finish_attempt(attempt, status="ok", finished_at=start + 1, exit_code=0,
+                             result_json=encode_facts(facts(model=B.model, cli_version=CLI)))
+    append_unlinked_decision(store, run, task["id"], fixture_abstention(package, END + 107), when=END + 107)
+
+    report = later_report(package, store)
+    routing = report["observed_routing"]
+    assert routing["decisions"] == 4 and routing["dispatched"] == 3 and routing["abstained"] == 1
+    assert routing["requests"] == {"eligible": 2, "dispatched": 2, "coverage": 1}
+    assert report["observed_outcomes"]["retry"]["positive"] == 1
+    policies, = report["strata"].values()
+    assert policies["adaptive:balanced"]["decisions"] == 4
+    assert policies["adaptive:balanced"]["observed_agreement"]["runs"] == 0
+
+
+def test_attemptless_population_preserves_cutoff_and_case_families(package, later_evidence):
+    store, snapshot, cfg, bench = later_evidence
+    decision = fixture_abstention(package, END + 20)
+    before = routing_fixture_run(store, snapshot, cfg, END - 2)
+    early = routing_fixture_run(store, snapshot, cfg, END + 10)
+    late = routing_fixture_run(store, snapshot, cfg, END + 10, finish=END + 2000)
+    prior_case = routing_fixture_run(store, snapshot, cfg, END + 10)
+    planner_only = routing_fixture_run(store, snapshot, cfg, END + 10)
+    unrelated = append_benchmark(store, snapshot, cfg, bench, END + 30, "off", 0, B, True)
+    config = json.loads(store.run(unrelated)["config_json"])
+    store.update_run(unrelated, config_json=json.dumps({**config, "router": "off"}, default=str))
+    append_unlinked_decision(store, before, None, decision, when=END + 1)
+    stale = {**decision, "context": {**decision["context"], "evaluated_at": END - 1}}
+    append_unlinked_decision(store, early, None, stale, when=END + 20)
+    append_unlinked_decision(store, late, None, decision, when=END + 20)
+    append_unlinked_decision(store, prior_case, None, decision, when=END + 20)
+    append_unlinked_decision(store, planner_only, None, decision, when=END + 20, role="planner")
+    store.add_bench_result(bench_id=bench, suite="synthetic", case_id="train-0", config=B.spec,
+                           repeat_no=0, case_hash="hash-train-0", hidden_hash="hidden-train-0",
+                           run_id=prior_case, passed=0, score=0, created_at=END + 30)
+    with closing(Store(package[2], read_only=True)) as source:
+        report = later_report(package, store, source=source)
+    assert report["exclusions"] == {"outside_observation_window": 2,
+                                    "decision_precedes_frozen_evidence": 1,
+                                    "previously_seen_benchmark_family": 1}
+    assert report["observed_routing"]["decisions"] == report["observed_outcomes"]["runs"] == 0
 
 
 def test_adaptive_analysis_cli_preserves_archived_database(package, tmp_path, capsys):
