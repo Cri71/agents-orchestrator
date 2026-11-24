@@ -23,6 +23,7 @@ packages = ["src/orch"]  # includes src/orch/data/predictions.json and prices.to
 # the predictions schema lives in docs/; the loader validates against this copy
 "docs/predictions.schema.json" = "orch/data/predictions.schema.json"
 "docs/model-registry.schema.json" = "orch/data/model-registry.schema.json"
+"docs/calibration.schema.json" = "orch/data/calibration.schema.json"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -734,7 +734,7 @@ class Store:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
 
     # queries
-    def evidence_rows(self, filters: dict) -> dict:
+    def evidence_rows(self, filters: dict, *, calibration: bool = False) -> dict:
         """Query a matched run set, including unfiltered attempts for run-level evidence."""
         from .execution_facts import KEY, VERSION
 
@@ -777,8 +777,25 @@ class Store:
         run_ids = [row[0] for row in self.conn.execute(select_runs, filters)]
         scoped = "(SELECT value FROM json_each(:matched_runs))"
         if not run_ids:
-            return dict.fromkeys(("runs", "checks", "bench", "snapshots", "attempts"), ())
+            keys = ("runs", "checks", "bench", "snapshots", "attempts")
+            return dict.fromkeys((*keys, "case_links") if calibration else keys, ())
         params = {**filters, "matched_runs": json.dumps(run_ids)}
+        run_calibration = f""",
+            json_extract(({config}), '$.agents') AS configured_agents,
+            json_extract(({config}), '$.resolved.max_attempts') AS retry_limit,
+            json_extract(({config}), '$.scheduler') AS scheduler_mode,
+            json_extract(({config}), '$.resolved.explore') AS explore_rate,
+            json_extract(({config}), '$.max_tasks') AS task_limit,
+            json_extract(({config}), '$.ranking_policy') AS ranking_policy,
+            json_extract(({config}), '$.max_cost') AS budget_limit,
+            json_type(({config}), '$.max_cost') IS NOT NULL AS budget_recorded,
+            json_extract(({config}), '$.reset_on_retry') AS reset_on_retry,
+            json_extract(({config}), '$.planner') AS planner_profile,
+            json_extract(({config}), '$.reviewer') AS reviewer_profile,
+            r.orch_commit, r.predictions""" if calibration else ""
+        attempt_calibration = """,
+            a.pred_ms, a.pred_cost, a.pred_success, a.pred_quality, a.pred_source, a.pred_n,
+            a.pred_w""" if calibration else ""
         statements = {
             "runs": f"""SELECT r.id, r.status, r.created_at, r.finished_at,
                             r.execution_started_at, r.execution_finished_at, r.cli_versions,
@@ -794,18 +811,29 @@ class Store:
                                      json_extract(({config}), '$.resolved.require_checks')) AS require_checks,
                             json_extract(({config}), '$.task_timeout') AS timeout,
                             json_extract(({config}), '$.stall_timeout') AS stall_timeout
+                            {run_calibration}
                          FROM runs r WHERE r.id IN {scoped}""",
             "checks": f"""SELECT id, run_id, attempt_id, kind, command, passed, wall_ms,
                                concurrent_attempts, exit_code
+                               {", created_at" if calibration else ""}
                           FROM checks WHERE run_id IN {scoped} ORDER BY id""",
             "bench": f"""SELECT b.id, b.run_id, b.suite, b.case_id, b.case_hash, b.hidden_hash,
                               b.passed, b.score, e.grader_profile, e.prompts_hash
+                              {", b.created_at, e.orch_commit" if calibration else ""}
                          FROM bench_results b JOIN benches e ON b.bench_id = e.id
                          WHERE b.run_id IN {scoped} ORDER BY b.id""",
             "snapshots": f"""SELECT id, content_hash, payload_json FROM model_registry_snapshots
                               WHERE id IN (SELECT registry_snapshot_id FROM runs
                                            WHERE id IN {scoped})""",
         }
+        if calibration:
+            # Family linkage is global within the historical window. A model or
+            # role filter must not hide a rename witnessed by another run.
+            case_window = "WHERE b.created_at < :until AND r.created_at < :until" if "until" in filters else ""
+            statements["case_links"] = f"""
+                SELECT b.suite, b.case_id, b.case_hash, b.created_at, r.created_at AS run_created_at
+                FROM bench_results b JOIN runs r ON r.id = b.run_id
+                {case_window} ORDER BY b.id"""
         statements["attempts"] = f"""
                 SELECT a.id, a.run_id, a.task_id, a.backend, a.model, a.model_resolved, a.effort,
                        a.role, a.status, a.exit_code, a.attempt_no, a.started_at, a.finished_at,
@@ -817,6 +845,7 @@ class Store:
                        t.type AS task_type, t.difficulty, t.size, t.status AS task_status,
                        t.accepted_attempt_id, t.execution_span_ms AS task_span_ms,
                        {facts} AS facts, CASE WHEN {predicate} THEN 1 ELSE 0 END AS matched
+                       {attempt_calibration}
                 {joins} WHERE a.run_id IN {scoped} ORDER BY a.run_id, a.id"""
         return {key: self.conn.execute(sql, params).fetchall() for key, sql in statements.items()}
 

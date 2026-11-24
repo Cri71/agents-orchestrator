@@ -358,7 +358,10 @@ orch models evidence --db PATH --run-id 42 --observations --json
 
 Reports distinguish the requested profile from observed model evidence, track their
 coverage, and keep check, benchmark, review and human outcomes separate.
-See [model performance evidence](docs/model-performance.md).
+See [model performance evidence](docs/model-performance.md). For independent
+run and benchmark estimates with uncertainty, use the read-only
+`orch models calibrate` and `orch models backtest` commands.
+See [offline calibration](docs/model-calibration.md).
 
 ### Legacy model statistics
 

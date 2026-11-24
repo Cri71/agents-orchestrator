@@ -655,8 +655,67 @@ def _cohort(dimensions, observations, runs_by_id, cost_by_run, relaxed) -> dict:
     }
 
 
+def _case_link(row) -> dict:
+    return {"case_identity": _digest([row["suite"], row["case_id"]]),
+            "case_hash": identifier(row["case_hash"]),
+            "available_at": max(row["created_at"], row["run_created_at"]),
+            "run_created_at": row["run_created_at"]}
+
+
+def _calibration_run(run, rows, recorded, checks, bench, run_record) -> dict:
+    """Attach availability and accounting to the shared Phase 4A reduction."""
+    def profile(value):
+        data = mapping(_json(value, {}))
+        return {key: identifier(data.get(key)) for key in ("backend", "model", "effort")}
+
+    bundle = mapping(_json(run["predictions"], {}))
+    last_event = max(
+        [run["created_at"], run["finished_at"] or run["created_at"]]
+        + [row["created_at"] for row in (*checks, *bench)]
+        + [max(row["started_at"], row["finished_at"] or row["started_at"],
+               row["execution_finished_at"] or row["started_at"]) for row in rows])
+    # Review/planning charges are run-level, including retries. Graders are evaluation overhead.
+    attempts = [obs for obs in recorded if obs.dimensions["role"] != "grader"]
+    return {
+        **run_record,
+        "created_at": run["created_at"], "finished_at": run["finished_at"],
+        "available_at": last_event, "benchmark_expected": run["bench_id"] is not None or bool(bench),
+        "case_contexts": [
+            {"suite": _digest(row["suite"]), "case_identity": _digest([row["suite"], row["case_id"]]),
+             "case_hash": identifier(row["case_hash"]), "hidden_hash": identifier(row["hidden_hash"]),
+             "evaluation_revision": identifier(row["orch_commit"])} for row in bench],
+        "run_policy": {
+            "slots": 1 if run["topology"] == "solo" else count(run["configured_agents"]),
+            "retry_limit": count(run["retry_limit"]), "scheduler": identifier(run["scheduler_mode"]),
+            "task_limit": count(run["task_limit"]),
+            "explore_rate": (run["explore_rate"] if type(run["explore_rate"]) in (int, float)
+                             and 0 <= run["explore_rate"] <= 1 else None),
+            "ranking_policy": identifier(run["ranking_policy"]),
+            "budget_limit": (run["budget_limit"] if type(run["budget_limit"]) in (int, float)
+                             and isfinite(run["budget_limit"]) else None),
+            "budget_recorded": bool(run["budget_recorded"]),
+            "reset_on_retry": run["reset_on_retry"] if run["reset_on_retry"] in (0, 1) else None,
+            "review": run["review_enabled"] if run["review_enabled"] in (0, 1) else None,
+            "planner_profile": profile(run["planner_profile"]),
+            "reviewer_profile": profile(run["reviewer_profile"]),
+            "orch_commit": identifier(run["orch_commit"]),
+        },
+        "non_grader_attempt_costs": [obs.costs for obs in attempts],
+        "non_reviewer_attempt_costs": [obs.costs for obs in attempts
+                                       if obs.dimensions["role"] != "reviewer"],
+        "bundle_source": identifier(bundle.get("source")),
+        "bundle_trainer_commit": identifier(bundle.get("trainer_commit")),
+        "bundle_generated_at": identifier(bundle.get("generated_at")),
+    }
+
+
+def calibration_evidence(store: Store, filters: EvidenceFilters, *, level: str) -> dict:
+    """Project one snapshot with frozen predictions, evaluation dates and run scope."""
+    return report(store, filters, level=level, _calibration=True)
+
+
 def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level: str = "exact",
-           observations: bool = False) -> dict:
+           observations: bool = False, _calibration: bool = False) -> dict:
     """Return descriptive cohorts and optionally per-attempt and per-run evidence."""
     if level not in LEVELS:
         raise ValueError(f"unknown cohort level {level!r}")
@@ -669,7 +728,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         version = store.schema_version()
         if version != SCHEMA_VERSION:
             raise ValueError(f"execution evidence requires schema {SCHEMA_VERSION}; found {version}")
-        data = store.evidence_rows(params)
+        data = store.evidence_rows(params, calibration=_calibration)
     finally:
         if own_transaction:
             conn.rollback()
@@ -679,6 +738,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
     matched = []
     runs_by_id = {}
     cost_by_run = {}
+    frozen_predictions = {}
     groups = defaultdict(list)
     relaxed = LEVELS[level]
     for run in data["runs"]:
@@ -712,11 +772,15 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                   for o in recorded if o.dimensions["role"] == "grader"]
         verification = _verification(run, final_checks, bench[run_id], grader, expected_checks)
         runs_by_id[run_id] = _run_record(run, recorded, rows, verification, expected_checks)
-        totals, without_review = _execution_cost(recorded)
-        closed = run["finished_at"] is not None
-        cost_by_run[run_id] = (totals, without_review, totals.selected_subtotals(), closed)
-        if observations:
-            runs_by_id[run_id]["execution_cost"] = _run_cost_summary(totals, closed)
+        if _calibration:
+            runs_by_id[run_id] = _calibration_run(run, rows, recorded, run_checks,
+                                                  bench[run_id], runs_by_id[run_id])
+        else:
+            totals, without_review = _execution_cost(recorded)
+            closed = run["finished_at"] is not None
+            cost_by_run[run_id] = (totals, without_review, totals.selected_subtotals(), closed)
+            if observations:
+                runs_by_id[run_id]["execution_cost"] = _run_cost_summary(totals, closed)
         for obs, row in zip(recorded, rows):
             if not row["matched"]:
                 continue
@@ -728,9 +792,22 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                 obs.dimensions["eligibility"] = "descriptive_only"
             if not verification["provenance_complete"]:
                 obs.reasons.append("incomplete_evaluation_provenance")
-            dimensions = tuple((key, val) for key, val in obs.dimensions.items() if key not in relaxed)
-            groups[dimensions].append(obs)
+            if _calibration:
+                frozen_predictions[obs.attempt_id] = {
+                    **{key: (value if type(value := row[key]) in (int, float) and isfinite(value)
+                             else None)
+                       for key in ("pred_ms", "pred_cost", "pred_success", "pred_quality",
+                                   "pred_n", "pred_w")},
+                    "pred_source": identifier(row["pred_source"]),
+                }
+            else:
+                dimensions = tuple((key, val) for key, val in obs.dimensions.items() if key not in relaxed)
+                groups[dimensions].append(obs)
             matched.append(obs)
+    if _calibration:
+        return {"schema_version": version, "runs": runs_by_id,
+                "observations": matched, "predictions": frozen_predictions,
+                "case_links": [_case_link(row) for row in data["case_links"]]}
     environments = defaultdict(set)
     for obs in matched:
         d = obs.dimensions
