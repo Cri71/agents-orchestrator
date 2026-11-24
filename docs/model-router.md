@@ -102,14 +102,15 @@ mandatory review, zero hard-constraint violations, and acceptable cost and
 latency bounds. Phase 4B artifacts support exploratory advice and do not
 attest these policy-level outcomes.
 
-A future promotion must bind the exact artifact and source fingerprints, policy
-version and thresholds, approved roles and profiles, evaluation hash, expiry
-and operator approval in a store inaccessible to worker agents. Operators
-must be able to revoke approval. Live dispatch must fail closed on absent,
-expired or revoked approval and use the existing rules revalidation and atomic
-reservation lifecycle. This release provides inspection of those blockers.
-Adaptive shadow checks hard eligibility and admission for its advice only. Live
-rules retains its existing dispatch-time revalidation.
+Phase 4D implements [prospective evaluation and the operator ledger](prospective-routing.md)
+for synthetic rehearsals. The ledger binds registration, evaluation, calibration,
+Registry, policy, scope and expiration, with durable revocation. Inspect a
+record with `orch routing promotion-status --promotion SHA256`. A rehearsal
+approval cannot affect execution. The repository lacks a trusted recorder for
+prospective real adaptive runs. Future live dispatch requires that recorder and
+must use the existing rules revalidation and atomic reservation lifecycle.
+Adaptive shadow checks eligibility and admission for advice. Live rules
+retains dispatch-time revalidation.
 
 ## Snapshot storage
 

@@ -376,8 +376,8 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
     }
 
 
-def save_evaluation(path: Path, record: dict) -> None:
-    payload = {**record, "evaluation_sha256": digest(record)}
+def save_evaluation(path: Path, record: dict, *, hash_field: str = "evaluation_sha256") -> None:
+    payload = {**record, hash_field: digest(record)}
     with NamedTemporaryFile(dir=path.parent, prefix=".orch-policy-eval-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
