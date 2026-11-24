@@ -333,6 +333,12 @@ Record an advisory model recommendation for each attempt with
 `orch show RUN_ID` lists decision IDs for inspection with
 `orch routing show DECISION_ID --json`. See the [model routing contract](docs/model-router.md).
 
+For evidence-informed advice, explicitly pass a Phase 4B backtest with
+`--router shadow --calibration FILE --adaptive-protocol SHA256`.
+`orch routing validate` checks applicability and `orch routing evaluate`
+replays policies on a read-only evidence snapshot. Adaptive live promotion is
+unavailable. See the [adaptive shadow setup](docs/model-router.md#phase-4c-adaptive-shadow).
+
 ### Opt-in live model routing
 
 `--router rules` ranks approved worker profiles and uses the selected profile for

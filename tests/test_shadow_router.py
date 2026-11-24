@@ -347,8 +347,11 @@ async def test_decision_transaction_failure_keeps_attempt(cfg, store):
     assert any("shadow decision write failed" in line for line in sup.logs)
 
 
-async def test_cancellation_during_check_keeps_decision_with_its_attempt(cfg, store, monkeypatch):
+@pytest.mark.parametrize("adaptive", [False, True])
+async def test_cancellation_during_check_keeps_decision_with_its_attempt(cfg, store, monkeypatch, adaptive):
     cfg.router, cfg.checks = "shadow", ["fixture"]
+    if adaptive:
+        cfg.adaptive_policy = "balanced"
     both_entered = asyncio.Event()
     checks_started = 0
 
@@ -375,6 +378,9 @@ async def test_cancellation_during_check_keeps_decision_with_its_attempt(cfg, st
         d = store.routing_decision(a["routing_decision_id"])
         assert (d["task_id"], d["actual"]["attempt_id"], d["actual"]["status"]) == (
             a["task_id"], a["id"], "cancelled")
+        if adaptive:
+            assert d["reason"] == "no_calibration_artifact"
+            assert d["adaptive_ranking"]["fallback"] is None
 
 
 def test_cli_inspection_is_read_only(cfg, monkeypatch, capsys):

@@ -94,9 +94,10 @@
       "required": ["attempts", "associated_runs", "independent_runs", "independent_benchmark_cases",
         "independent_success", "exclusions", "rates", "cost", "latency_ms", "dispatch_diagnostics", "reasons"],
       "properties": {
-        "attempts": {"$ref": "#/$defs/count"}, "associated_runs": {"$ref": "#/$defs/count"},
-        "independent_runs": {"$ref": "#/$defs/count"},
-        "independent_benchmark_cases": {"$ref": "#/$defs/count"},
+        "attempts": {"type": "integer", "minimum": 0},
+        "associated_runs": {"type": "integer", "minimum": 0},
+        "independent_runs": {"type": "integer", "minimum": 0},
+        "independent_benchmark_cases": {"type": "integer", "minimum": 0},
         "independent_success": {"type": "object", "required": ["labeled", "missing", "coverage", "estimate", "interval", "method", "sample_unit"]},
         "reasons": {"$ref": "#/$defs/reasons"}
       }

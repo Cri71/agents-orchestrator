@@ -94,6 +94,8 @@ class TaskState:
 
 class Supervisor:
     def __init__(self, cfg: Config, store: Store, log: Callable[[str], None] | None = None):
+        if cfg.router == "adaptive":
+            raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         self.cfg = cfg
         self.store = store
         self._log_cb = log
@@ -126,6 +128,9 @@ class Supervisor:
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
         self._shadow: ShadowRouter | None = None
         self._shadow_cli_versions: dict[str, str | None] = {}
+        self._adaptive_invocation: Invocation | None = None
+        self._adaptive_context: dict = {}
+        self._adaptive_profiles: tuple[AgentProfile, ...] = ()
 
     # logging
     def log(self, msg: str) -> None:
@@ -136,9 +141,12 @@ class Supervisor:
 
     # main entry
     async def run(self, goal: str) -> int:
+        if self.cfg.router == "adaptive":
+            raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         self.goal = goal
         self.started = time.time()
-        cfg_dict = {k: v for k, v in asdict(self.cfg).items() if k != "db_path"}
+        cfg_dict = {k: v for k, v in asdict(self.cfg).items()
+                    if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback")}
         if self.cfg.router == "off":
             del cfg_dict["router"], cfg_dict["registry_path"], cfg_dict["ranking_policy"]
         cfg_dict["resolved"] = self.cfg.resolved()
@@ -161,6 +169,18 @@ class Supervisor:
         try:
             if self.cfg.router != "off":
                 self._pin_registry()
+            if self._shadow and self._shadow.adaptive_policy is not None:
+                self._prepare_adaptive_shadow(workspace)
+                cfg_dict["adaptive_calibration"] = {
+                    "policy": self._shadow.adaptive_policy, "projection": self._shadow.frozen.record,
+                    "approved_worker_profiles": [asdict(profile) for profile in self._adaptive_profiles],
+                    "scope": self._adaptive_context,
+                }
+                try:
+                    self.store.update_run(self.run_id, config_json=json.dumps(cfg_dict, default=str))
+                except sqlite3.Error as exc:
+                    del cfg_dict["adaptive_calibration"]
+                    self.log(f"adaptive snapshot write failed ({type(exc).__name__}); continuing")
             if self.cfg.router == "rules":
                 from .live_routing import RoutingUnavailable
 
@@ -282,6 +302,27 @@ class Supervisor:
             if self.cfg.router == "rules":
                 raise
             self.log(f"shadow policy unavailable ({type(exc).__name__}); continuing")
+
+    def _prepare_adaptive_shadow(self, workspace: str) -> None:
+        from .adaptive import run_policy
+        from .live_routing import RoutingUnavailable, invocation
+
+        self._adaptive_profiles = tuple(dict.fromkeys(slot.profile for slot in self.slots))
+        self._adaptive_context = {
+            "invocation_kind": None, "orch_version": __version__, "execution_protocol": prompts_hash(),
+            "stall_timeout_seconds": self.cfg.stall_timeout, "mode": self.cfg.mode,
+            "router": "rules", "run_policy": run_policy(self.cfg, len(self.slots)),
+        }
+        if (not self._shadow.snapshot or self.topology != "fanout" or workspace != "shared"
+                or self.cfg.max_cost is None or self.cfg.permissions != "edit"):
+            self._adaptive_context["scope_reason"] = "rules_comparison_scope_unsupported"
+            return
+        try:
+            self._adaptive_invocation = invocation(self.cfg)
+        except RoutingUnavailable as exc:
+            self._adaptive_context["scope_reason"] = str(exc)
+            return
+        self._adaptive_context["invocation_kind"] = "rules_verified_claude"
 
     # planner
     async def _plan(self) -> list[PlannedTask]:
@@ -962,6 +1003,10 @@ class Supervisor:
                        "spent_and_reserved": self._committed(),
                        "unknown_cost_attempts": self.unknown_cost_attempts},
         }
+        adaptive = self._shadow.adaptive_policy is not None and role == "worker"
+        if adaptive:
+            invocation = self._adaptive_invocation
+            context["adaptive_scope"] = self._adaptive_context
         pool = [profile]
         if role == "worker":
             if self.topology == "fanout":
@@ -972,6 +1017,8 @@ class Supervisor:
             pool = self._shadow_reviewer_pool()
         if self.cfg.router == "rules":
             pool = [s.profile for s in rule_slots] if rule_slots is not None else [profile]
+        elif adaptive:
+            pool = self._adaptive_profiles
         pin = None
         if ((role == "worker" and self.cfg.profiles_explicit and len(set(pool)) == 1)
                 or (role == "planner" and self.cfg.reviewer is self.cfg.planner)
@@ -985,6 +1032,8 @@ class Supervisor:
                 pin = Requirement(ProfilePin(profile.backend, profile.model, profile.effort), "task_metadata")
             elif self.cfg.model or self.cfg.effort:
                 pin = Requirement(ProfilePin(model=self.cfg.model, effort=self.cfg.effort), "explicit")
+        if adaptive and (self.cfg.model or self.cfg.effort):
+            pin = Requirement(ProfilePin(model=self.cfg.model, effort=self.cfg.effort), "explicit")
         requirements = TaskRequirements(
             role=Requirement(context["subrole"], "task_metadata"),
             task_type=Requirement(planned.type, "task_metadata") if planned and planned.type else None,
@@ -998,7 +1047,7 @@ class Supervisor:
             budget_basis=Requirement("estimated", "inferred") if self.cfg.max_cost is not None else None,
             pin=pin,
             allowed_backends=Requirement(("claude",), "verified_environment")
-            if self.cfg.router == "rules" else None,
+            if self.cfg.router == "rules" or adaptive else None,
         )
 
         def quote(candidate, for_task):
@@ -1042,8 +1091,8 @@ class Supervisor:
         try:
             decision = self._shadow.observe(pool, planned, predictor, context, requirements=requirements,
                                             budget=state, reserves=reserves, estimates=estimates,
-                                            **({"environments": environments} if rules else {}))
-            if self.cfg.router == "shadow":
+                                            **({"environments": environments} if rules or adaptive else {}))
+            if self.cfg.router == "shadow" and not adaptive:
                 from .router import encode
                 encode(decision)  # retain the original shadow serialization failure boundary
             return decision

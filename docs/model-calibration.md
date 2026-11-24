@@ -3,8 +3,8 @@
 Calibration reads an explicit Schema v4 database through the Phase 4A execution
 evidence projection. It uses one read transaction before fitting any cohorts.
 The database is opened read-only and an older schema returns an error. The
-command writes a separate, new JSON artifact. Its policy and estimates have no
-runtime consumer in Orch.
+command writes a separate, new JSON artifact. Phase 4C can explicitly consume
+a qualifying backtest in adaptive shadow and offline policy replay.
 
 ## Run calibration or backtesting
 
@@ -182,7 +182,125 @@ validate the version and digest and then check the exact dimensions, scope,
 coverage, outcome target and `calibration_validated` state against its own
 admission policy. Phase 4B leaves every production decision unchanged.
 
-## Synthetic query and analysis timings
+## Phase 4C applicability and policy evaluation
+
+`orch routing validate` checks the Phase 4B artifact version and analysis
+hash, statistical methods, thresholds, Registry binding, and the counts and
+intervals that support an advisory comparison. It recomputes the Wilson and
+paired Hoeffding intervals and checks matched holdout forecasts against the
+recorded training rates and labels. For advisory use, the cutoff must be
+within 30 days of a decision and the holdout must already have ended.
+Moving aliases, ambiguous matches and incompatible effort, benchmark
+protocol or execution scope cause abstention.
+
+The supported cohort relaxation pools case identities within the same
+benchmark suite, evaluator revision and protocol. Case families remain the
+sample unit. Advisory ranking compares whole-cohort success, cost and latency.
+It requires both models to share the same fully labeled case families in each
+of training and holdout. A separate advisory relaxation applies between historical and
+current Orch code revisions. Both candidate cohorts must share a historical
+code revision. Applicability to a current shadow run checks Orch version,
+prompt protocol, CLI version, and execution settings. This is an explicit
+scope assumption and a blocker for live promotion.
+
+The artifact alone supports aggregate consistency checks. With an explicit
+`--source-db` containing the archived inputs, Orch can reproduce the
+analysis and compare the source fingerprint. That check establishes
+agreement with the supplied snapshot. A mismatch disables newly generated
+adaptive advice during offline replay. Trusted origin, the independence of
+unmeasured external processes and applicability to a new task require
+separate evidence.
+
+```bash
+orch routing validate --calibration ./backtest.json --registry ./catalog.json \
+  --source-db ./training-snapshot.db
+orch routing evaluate --db ./later-runs.db --source-db ./training-snapshot.db \
+  --calibration ./backtest.json --registry ./catalog.json \
+  --adaptive-protocol "$PROTOCOL_SHA256" --fixed claude:MODEL_ID:high \
+  --until 2026-12-15 --output ./policy-evaluation.json
+```
+
+Both commands use read-only Schema v4 inputs and leave the databases
+unmigrated. Evaluation requires an explicit database and writes a new,
+content-hashed JSON artifact. Use `--data-kind synthetic` for controlled
+fixtures. A synthetic calibration always keeps the result synthetic.
+
+Replay compares a fixed profile, four rules policies, four adaptive variants,
+and recorded adaptive shadow where available. Decisions must follow the
+calibration holdout. It groups results by recorded pool, topology, workspace,
+permissions, run settings and evaluation protocol. Every worker attempt in an
+attributable run must agree with the replayed choice and match actual observed
+identity and effort. The report counts repeated benchmark families once and
+excludes known earlier case families. Independent intervals require reproduced
+source evidence and benchmark-family identity.
+
+The evaluation reports directly observed outcomes separately from the
+policy-agreement subsets. Its metrics include verified-label coverage and
+success, retries, review completion, p50/p90/p95 wall time, cost coverage by
+accounting basis, abstention, fallback and recorded constraint violations.
+The population includes rules and shadow worker attempts and compatible worker
+routing decisions, including preflight abstentions that never created an
+attempt. Planner-only runs without a worker decision stay outside this scope.
+
+`observed_routing` reports the original decisions. `stratum_routing` uses
+the same units within each stratum. The recorded abstention rate uses decision
+rows as its denominator, and includes shadow advice that abstained while
+ordinary execution proceeded. Rejection codes are counted once per decision.
+Policy replay has a separate abstention rate over the decisions evaluated for
+that policy. Dispatch coverage counts distinct requests (run and task ID,
+with one run-level request for decisions lacking a task ID) and distinct runs.
+A linked attempt records dispatch. Subprocess evidence determines execution
+and completion, with separate counts for unknown status. `selected` counts
+explicitly recorded profile selections.
+
+Observed outcome metrics use distinct runs. Attemptless runs have missing worker
+verification and retry outcomes, and appear as `not_dispatched` in duration
+coverage. Recorded planner and other non-grader costs remain in run cost,
+with known amounts in incomplete runs reported separately by currency and
+accounting basis. Agreement metrics still require matching worker attempts and
+count at most one run per matched benchmark family.
+
+Label sensitivity bounds allow every unobserved result to be either outcome.
+Cost and latency regression bounds for unobserved choices remain unavailable.
+There are no logged selection propensities for unbiased off-policy
+evaluation. Matched results can still reflect selection bias, and an
+unobserved alternative gets no assigned outcome.
+
+Run `python tests/benchmark_adaptive.py` for generated advisory artifacts and
+later evaluation runs, or `python -m pytest -q tests/test_adaptive_router.py`
+for a deterministic fixture with agreement, abstention, archived source
+reproduction and a benchmark-family reuse check.
+
+### Synthetic adaptive overhead
+
+Python 3.13, local disposable SQLite, two candidates per decision. Times are
+p50 / p90 in milliseconds. The large fixture duplicates synthetic metadata
+across protocol IDs to measure scaling. The shadow timing covers observation,
+JSON encoding, and committing the decision and attempt. CLI startup, local
+attestation probes, and model execution are outside the timing. Offline replay
+includes file validation and SQLite reads, with source reproduction timed
+separately by the Phase 4B benchmark below. There were 11 samples per phase
+and nine per offline replay.
+
+| Operation | 2 cohorts, 24 runs, 92 KB | 256 cohorts, 480 runs, 11.5 MB |
+| --- | ---: | ---: |
+| Load and validate | 1.918 / 2.124 | 213.252 / 218.694 |
+| Match two candidates | 0.024 / 0.030 | 0.023 / 0.029 |
+| Rank two candidates | 0.016 / 0.021 | 0.014 / 0.023 |
+| Persist plain shadow | 0.057 / 0.073 | 0.036 / 0.077 |
+| Persist adaptive shadow | 0.039 / 0.056 | 0.038 / 0.044 |
+| Plain shadow observation through commit | 0.549 / 0.619 | 0.572 / 0.721 |
+| Adaptive shadow observation through commit | 0.740 / 0.814 | 0.702 / 0.748 |
+| Offline policy evaluation | 24.688 / 27.636 | 669.344 / 720.134 |
+
+Matching uses an in-memory index of the run's frozen model and protocol
+bindings. The artifact is validated once per run and scoring does not scan
+SQLite history. Profiling the original 256-cohort load identified repeated JSON
+Schema reference resolution and canonical fingerprint serialization as the main
+validation costs. Inlining four equivalent count constraints removes repeated
+reference resolution. The pre-audit 256-cohort load was 220.464 / 243.986 ms.
+
+## Synthetic calibration query and analysis timings
 
 Reproduce with `python tests/benchmark_calibration.py --runs 500 5000 --repeats 7`.
 The fixture keeps eight attempts per run, leaves one fifth of the runs without

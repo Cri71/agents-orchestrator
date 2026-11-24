@@ -19,6 +19,98 @@ returns JSON and opens the SQLite database read-only. Missing decisions exit 1 a
 file or database errors exit 2. `--registry` and `--ranking-policy` apply to
 `shadow` and `rules`. The bench CLI retains its current options.
 
+## Phase 4C adaptive shadow
+
+Adaptive shadow uses a frozen Phase 4B backtest to advise worker selection. It
+leaves actual dispatch, scheduling, retries, review and budget accounting under
+the existing execution path. Use `--adaptive-policy` to set the advisory
+objective. `--ranking-policy` still selects the Phase 3 policy and orders any
+explicitly requested rules fallback.
+
+```bash
+orch routing validate --calibration ./backtest.json --registry ./catalog.json \
+  --source-db ./archived-evidence.db
+
+# Use a digest from supported_protocols for the applicable benchmark suite.
+orch --db ./shadow.db run "Review the public API" --router shadow \
+  --calibration ./backtest.json --registry ./catalog.json \
+  --adaptive-protocol "$PROTOCOL_SHA256" --adaptive-policy performance \
+  --workspace shared --topology fanout --max-cost 10 --explore 0
+
+orch --db ./shadow.db routing show 37 --json
+orch routing promotion-status
+```
+
+Slot count, worker lineup, planner, reviewer and other options must match the
+applicable setup. This example is a run command and can invoke the configured
+models. The adaptive observer can run local authentication and version probes and
+read existing attestations. It makes no additional model calls.
+
+The adaptive observer consumes only candidates that satisfy existing eligibility,
+scoped account attestation and estimated budget admission, including the mandatory
+review reserve. It honors explicit model and effort pins. The supported advisory
+scope is first-party Claude workers with verified local access, explicit effort,
+an exact dated model ID and compatible observed version, a shared edit sandbox, fanout,
+zero exploration and a recorded budget. It matches the Registry snapshot,
+benchmark evaluation protocol, CLI version, task type, difficulty, size, and the
+recorded runtime and retry settings. A declared benchmark digest is an operator
+assertion of applicability for live shadow. Inspect the actual protocol when
+evaluating observed outcomes offline. Planner and reviewer recommendations stay on
+the existing shadow path.
+
+The observer pins the artifact analysis hash, source fingerprint, cutoff,
+advisory policy, applicable cohort projection, and approved profile pool in
+Schema v4. A run reads the calibration file once. Version 4 decisions retain
+the eligible candidates, evidence intervals and accounting bases, exact cohort
+IDs, relaxed dimensions, abstention reasons and the original rule ranking.
+`actual` reports requested and observed fields separately. Replay uses recorded
+inputs and remains compatible with versions 1–3. Keep the original artifact
+and archived evidence if you also need to reproduce the Phase 4B analysis.
+
+| Advisory policy | Priority order |
+| --- | --- |
+| Balanced | Verified success, cost, latency |
+| Performance | Verified success, latency, cost |
+| Cost | Cost, verified success, latency |
+| Latency | Latency, verified success, cost |
+
+At each available criterion the policy eliminates only candidates whose
+intervals are separated from the surviving frontier. Overlap proceeds to the
+next criterion and remaining ties use the canonical Registry identity and
+profile order. These are advisory decisions based on observational intervals,
+without a statistical superiority claim. Secondary criteria require comparable
+evidence for every survivor. Missing primary evidence, missing candidate
+cohorts or unvalidated pairs cause abstention. Verified success uses independent
+run labels. The cost criterion uses complete retry- and review-inclusive
+CLI-reported USD per verified success. Latency uses uncensored end-to-end run
+wall time and a finite median interval. Predicted acceptance cannot supply
+verified success evidence. Cost estimates and admission remain separate from
+provider billing guarantees.
+
+Fallback defaults to abstention. `--adaptive-fallback rules` explicitly permits
+a labelled rules recommendation from the same hard-admitted candidates.
+See [calibration and offline evaluation](model-calibration.md#phase-4c-applicability-and-policy-evaluation)
+for statistical checks and evidence limitations.
+
+### Live promotion gate
+
+`--router adaptive` is reserved and fails before opening a run database.
+Promotion requires a verified evaluator and runtime binding, frozen calibration
+reproduced against historical evidence, and prospective policy evaluation with
+independent labels, comparable task overlap, sufficient precision, preserved
+mandatory review, zero hard-constraint violations, and acceptable cost and
+latency bounds. Phase 4B artifacts support exploratory advice and do not
+attest these policy-level outcomes.
+
+A future promotion must bind the exact artifact and source fingerprints, policy
+version and thresholds, approved roles and profiles, evaluation hash, expiry
+and operator approval in a store inaccessible to worker agents. Operators
+must be able to revoke approval. Live dispatch must fail closed on absent,
+expired or revoked approval and use the existing rules revalidation and atomic
+reservation lifecycle. This release provides inspection of those blockers.
+Adaptive shadow checks hard eligibility and admission for its advice only. Live
+rules retains its existing dispatch-time revalidation.
+
 ## Snapshot storage
 
 Before probing CLI versions or invoking the planner, a shadow or rules run loads the selected
