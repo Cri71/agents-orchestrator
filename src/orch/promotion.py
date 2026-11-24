@@ -146,45 +146,49 @@ class _Ledger:
                  else "synthetic_evaluation_authorized")
         return {**status, "state": state, "approval": approval}
 
-    def approve(self, protocol, *, purpose, evaluation_hash=None, valid_seconds, now, authorization=None):
-        if (purpose not in PURPOSES or type(valid_seconds) is not int or not 0 < valid_seconds <= MAX_VALID_SECONDS
-                or now < protocol["registered_at"]):
+    def approve(self, protocol, *, purpose, evaluation_hash=None, valid_seconds, now=None, authorization=None):
+        if purpose not in PURPOSES or type(valid_seconds) is not int or not 0 < valid_seconds <= MAX_VALID_SECONDS:
             raise ValueError("invalid_rehearsal_approval")
         if (purpose == "synthetic_rehearsal" and (not sha256(evaluation_hash) or not sha256(authorization))
                 or purpose == "synthetic_evaluation_authorization"
                 and (evaluation_hash is not None or authorization is not None)):
             raise ValueError("invalid_approval_evidence_binding")
         spec = protocol["spec"]
-        record = {
-            "format_version": 1, "purpose": purpose, "approved_at": now, "expires_at": now + valid_seconds,
-            "operator": f"uid:{self.owner}", "protocol_sha256": protocol["protocol_sha256"],
-            "evaluation_sha256": evaluation_hash, "calibration_sha256": spec["calibration_sha256"],
-            "authorization_id": authorization,
-            "registry_sha256": spec["registry_sha256"], "adaptive_version": protocol["adaptive_version"],
-            "policy": spec["policy"], "roles": ["worker"], "profiles": spec["profiles"],
-            "runtime": spec["runtime"], "fallback": "abstain", "estimated_budget_usd": spec["estimated_budget_usd"],
-            "estimate_is_billing_cap": False, "deployment_authorized": False,
-        }
         identity = digest([purpose, protocol["protocol_sha256"], evaluation_hash])
-        record["promotion_id"] = identity
-        record["record_sha256"] = digest(record)
         with self._lock():
-            if authorization is not None and self.status(authorization, now=now)["state"] != "synthetic_evaluation_authorized":
-                raise ValueError("evaluation_authorization_no_longer_valid")
+            approved_at = time.time() if now is None else now
+            if approved_at < protocol["registered_at"]:
+                raise ValueError("invalid_rehearsal_approval")
+            if authorization is not None:
+                permit = self.status(authorization, now=approved_at)
+                if (permit["state"] != "synthetic_evaluation_authorized"
+                        or permit["approval"]["protocol_sha256"] != protocol["protocol_sha256"]):
+                    raise ValueError("evaluation_authorization_no_longer_valid")
+            record = {
+                "format_version": 1, "purpose": purpose, "approved_at": approved_at,
+                "expires_at": approved_at + valid_seconds,
+                "operator": f"uid:{self.owner}", "protocol_sha256": protocol["protocol_sha256"],
+                "evaluation_sha256": evaluation_hash, "calibration_sha256": spec["calibration_sha256"],
+                "authorization_id": authorization,
+                "registry_sha256": spec["registry_sha256"], "adaptive_version": protocol["adaptive_version"],
+                "policy": spec["policy"], "roles": ["worker"], "profiles": spec["profiles"],
+                "runtime": spec["runtime"], "fallback": "abstain", "estimated_budget_usd": spec["estimated_budget_usd"],
+                "estimate_is_billing_cap": False, "deployment_authorized": False, "promotion_id": identity,
+            }
+            record["record_sha256"] = digest(record)
             self._publish(identity + ".approval.json", record)
         return record
 
     def revoke(self, identity, reason, *, now=None):
         if not identifier(reason):
             raise ValueError("revocation_reason_code_required")
-        now = time.time() if now is None else now
         with self._lock():
             approval = self._approval(identity)
             if approval is None:
                 raise ValueError("promotion_missing")
-            if now < approval["approved_at"]:
-                raise ValueError("revocation_precedes_approval")
-            record = {"format_version": 1, "promotion_id": identity, "reason": reason, "revoked_at": now,
+            # A wall-clock rollback must never block a stop request.
+            revoked_at = time.time() if now is None else now
+            record = {"format_version": 1, "promotion_id": identity, "reason": reason, "revoked_at": revoked_at,
                       "operator": f"uid:{self.owner}"}
             record["record_sha256"] = digest(record)
             self._publish(identity + ".revocation.json", record)
@@ -196,7 +200,7 @@ def authorize(store, protocol, *, confirmed_protocol, budget, valid_seconds, now
     if confirmed_protocol != protocol["protocol_sha256"] or budget != protocol["spec"]["estimated_budget_usd"]:
         raise ValueError("protocol_or_budget_confirmation_mismatch")
     return store.approve(protocol, purpose="synthetic_evaluation_authorization",
-                         valid_seconds=valid_seconds, now=time.time() if now is None else now)
+                         valid_seconds=valid_seconds, now=now)
 
 
 def promote(store, protocol, evaluation, observations, *, calibration, registry, source,
@@ -222,5 +226,4 @@ def promote(store, protocol, evaluation, observations, *, calibration, registry,
     if evaluation["gates"]["status"] != "eligible_for_operator_review":
         raise ValueError("rehearsal_gates_not_satisfied")
     return store.approve(protocol, purpose="synthetic_rehearsal", evaluation_hash=confirmed_evaluation,
-                         valid_seconds=valid_seconds, now=time.time() if now is None else now,
-                         authorization=authorization)
+                         valid_seconds=valid_seconds, now=now, authorization=authorization)

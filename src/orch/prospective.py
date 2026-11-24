@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import time
 from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import asdict
+from decimal import Decimal
 from math import log, sqrt
 from pathlib import Path
 from statistics import fmean
+from tempfile import TemporaryDirectory
 
 from . import __version__
 from .adaptive import (
@@ -40,6 +44,7 @@ from .execution_facts import identifier, money
 from .profiles import AgentProfile
 from .router import VERSION as RULES_VERSION
 from .router import apply_adaptive, recommend
+from .store import Store
 
 FORMAT = 1
 METHOD = "paired-capped-hoeffding-bonferroni-v1"
@@ -58,6 +63,50 @@ RUNTIME_FIELDS = (
 )
 TIMINGS = ("worker_makespan_ms", "queue_wait_ms", "review_delay_ms")
 STATES = ("completed", "failed", "abstained", "cancelled", "timeout")
+COST_BASES = ("cli_reported", "actual_billed", "token_estimate", "api_list_estimate")
+GATE_STATES = ("rejected", "insufficient_evidence", "eligible_for_operator_review")
+
+
+@contextmanager
+def open_archive(path: Path):
+    """Use a private copy of a standalone snapshot, leaving its directory untouched."""
+    temporary_root = Path("/tmp")
+    info = temporary_root.lstat()
+    system_owner = 0 if os.geteuid() == 0 else Path("/").stat().st_uid
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != system_owner
+            or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+        raise ValueError("temporary_archive_storage_untrusted")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def check_sidecars():
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    os.stat(path.name + suffix, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError("standalone_calibration_archive_required")
+
+        check_sidecars()
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as source, TemporaryDirectory(
+            prefix="orch-prospective-archive-", dir=temporary_root
+        ) as private:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("standalone_calibration_archive_required")
+            snapshot = Path(private) / "snapshot.db"
+            with snapshot.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+            after = os.fstat(source.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            ):
+                raise ValueError("calibration_archive_changed_during_copy")
+            check_sidecars()
+            with closing(Store(snapshot, read_only=True)) as store:
+                yield store
+    finally:
+        os.close(directory)
 
 
 def read_json(path: Path) -> dict:
@@ -69,7 +118,13 @@ def read_json(path: Path) -> dict:
         raw = stream.read(MAX_ARTIFACT_BYTES + 1)
     if len(raw) > MAX_ARTIFACT_BYTES:
         raise ValueError("input_file_unsupported")
-    data = json.loads(raw)
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate_json_key")
+        return value
+
+    data = json.loads(raw, object_pairs_hook=unique_object)
     if not isinstance(data, dict):
         raise TypeError("object_required")
     return data
@@ -138,7 +193,7 @@ def _spec(spec):
     _number(runtime["run_budget_usd"], minimum=.000001)
     for key in ("estimated_budget_usd", "cost_bound_usd", "wall_bound_ms"):
         _number(spec[key], minimum=.000001)
-    if spec["cost_basis"] not in ("cli_reported", "actual_billed", "token_estimate", "api_list_estimate"):
+    if spec["cost_basis"] not in COST_BASES:
         raise ValueError("unsupported_cost_basis")
     thresholds = spec["thresholds"]
     _fields(thresholds, ("min_families", "confidence", "max_normalized_width", "coverage", "margins"),
@@ -229,13 +284,16 @@ def _audit_dispatch(receipt, arm, spec, models, frozen, adaptive_policy, start, 
     runtime = spec["runtime"]
     context = record["context"]
     reasons = set()
+    reservation = Decimal(0)
     if profile not in set(map(_profile, spec["profiles"])) or not all(
         candidate["profile"] in spec["profiles"] for candidate in candidates
     ):
         reasons.add("profile_outside_approved_pool")
     if (record["registry_hash"] != spec["registry_sha256"]
             or policy["ranking_registry_hash"] != spec["registry_sha256"]
+            or record["policy_hash"] != digest(policy)
             or record["router_version"] != (4 if arm == "adaptive" else RULES_VERSION)
+            or record["router_mode"] != ("shadow" if arm == "adaptive" else "rules")
             or recommend(candidates, policy)[0] != expected
             or record.get("recommendation") != expected
             or (record.get("selection") or {}).get("profile") != expected):
@@ -277,6 +335,8 @@ def _audit_dispatch(receipt, arm, spec, models, frozen, adaptive_policy, start, 
                 or fresh.candidate_reservation_usd != recorded["candidate_reservation_usd"]
                 or fresh.review_reservation_usd != recorded["review_reservation_usd"]):
             reasons.add("budget_admission_mismatch")
+        else:
+            reservation = money(fresh.candidate_reservation_usd)
     if arm == "adaptive":
         applied = policy.get("adaptive", {})
         if (applied.get("version") != VERSION or applied.get("name") != spec["policy"]
@@ -291,7 +351,7 @@ def _audit_dispatch(receipt, arm, spec, models, frozen, adaptive_policy, start, 
             reasons.add("adaptive_evidence_replay_mismatch")
     elif "adaptive" in policy or policy.get("ranking_policy", {}).get("name") != spec["baseline"]:
         reasons.add("rules_policy_binding_mismatch")
-    return reasons
+    return reasons, reservation
 
 
 def _observation(row, protocol, cases, models, frozen, adaptive_policy):
@@ -320,7 +380,7 @@ def _observation(row, protocol, cases, models, frozen, adaptive_policy):
     cost = row["cost"]
     _fields(cost, ("basis", "currency", "amount", "complete"), "invalid_cost_fields")
     amount = money(cost["amount"])
-    if not identifier(cost["basis"]) or cost["currency"] != "USD" or type(cost["complete"]) is not bool:
+    if cost["basis"] not in COST_BASES or cost["currency"] != "USD" or type(cost["complete"]) is not bool:
         raise ValueError("invalid_cost_basis_or_completeness")
     if ((cost["amount"] is not None or cost["complete"]) and amount is None
             or amount is not None and amount > 10**12):
@@ -335,9 +395,19 @@ def _observation(row, protocol, cases, models, frozen, adaptive_policy):
     if not isinstance(dispatches, list) or row["retries"] > max(0, len(dispatches) - 1):
         raise ValueError("invalid_worker_dispatches")
     reasons = set()
+    decisions = set()
+    reserved = Decimal(0)
     for dispatch in dispatches:
         _fields(dispatch, ("requested", "observed", "decision"), "invalid_dispatch_receipt")
-        reasons.update(_audit_dispatch(dispatch, row["arm"], spec, models, frozen, adaptive_policy, start, finish))
+        decision_hash = digest(dispatch["decision"])
+        if decision_hash in decisions:
+            raise ValueError("repeated_dispatch_receipt")
+        decisions.add(decision_hash)
+        violations, quote = _audit_dispatch(dispatch, row["arm"], spec, models, frozen, adaptive_policy, start, finish)
+        reasons.update(violations)
+        reserved += quote
+    if (estimated := money(row["estimated_spend_usd"])) is not None and estimated < reserved:
+        reasons.add("estimated_spend_below_worker_quotes")
     if row["verified_success"] is True and (
         not dispatches or row["deterministic_checks"] is not True or row["deliverable_intact"] is not True
         or row["severe_failure"] is True or row["state"] != "completed"
@@ -357,6 +427,7 @@ def _observation(row, protocol, cases, models, frozen, adaptive_policy):
 
 def _stats(rows, confidence):
     dispatched = [row for row in rows if row["dispatched"]]
+    timed = [row for row in dispatched if row["wall_ms"] is not None]
     labels = {key: binary([row[key] if row["dispatched"] else None for row in rows],
                           confidence, "case_family") for key in (
                               "verified_success", "severe_failure", "deterministic_checks", "deliverable_intact")}
@@ -381,8 +452,10 @@ def _stats(rows, confidence):
         "wall_ms": quantiles([row["wall_ms"] for row in rows if row["wall_ms"] is not None],
                              confidence, independent=False),
         "wall_missing_or_censored": sum(row["wall_ms"] is None for row in rows),
-        "timing": {key: quantiles([row["timing"][key] for row in dispatched if row["timing"][key] is not None],
+        "timing": {key: quantiles([row["timing"][key] for row in timed if row["timing"][key] is not None],
                                   confidence, independent=False) for key in TIMINGS},
+        "timing_missing_or_censored": {
+            key: len(rows) - sum(row["timing"][key] is not None for row in timed) for key in TIMINGS},
     }
 
 
@@ -421,10 +494,10 @@ def _gate(pairs, observed, spec):
             rejected.add("analysis_cost_bound_exceeded")
         if row["wall_ms"] is not None and row["wall_ms"] > wall_limit:
             rejected.add("analysis_wall_bound_exceeded")
-    spend = [row["estimated_spend_usd"] for row in observed]
+    spend = [money(row["estimated_spend_usd"]) for row in observed]
     if any(amount is None for amount in spend):
         insufficient.add("estimated_budget_coverage")
-    if sum(amount for amount in spend if amount is not None) > spec["estimated_budget_usd"]:
+    if sum(amount for amount in spend if amount is not None) > money(spec["estimated_budget_usd"]):
         rejected.add("estimated_evaluation_budget_exceeded")
     for arm in ARMS:
         sample = [row for row in observed if row["arm"] == arm]
@@ -528,9 +601,14 @@ def validate_evaluation(value):
               "observations_sha256", "adaptive_policy_sha256", "rules_policy_sha256", "independent_case_families",
               "cases", "results", "gates", "software_version", "created_at", "evaluation_sha256")
     _fields(value, fields, "invalid_evaluation")
+    gates = value["gates"]
+    _fields(gates, ("status", "rejected", "insufficient", "comparisons", "familywise_confidence",
+                    "method", "deployment_eligible", "deployment_reason"), "invalid_evaluation_gates")
+    _fields(value["results"], ARMS, "invalid_evaluation_arms")
     if (type(value["format_version"]) is not int or (value["format_version"], value["kind"], value["evidence_kind"]) != (
          FORMAT, "prospective_evaluation", "synthetic")
-            or value["gates"].get("deployment_eligible") is not False
+            or gates["deployment_eligible"] is not False or gates["deployment_reason"] != "synthetic_evidence"
+            or gates["status"] not in GATE_STATES or gates["method"] != METHOD
             or value["evaluation_sha256"] != digest({k: v for k, v in value.items() if k != "evaluation_sha256"})):
         raise ValueError("evaluation_integrity_failed")
     return value

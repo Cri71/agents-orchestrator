@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 with ledger() as records:
                     refusal["promotion_state"] = records.status(args.promotion)["state"]
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 refusal["promotion_state"] = "unavailable_or_invalid"
         print(json.dumps(refusal), file=sys.stderr)
         return 2
@@ -764,8 +764,6 @@ def cmd_adaptive_analysis(args: argparse.Namespace) -> int:
 
 
 def cmd_prospective(args: argparse.Namespace) -> int:
-    from contextlib import closing
-
     from . import promotion, prospective, registry
     from .execution_facts import identifier
 
@@ -794,7 +792,7 @@ def cmd_prospective(args: argparse.Namespace) -> int:
             if command == "promote" and not args.rehearsal:
                 raise ValueError("production_evidence_unavailable")
             catalog = registry.load(args.registry)
-            with closing(Store(args.source_db, read_only=True)) as source:
+            with prospective.open_archive(args.source_db) as source:
                 bindings = {"calibration": args.calibration, "registry": catalog, "source": source}
                 if command == "freeze":
                     value = prospective.freeze(prospective.read_json(args.spec), **bindings)

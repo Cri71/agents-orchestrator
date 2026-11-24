@@ -63,11 +63,15 @@ delay. The initial implementation uses two arms.
 Supply synthetic receipts matching the registered schedule, including the
 recorded routing decision for each worker dispatch. Orch recomputes the
 adaptive recommendation against the frozen calibration, replays the rules
-policy, and checks recorded profile and effort, pins, eligibility and
-attestation evidence, budget admission and review reserve. These checks
+policy, and checks the recorded mode and policy hash, profile and effort,
+pins, eligibility and attestation evidence, budget admission and review
+reserve. Duplicate dispatch receipts are refused. A run's estimated spend
+must cover all reproduced worker admission quotes. These checks
 validate the supplied evidence structure and consistency. They do not
 authenticate a claim about a real execution or account. The archived
-calibration data are read without migration.
+calibration input must be a standalone, closed SQLite snapshot without
+WAL, SHM or rollback-journal sidecars. Orch reads a private copy to keep
+SQLite side effects out of the source directory.
 
 ```bash
 orch routing prospective evaluate --protocol protocol.json \
@@ -83,7 +87,8 @@ label or worker duration. Recorded planning cost can still contribute to run
 cost. Unknown or mixed-basis charges reduce completeness. Cost per verified
 success is whole-run cost divided by independently verified successes. Missing
 labels or costs prevent a complete ratio. Timeouts and cancellations are
-censored and cannot satisfy latency coverage.
+censored and contribute to missing-duration coverage for the wall and
+auxiliary timing summaries.
 
 The gate estimates paired mean loss in verified success, paired increases in
 severe errors, complete run costs and wall time, and the difference in cost per
@@ -137,7 +142,9 @@ Files are checked for trusted ownership, regular-file type, unsafe write
 permissions and hard links. Record publication uses a lock, atomic rename
 and file and directory synchronization. Revocation and approval serialization
 prevent a revoked authorization from publishing a new approval during
-assessment reproduction. Status reads both protected records on each lookup.
+assessment reproduction. The final authorization and expiration check uses
+the time after acquiring the write lock. Revocation still records a stop if
+the wall clock moves backward. Status reads both protected records on each lookup.
 The stable ID prevents reopening a revoked artifact under the same identity.
 There is no cached authority. Synthetic exercise approval expires after the
 declared period, with a hard maximum of one day.
@@ -167,9 +174,9 @@ These timings do not measure live adaptive dispatch.
 
 | Operation | 8 families, 16 runs | 64 families, 128 runs |
 | --- | ---: | ---: |
-| Assessment validation and reproduction | 51.698 / 59.800 | 86.032 / 93.444 |
-| Approval status lookup | 0.035 / 0.038 | 0.036 / 0.047 |
-| Revoked status lookup | 0.045 / 0.054 | 0.046 / 0.049 |
-| Rank two candidates | 0.014 / 0.015 | 0.014 / 0.016 |
-| Single admission with a reviewer reserve | 0.003 / 0.004 | 0.003 / 0.004 |
-| Persist a decision and linked attempt | 0.054 / 0.073 | 0.051 / 0.070 |
+| Assessment validation and reproduction | 56.126 / 63.559 | 103.606 / 107.142 |
+| Approval status lookup | 0.035 / 0.041 | 0.035 / 0.040 |
+| Revoked status lookup | 0.045 / 0.047 | 0.045 / 0.089 |
+| Rank two candidates | 0.015 / 0.018 | 0.014 / 0.017 |
+| Single admission with a reviewer reserve | 0.003 / 0.003 | 0.003 / 0.004 |
+| Persist a decision and linked attempt | 0.051 / 0.058 | 0.052 / 0.063 |

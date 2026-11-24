@@ -1,5 +1,6 @@
 import json
-from contextlib import closing
+import sqlite3
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 
@@ -7,9 +8,16 @@ import pytest
 from test_adaptive_router import CLI, END, A, B, observe, routing_config, write_artifact
 
 from orch.calibration import digest
-from orch.prospective import evaluate, freeze, validate_protocol
+from orch.prospective import (
+    evaluate,
+    freeze,
+    open_archive,
+    read_json,
+    seal,
+    validate_evaluation,
+    validate_protocol,
+)
 from orch.router import ShadowRouter
-from orch.store import Store
 
 
 @pytest.fixture(scope="module")
@@ -43,14 +51,14 @@ def spec_for(package, cases=64):
 
 def freeze_trial(package, spec=None):
     registry, _, db, calibration, _ = package
-    with closing(Store(db, read_only=True)) as source:
+    with open_archive(db) as source:
         return freeze(spec if spec is not None else spec_for(package), calibration=calibration,
                       registry=registry, source=source, now=END + 30)
 
 
 def run_trial(package, protocol, observations, *, now=END + 1000):
     registry, _, db, calibration, _ = package
-    with closing(Store(db, read_only=True)) as source:
+    with open_archive(db) as source:
         return evaluate(protocol, observations, calibration=calibration, registry=registry, source=source, now=now)
 
 
@@ -139,7 +147,10 @@ def test_missing_labels_censored_time_and_partial_cost_are_not_imputed(evidence_
     abstained = result["results"][sample[0]["arm"]]
     assert abstained["verified_success"]["labeled"] == abstained["worker_dispatched"] == abstained["wall_ms"]["n"] == 0
     assert abstained["cost"]["known_usd_by_basis"] == {"cli_reported": "0.12"}
-    assert result["results"][sample[1]["arm"]]["wall_missing_or_censored"] == 1
+    censored = result["results"][sample[1]["arm"]]
+    assert censored["wall_missing_or_censored"] == 1
+    assert censored["timing"]["worker_makespan_ms"]["n"] == 0
+    assert censored["timing_missing_or_censored"]["worker_makespan_ms"] == 1
 
 
 def test_dispatch_receipt_rejects_identity_budget_and_unauthorized_fallback(evidence_package, trial):
@@ -154,6 +165,34 @@ def test_dispatch_receipt_rejects_identity_budget_and_unauthorized_fallback(evid
     assert result["gates"]["status"] == "rejected"
     assert set(result["gates"]["rejected"]) >= {
         "observed_identity_mismatch", "budget_admission_mismatch", "unauthorized_fallback"}
+
+
+def test_receipts_cannot_substitute_shadow_for_rules_or_understate_quotes(evidence_package, trial):
+    protocol, observations = trial
+    data = deepcopy(observations["runs"][:2])
+    rule = next(row for row in data if row["arm"] == "rules")
+    receipt, = rule["worker_dispatches"]
+    receipt["decision"]["router_mode"] = "shadow"
+    rule["estimated_spend_usd"] = 0
+    result = run_trial(evidence_package, protocol, {**observations, "runs": data})
+    assert set(result["gates"]["rejected"]) >= {"recorded_selection_mismatch", "estimated_spend_below_worker_quotes"}
+
+    rule["worker_dispatches"].append(receipt)
+    rule["retries"] = 1
+    with pytest.raises(ValueError, match="repeated_dispatch_receipt"):
+        run_trial(evidence_package, protocol, {**observations, "runs": data})
+
+
+def test_json_and_rehashed_artifacts_cannot_claim_conflicting_evidence(evidence_package, trial, tmp_path):
+    ambiguity = tmp_path / "duplicate.json"
+    ambiguity.write_text('{"gates":{"status":"rejected","status":"eligible_for_operator_review"}}')
+    with pytest.raises(ValueError, match="duplicate_json_key"):
+        read_json(ambiguity)
+    result = run_trial(evidence_package, *trial)
+    result.pop("evaluation_sha256")
+    result["gates"].update(status="production_approved", deployment_reason="real")
+    with pytest.raises(ValueError, match="evaluation_integrity_failed"):
+        validate_evaluation(seal(result))
 
 
 @pytest.mark.parametrize(("field", "value", "reason"), [
@@ -210,7 +249,7 @@ def promote_trial(records, package, protocol, evaluation, observations, authoriz
     from orch.promotion import promote
 
     registry, _, db, calibration, _ = package
-    with closing(Store(db, read_only=True)) as source:
+    with open_archive(db) as source:
         return promote(records, protocol, evaluation, observations, calibration=calibration,
                        registry=registry, source=source, confirmed_evaluation=evaluation["evaluation_sha256"],
                        authorization=authorization, valid_seconds=90, now=END + 1100)
@@ -277,6 +316,43 @@ def test_revocation_between_reproduction_and_publication(evidence_package, trial
     assert len(list(directory.glob("*.approval.json"))) == 1
 
 
+def test_authorization_expiry_is_checked_after_waiting_for_lock(evidence_package, trial, operator, monkeypatch):
+    from types import SimpleNamespace
+
+    from orch import promotion
+
+    protocol, observations = trial
+    records, directory = operator
+    permit = permit_for(records, protocol)
+    report = run_trial(evidence_package, protocol, observations)
+    clock = SimpleNamespace(value=END + 1050)
+    monkeypatch.setattr(promotion, "time", SimpleNamespace(time=lambda: clock.value))
+    lock = records._lock
+
+    @contextmanager
+    def queued():
+        clock.value = permit["expires_at"]
+        with lock():
+            yield
+
+    monkeypatch.setattr(records, "_lock", queued)
+    registry, _, db, calibration, _ = evidence_package
+    with open_archive(db) as source, pytest.raises(ValueError, match="no_longer_valid"):
+        promotion.promote(records, protocol, report, observations, calibration=calibration,
+                          registry=registry, source=source, confirmed_evaluation=report["evaluation_sha256"],
+                          authorization=permit["promotion_id"], valid_seconds=90)
+    assert len(list(directory.glob("*.approval.json"))) == 1
+
+
+def test_revoke_still_stops_after_wall_clock_rollback(trial, operator):
+    protocol, _ = trial
+    records, _ = operator
+    permit = permit_for(records, protocol)
+    now = permit["approved_at"] - 5
+    records.revoke(permit["promotion_id"], "clock_rolled_back", now=now)
+    assert records.status(permit["promotion_id"], now=now)["state"] == "revoked"
+
+
 def test_operator_ledger_rejects_links_and_writable_paths(trial, operator):
     import os
 
@@ -335,6 +411,7 @@ def test_prospective_cli_freezes_and_reproduces_using_read_only_archive(evidence
 
     _, registry, source, calibration, _ = evidence_package
     before = source.read_bytes()
+    files_before = sorted(source.parent.iterdir())
     raw, protocol, results, inputs = [tmp_path / name for name in ("spec", "protocol", "evaluation", "inputs")]
     raw.write_text(json.dumps(spec_for(evidence_package, cases=2)))
     flags = ["--calibration", str(calibration), "--registry", str(registry), "--source-db", str(source)]
@@ -348,10 +425,41 @@ def test_prospective_cli_freezes_and_reproduces_using_read_only_archive(evidence
                  str(inputs), "--output", str(results), *flags]) == 0
     assert json.loads(capsys.readouterr().out)["gates"]["status"] == "insufficient_evidence"
     assert source.read_bytes() == before
+    assert sorted(source.parent.iterdir()) == files_before
     assert main(["routing", "promote", "--protocol", str(protocol), "--evaluation", str(results),
                  "--observations", str(inputs), "--authorization", "0" * 64,
                  "--confirm-evaluation", "0" * 64, "--valid-seconds", "300", *flags]) == 2
     assert json.loads(capsys.readouterr().err)["reason"] == "production_evidence_unavailable"
+
+
+def test_active_wal_is_refused_without_touching_source(tmp_path):
+    source = tmp_path / "archive.db"
+    with closing(sqlite3.connect(source)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE fixture (id INTEGER)")
+        writer.commit()
+        snapshot = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+        assert "archive.db-wal" in snapshot
+        with pytest.raises(ValueError, match="standalone_calibration_archive_required"), open_archive(source):
+            pytest.fail("live archive unexpectedly opened")
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == snapshot
+
+
+def test_archive_mutation_during_copy_is_detected(evidence_package, tmp_path, monkeypatch):
+    from orch import prospective
+
+    path = tmp_path / "archive.db"
+    path.write_bytes(evidence_package[2].read_bytes())
+    copy = prospective.shutil.copyfileobj
+
+    def racing_copy(reader, destination):
+        copy(reader, destination)
+        with path.open("ab") as changed:
+            changed.write(b"fixture mutation")
+
+    monkeypatch.setattr(prospective.shutil, "copyfileobj", racing_copy)
+    with pytest.raises(ValueError, match="calibration_archive_changed_during_copy"), open_archive(path):
+        pytest.fail("changed archive unexpectedly opened")
 
 
 def test_cli_rehearsal_and_revoked_record_cannot_open_live_run(evidence_package, trial, operator,
