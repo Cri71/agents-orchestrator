@@ -15,6 +15,7 @@ from .adaptive import (
     LIVE_BLOCKERS,
     MAX_ARTIFACT_BYTES,
     ORDERS,
+    RUN_POLICY,
     FrozenEvidence,
     _freeze_validated,
     artifact_time,
@@ -66,6 +67,8 @@ def inspect(path: Path, registry, *, source=None) -> dict:
     frozen = _freeze_validated(artifact, registry)
     provenance = (source_check(artifact, source)[0] if source is not None else
                   {"verified": False, "reason": "historical_snapshot_not_supplied"})
+    if source is not None and not provenance["verified"]:
+        frozen = FrozenEvidence("artifact_invalid", "historical_source_mismatch")
     meta = metadata(frozen)
     supported = {key for _, keys in frozen.bindings for key in keys}
     return {
@@ -161,6 +164,9 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
         raise ValueError("evaluation deadline must follow the calibration holdout deadline")
     source_result, source_links = (source_check(artifact, source) if source is not None else
                                    ({"verified": False, "reason": "historical_snapshot_not_supplied"}, []))
+    if source is not None and not source_result["verified"]:
+        frozen = FrozenEvidence("artifact_invalid", "historical_source_mismatch")
+        meta = {**meta, **metadata(frozen)}
     effective_kind = "synthetic" if "synthetic" in (data_kind, artifact["evidence_kind"]) else "historical"
     store.conn.execute("BEGIN")
     try:
@@ -205,7 +211,7 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
                 "invocation_kind": "rules_verified_claude", "router": "rules",
                 **{key: obs.dimensions[key] for key in ("orch_version", "execution_protocol",
                                                       "stall_timeout_seconds", "mode")},
-                "run_policy": {**run["run_policy"],
+                "run_policy": {**{key: run["run_policy"][key] for key in RUN_POLICY},
                                "ranking_policy": run["run_policy"]["ranking_policy"] or "balanced"},
             }
         if record["context"].get("evaluated_at", -1) < end:
@@ -275,6 +281,7 @@ def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed:
         }
     return {
         "format_version": 1, "evidence_kind": effective_kind, "calibration_hash": meta.get("analysis_sha256"),
+        "calibration_status": {"status": meta["status"], "reason": meta["reason"]},
         "registry_hash": registry.content_hash, "policy_versions": {"adaptive": 1, "rules": 3},
         "window": {"since": end, "until": until}, "declared_protocol": protocol, "fixed_profile": asdict(fixed),
         "source_check": source_result, "exclusions": dict(exclusions), "strata": results,

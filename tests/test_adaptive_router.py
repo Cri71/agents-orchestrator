@@ -3,13 +3,15 @@ import time
 from dataclasses import asdict, replace
 
 import pytest
+from test_live_routing import fake_agents
 from test_model_evidence import facts, make_task
 from test_shadow_router import catalog
 
-from orch import __version__, live_routing, registry, supervisor
+from orch import __version__, adaptive, live_routing, registry, supervisor
 from orch.adaptive import load_frozen, run_policy
 from orch.adaptive_evaluation import evaluate, inspect
 from orch.admission import BudgetState, CostEvidence, RequiredReserves
+from orch.agents import AgentResult
 from orch.calibration import digest
 from orch.calibration_artifact import build, save
 from orch.cli import main
@@ -85,7 +87,7 @@ def append_benchmark(store, snapshot, cfg, bench, start, phase, case, profile, p
     return run
 
 
-def write_artifact(directory, *, count=64, name="calibration.json"):
+def write_artifact(directory, *, count=64, case_offset=0, name="calibration.json"):
     snapshot = model_registry()
     catalog_path = directory / "registry.json"
     catalog_path.write_text(snapshot.payload)
@@ -100,7 +102,7 @@ def write_artifact(directory, *, count=64, name="calibration.json"):
                 for offset, profile in enumerate((A, B)):
                     proportion = 5 if profile == A else 7
                     append_benchmark(store, snapshot, cfg, bench, time_start + case * 40 + offset * 15,
-                                     phase, case, profile, case % 8 < proportion)
+                                     phase, case + offset * case_offset, profile, case % 8 < proportion)
         artifact = build(store, EvidenceFilters(role="worker"), cutoff=CUTOFF, until=END,
                          benchmark_pool=True, data_kind="synthetic")
     finally:
@@ -140,7 +142,7 @@ def context(cfg, now=END + 100):
 
 
 def observe(package, name="balanced", *, fixed=None, cap=10, spend=0, review=False,
-            stale=False, fallback="abstain", changed_context=None, artifact_override=None, router=None):
+            stale=False, reserved=0, fallback="abstain", changed_context=None, artifact_override=None, router=None):
     snapshot, catalog_path, _, artifact, protocol = package
     cfg = routing_config(catalog_path, ranking_policy=None,
                          calibration_path=artifact_override or artifact,
@@ -159,7 +161,7 @@ def observe(package, name="balanced", *, fixed=None, cap=10, spend=0, review=Fal
     return router.observe(
         (A, B), None, None, ctx, requirements=req,
         environments=environment(snapshot, ctx["evaluated_at"], ctx["evaluated_at"] if stale else None),
-        estimates=quotes, budget=BudgetState(cap, spend, 0),
+        estimates=quotes, budget=BudgetState(cap, spend, reserved),
         reserves=RequiredReserves("required", (quotes[A],)) if review else RequiredReserves(),
     )
 
@@ -203,6 +205,9 @@ def test_explicit_fallback_retains_hard_gates(package, tmp_path):
     blocked = observe(package, artifact_override=missing, fallback="rules", spend=9.5, review=True)
     assert blocked["recommendation"] is None
     assert blocked["adaptive_ranking"]["fallback"] is None
+    reserved = observe(package, artifact_override=missing, fallback="rules", spend=7.5, reserved=1, review=True)
+    assert reserved["recommendation"] is None
+    assert all(c["budget_admission"]["status"] == "rejected" for c in reserved["candidates"])
 
 
 def test_historical_source_validation_and_manipulated_readiness(package, tmp_path):
@@ -227,6 +232,105 @@ def test_historical_source_validation_and_manipulated_readiness(package, tmp_pat
     tampered.write_text(json.dumps(artifact))
     assert load_frozen(tampered, snapshot).status == "artifact_invalid"
     assert load_frozen(path, catalog()).status == "insufficient_evidence"
+
+
+def rehashed(path, destination, edit):
+    artifact = json.loads(path.read_text())
+    edit(artifact)
+    artifact["analysis_sha256"] = digest({key: value for key, value in artifact.items()
+                                          if key not in ("created_at", "analysis_sha256")})
+    save(destination, artifact)
+
+
+def test_malformed_profile_inside_valid_artifact_abstains(package, tmp_path):
+    def edit(artifact):
+        cohorts = artifact["analysis"]["cohorts"]
+        _, item = cohorts.popitem()
+        item["dimensions"]["run_policy"]["reviewer_profile"] = []
+        cohorts[digest(item["dimensions"])] = item
+
+    invalid = tmp_path / "malformed.json"
+    rehashed(package[3], invalid, edit)
+    decision = observe(package, artifact_override=invalid)
+    assert decision["recommendation"] is None
+    assert decision["adaptive_ranking"]["fallback"] is None
+
+
+def test_partially_overlapping_cohorts_cannot_rank_whole_cohort_scores(tmp_path):
+    package = write_artifact(tmp_path, count=96, case_offset=8)
+    artifact = json.loads(package[3].read_text())
+    pair, = artifact["analysis"]["comparisons"]
+    assert pair["comparison_eligible"] and pair["evaluation"]["eligible_overlap"]
+    assert pair["training"]["case_overlap"] < 1
+    assert all(c["readiness"] == "calibration_validated" for c in artifact["analysis"]["cohorts"].values())
+    assert observe(package)["recommendation"] is None
+
+
+def test_family_disjoint_holdout_and_changed_alias_cannot_be_made_ready(package, tmp_path):
+    def edit(artifact):
+        pair, = artifact["analysis"]["comparisons"]
+        pair["evaluation"]["labeled_matched_cases"] = 0
+        assert all(c["readiness"] == "calibration_validated" for c in artifact["analysis"]["cohorts"].values())
+
+    invalid = tmp_path / "disjoint.json"
+    rehashed(package[3], invalid, edit)
+    assert observe(package, artifact_override=invalid)["recommendation"] is None
+
+    snapshot, _, _, path, _ = package
+    changed = snapshot.as_dict()
+    model = next(model for model in changed["models"] if model["model_id"] == A.model)
+    model["model_id"] = "claude-fixture-a-20260201"
+    assert load_frozen(path, registry.parse(changed)).status == "insufficient_evidence"
+
+
+def test_moving_alias_cannot_use_a_previously_reported_version(package, tmp_path):
+    snapshot, _, _, original, _ = package
+    data = snapshot.as_dict()
+    changed = next(model for model in data["models"] if model["model_id"] == A.model)
+    alias, version = "claude-fixture-latest", "fixed-build"
+    changed.update(model_id=alias, version=version)
+    changed["evidence"]["/version"] = changed["evidence"]["/model_id"]
+    registry_with_alias = registry.parse(data)
+
+    def edit(artifact):
+        cohorts = artifact["analysis"]["cohorts"]
+        for key, item in list(cohorts.items()):
+            for phase in ("training", "evaluation"):
+                summary = item[phase]
+                summary["registry_snapshot_attempt_counts"] = {registry_with_alias.content_hash: summary["attempts"]}
+            if item["dimensions"]["requested_model"] != A.model:
+                continue
+            item["dimensions"].update(requested_model=alias, observed_model=alias,
+                                      observed_version=version, version_basis="reported_version")
+            new_key = digest(item["dimensions"])
+            cohorts[new_key] = cohorts.pop(key)
+            pair, = artifact["analysis"]["comparisons"]
+            for side in ("left_cohort", "right_cohort"):
+                if pair[side] == key:
+                    pair[side] = new_key
+
+    changed_artifact = tmp_path / "moving-alias.json"
+    rehashed(original, changed_artifact, edit)
+    assert load_frozen(changed_artifact, registry_with_alias).status == "insufficient_evidence"
+
+
+def test_offline_replay_matches_legacy_rules_decision_without_adaptive_scope(package, tmp_path):
+    snapshot, catalog_path, _, path, protocol = package
+    cfg = routing_config(catalog_path)
+    rules = ShadowRouter(snapshot, replace(cfg, router="rules"))
+    decision = observe(package, router=rules, changed_context=lambda c: c.pop("adaptive_scope"))
+    assert decision["router_version"] == 3 and decision["router_mode"] == "rules"
+    store = Store(tmp_path / "rules-replay.db")
+    try:
+        bench = store.create_bench(suite="synthetic", orch_commit="fixture-revision",
+                                   created_at=END, prompts_hash="fixture-rubric")
+        append_benchmark(store, snapshot, cfg, bench, END + 100, "new", 0, B, True, decision=decision)
+        result = evaluate(store, path, snapshot, protocol=protocol, until=END + 1000, fixed=A,
+                          data_kind="synthetic")
+        policies, = result["strata"].values()
+        assert policies["adaptive:balanced"]["observed_agreement"]["runs"] == 1
+    finally:
+        store.close()
 
 
 def test_observational_evaluation_does_not_assign_unselected_outcomes(package, tmp_path):
@@ -260,6 +364,14 @@ def test_observational_evaluation_does_not_assign_unselected_outcomes(package, t
         assert saved["exclusions"]["previously_seen_benchmark_family"] == 1
         assert saved["stratum_definitions"].keys() == saved["strata"].keys()
         assert saved["causal_effect_estimate"] is None and not saved["live_enabled"]
+        wrong_source = inspect(path, snapshot, source=store)
+        assert wrong_source["status"] == "artifact_invalid"
+        assert not wrong_source["supported_cohort_ids"]
+        mismatch = evaluate(store, path, snapshot, protocol=protocol, until=END + 1000,
+                            fixed=A, data_kind="synthetic", source=store)
+        assert mismatch["calibration_status"]["reason"] == "historical_source_mismatch"
+        policies, = mismatch["strata"].values()
+        assert policies["adaptive:balanced"]["abstention_rate"] == 1
     finally:
         source.close()
         store.close()
@@ -290,10 +402,10 @@ async def test_shadow_uses_frozen_artifact_and_actual_worker_is_unchanged(packag
     _, catalog_path, _, path, protocol = package
     replaceable = tmp_path / "replaceable.json"
     replaceable.write_bytes(path.read_bytes())
-    adaptive = replace(cfg, agents=2, profiles=[A, B], profiles_explicit=True,
-                       review=False, max_cost=10, workspace="shared", router="shadow", planner=A,
-                       reviewer=A, explore=0, registry_path=catalog_path,
-                       calibration_path=replaceable, adaptive_protocol=protocol)
+    shadow = replace(cfg, agents=2, profiles=[A, B], profiles_explicit=True,
+                     review=False, max_cost=10, workspace="shared", router="shadow", planner=A,
+                     reviewer=A, explore=0, registry_path=catalog_path,
+                     calibration_path=replaceable, adaptive_protocol=protocol)
     initial = json.loads(path.read_text())["analysis_sha256"]
     monkeypatch.setattr(live_routing, "invocation",
                         lambda cfg: live_routing.Invocation(cfg.claude_bin, {}, CLI, "synthetic"))
@@ -306,27 +418,71 @@ async def test_shadow_uses_frozen_artifact_and_actual_worker_is_unchanged(packag
         "type": "code", "difficulty": "easy", "size": "s",
     }]}))
     original = supervisor.run_agent
+    read_artifact = adaptive.load
+    reads = []
+
+    def counted(path, **options):
+        reads.append(path)
+        return read_artifact(path, **options)
 
     async def swapping(*args, **kwargs):
         replaceable.write_text("{}")
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(supervisor, "run_agent", swapping)
-    run = await supervisor.Supervisor(adaptive, store, log=lambda _: None).run("synthetic")
+    monkeypatch.setattr(adaptive, "load", counted)
+    run = await supervisor.Supervisor(shadow, store, log=lambda _: None).run("synthetic")
     worker, = (a for a in store.attempts(run) if a["role"] == "worker")
     assert worker["model"] == A.model
     decision = store.routing_decision(worker["routing_decision_id"])
     assert decision["recommendation"] == asdict(B)
     assert decision["actual"]["model"] == A.model
     assert decision["policy"]["adaptive"]["artifact"]["analysis_sha256"] == initial
+    assert recommend(decision["candidates"], decision["policy"]) == (decision["recommendation"], decision["reason"])
+    assert reads == [replaceable]
 
 
-def test_live_adaptive_rejects_before_opening_a_database(tmp_path, capsys):
+@pytest.mark.parametrize("mode", ["off", "shadow", "adaptive_shadow"])
+async def test_shadow_retry_dispatch_is_invariant(cfg, store, monkeypatch, mode):
+    cfg = replace(cfg, profiles=[A, B], agents=2, router="off" if mode == "off" else "shadow",
+                  adaptive_policy="balanced" if mode == "adaptive_shadow" else None,
+                  profiles_explicit=True, review=False, explore=0, workspace="shared")
+    calls = []
+
+    async def worker(profile, prompt):
+        calls.append(profile)
+        return AgentResult(status="failed" if len(calls) == 1 else "ok",
+                           model_resolved=profile.model, cost_usd=.25)
+
+    fake_agents(monkeypatch, worker=worker)
+    run = await supervisor.Supervisor(cfg, store).run("fixture")
+    workers = [row for row in store.attempts(run) if row["role"] == "worker"]
+    assert calls == [A, B]
+    assert [row["status"] for row in workers] == ["failed", "ok"]
+    if mode == "adaptive_shadow":
+        for attempt in workers:
+            decision = store.routing_decision(attempt["routing_decision_id"])
+            assert decision["reason"] == "no_calibration_artifact"
+            assert decision["actual"]["attempt_id"] == attempt["id"]
+            assert decision["adaptive_ranking"]["fallback"] is None
+
+
+@pytest.mark.parametrize("with_artifact", [False, True])
+def test_live_adaptive_rejects_before_opening_a_database(tmp_path, capsys, package, with_artifact):
     database = tmp_path / "never.db"
-    assert main(["--db", str(database), "run", "--router", "adaptive", "fixture"]) == 2
+    flags = ["--calibration", str(package[3])] if with_artifact else []
+    assert main(["--db", str(database), "run", "--router", "adaptive", *flags, "fixture"]) == 2
     assert json.loads(capsys.readouterr().err)["reason"] == "adaptive_live_unavailable"
     assert not database.exists()
     with pytest.raises(ValueError, match="adaptive_live_unavailable"):
         Config(router="adaptive")
     assert main(["routing", "promotion-status"]) == 0
     assert json.loads(capsys.readouterr().out)["promotion_supported"] is False
+
+
+async def test_mutated_live_mode_cannot_reach_run_creation(cfg, store):
+    engine = supervisor.Supervisor(cfg, store)
+    cfg.router = "adaptive"
+    with pytest.raises(ValueError, match="adaptive_live_unavailable"):
+        await engine.run("fixture")
+    assert not store.runs()

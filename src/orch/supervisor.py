@@ -141,6 +141,8 @@ class Supervisor:
 
     # main entry
     async def run(self, goal: str) -> int:
+        if self.cfg.router == "adaptive":
+            raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         self.goal = goal
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
@@ -1090,7 +1092,7 @@ class Supervisor:
             decision = self._shadow.observe(pool, planned, predictor, context, requirements=requirements,
                                             budget=state, reserves=reserves, estimates=estimates,
                                             **({"environments": environments} if rules or adaptive else {}))
-            if self.cfg.router == "shadow":
+            if self.cfg.router == "shadow" and not adaptive:
                 from .router import encode
                 encode(decision)  # retain the original shadow serialization failure boundary
             return decision

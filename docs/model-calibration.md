@@ -190,12 +190,14 @@ intervals that support an advisory comparison. It recomputes the Wilson and
 paired Hoeffding intervals and checks matched holdout forecasts against the
 recorded training rates and labels. For advisory use, the cutoff must be
 within 30 days of a decision and the holdout must already have ended.
-Unversioned aliases, ambiguous matches and incompatible effort, benchmark
+Moving aliases, ambiguous matches and incompatible effort, benchmark
 protocol or execution scope cause abstention.
 
 The supported cohort relaxation pools case identities within the same
 benchmark suite, evaluator revision and protocol. Case families remain the
-sample unit. A separate advisory relaxation applies between historical and
+sample unit. Advisory ranking compares whole-cohort success, cost and latency.
+It requires both models to share the same fully labeled case families in each
+of training and holdout. A separate advisory relaxation applies between historical and
 current Orch code revisions. Both candidate cohorts must share a historical
 code revision. Applicability to a current shadow run checks Orch version,
 prompt protocol, CLI version, and execution settings. This is an explicit
@@ -204,7 +206,8 @@ scope assumption and a blocker for live promotion.
 The artifact alone supports aggregate consistency checks. With an explicit
 `--source-db` containing the archived inputs, Orch can reproduce the
 analysis and compare the source fingerprint. That check establishes
-agreement with the supplied snapshot. Trusted origin, the independence of
+agreement with the supplied snapshot. A mismatch disables newly generated
+adaptive advice during offline replay. Trusted origin, the independence of
 unmeasured external processes and applicability to a new task require
 separate evidence.
 
@@ -259,18 +262,21 @@ and nine per offline replay.
 
 | Operation | 2 cohorts, 24 runs, 92 KB | 256 cohorts, 480 runs, 11.5 MB |
 | --- | ---: | ---: |
-| Load and validate | 1.870 / 2.037 | 216.207 / 229.001 |
-| Match two candidates | 0.024 / 0.029 | 0.023 / 0.030 |
-| Rank two candidates | 0.015 / 0.021 | 0.014 / 0.045 |
-| Persist plain shadow | 0.048 / 0.062 | 0.036 / 0.045 |
-| Persist adaptive shadow | 0.042 / 0.058 | 0.038 / 0.041 |
-| Plain shadow observation through commit | 0.555 / 0.632 | 0.559 / 0.601 |
-| Adaptive shadow observation through commit | 0.716 / 0.768 | 0.703 / 0.892 |
-| Offline policy evaluation | 23.629 / 25.212 | 683.833 / 718.040 |
+| Load and validate | 1.918 / 2.124 | 213.252 / 218.694 |
+| Match two candidates | 0.024 / 0.030 | 0.023 / 0.029 |
+| Rank two candidates | 0.016 / 0.021 | 0.014 / 0.023 |
+| Persist plain shadow | 0.057 / 0.073 | 0.036 / 0.077 |
+| Persist adaptive shadow | 0.039 / 0.056 | 0.038 / 0.044 |
+| Plain shadow observation through commit | 0.549 / 0.619 | 0.572 / 0.721 |
+| Adaptive shadow observation through commit | 0.740 / 0.814 | 0.702 / 0.748 |
+| Offline policy evaluation | 24.688 / 27.636 | 669.344 / 720.134 |
 
 Matching uses an in-memory index of the run's frozen model and protocol
 bindings. The artifact is validated once per run and scoring does not scan
-SQLite history.
+SQLite history. Profiling the original 256-cohort load identified repeated JSON
+Schema reference resolution and canonical fingerprint serialization as the main
+validation costs. Inlining four equivalent count constraints removes repeated
+reference resolution. The pre-audit 256-cohort load was 220.464 / 243.986 ms.
 
 ## Synthetic calibration query and analysis timings
 

@@ -133,6 +133,8 @@ def _metric(summary, policy, name):
 
 def _profiles(value):
     # Only profile fields from the known contract reach run configuration or decisions.
+    if not isinstance(value, dict):
+        raise TypeError("invalid_cohort_profile")
     return {key: identifier(value.get(key)) for key in ("backend", "model", "effort")}
 
 
@@ -154,8 +156,12 @@ def _cohort(key, item, identities, registry_hash, policy, cutoff, end):
         raise ValueError("cohort_context_unsupported")
     AgentProfile("claude", model, effort)
     version = identifier(d["observed_version"])
-    if not ((version and d["version_basis"] == "reported_version")
-            or (version is None and d["version_basis"] == "dated_model_id" and _dated_id("claude", model))):
+    # Local attestation witnesses the requested name. A past reported version
+    # cannot bind a moving name to the same build for a new invocation.
+    if not _dated_id("claude", model) or not (
+        (version and d["version_basis"] == "reported_version")
+        or (version is None and d["version_basis"] == "dated_model_id")
+    ):
         raise ValueError("model_version_unverified")
     if identities.get(model) != [("anthropic", version)]:
         raise ValueError("registry_version_mismatch")
@@ -237,8 +243,10 @@ def _pair(pair, left, right, policy) -> bool:
         n = row["labeled_matched_cases"]
         union = row["case_union"]
         sizes = [x[key]["independent_cases"] for x in members.values()]
+        # Ranking uses whole-cohort success, cost and latency summaries. These
+        # estimates require the same fully labeled case families on both sides.
         if (not _integer(n) or not _integer(union) or n < policy.min_units
-                or n > min(sizes) or not max(sizes) <= union <= sum(sizes) - n
+                or not n == union == sizes[0] == sizes[1]
                 or n / union < policy.min_overlap or not _near(row["case_overlap"], n / union)
                 or row["eligible_overlap"] is not True or row["precise"] is not True
                 or row["method"] != "paired_difference_hoeffding" or row["confidence"] != policy.confidence):
@@ -285,6 +293,7 @@ class FrozenEvidence:
     @property
     def record(self) -> dict:
         return json.loads(self.payload)
+
 
 def _freeze_validated(artifact: dict, registry) -> FrozenEvidence:
     """Check aggregate consistency. Historical source verification is a separate operation."""

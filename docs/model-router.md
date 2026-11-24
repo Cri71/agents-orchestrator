@@ -50,7 +50,7 @@ The adaptive observer consumes only candidates that satisfy existing eligibility
 scoped account attestation and estimated budget admission, including the mandatory
 review reserve. It honors explicit model and effort pins. The supported advisory
 scope is first-party Claude workers with verified local access, explicit effort,
-exact observed model identity and version, a shared edit sandbox, fanout,
+an exact dated model ID and compatible observed version, a shared edit sandbox, fanout,
 zero exploration and a recorded budget. It matches the Registry snapshot,
 benchmark evaluation protocol, CLI version, task type, difficulty, size, and the
 recorded runtime and retry settings. A declared benchmark digest is an operator
@@ -108,6 +108,8 @@ and operator approval in a store inaccessible to worker agents. Operators
 must be able to revoke approval. Live dispatch must fail closed on absent,
 expired or revoked approval and use the existing rules revalidation and atomic
 reservation lifecycle. This release provides inspection of those blockers.
+Adaptive shadow checks hard eligibility and admission for its advice only. Live
+rules retains its existing dispatch-time revalidation.
 
 ## Snapshot storage
 
