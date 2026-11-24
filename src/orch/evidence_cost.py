@@ -56,7 +56,7 @@ def _api_rates(snapshot: dict, backend: str, model: str, version: str | None,
     for entry in snapshot.get("models", ()):
         if (entry["provider"], entry["model_id"], entry["version"]) != (provider, model, version):
             continue
-        for price in entry["pricing"]:
+        for price in entry["pricing"] or ():
             if price["kind"] != "api_list" or not price["currency"] or not price["unit_tokens"]:
                 continue
             start = price["effective_from"]

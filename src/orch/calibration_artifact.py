@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,7 +117,17 @@ def save(output: Path, artifact: dict) -> None:
             temporary.unlink()
 
 
-def load(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def load(path: Path, *, max_bytes: int | None = None) -> dict:
+    if max_bytes is None:
+        raw = path.read_text(encoding="utf-8")
+    else:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("calibration must be a regular file")
+            content = stream.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise ValueError("calibration exceeds size limit")
+        raw = content.decode("utf-8")
+    data = json.loads(raw)
     validate(data)
     return data

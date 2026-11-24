@@ -31,12 +31,17 @@ EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 
 
 def _add_run_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--router", choices=("off", "shadow", "rules"), default="off",
+    p.add_argument("--router", choices=("off", "shadow", "rules", "adaptive"), default="off",
                    help="observe model selection or opt in to live rules routing (default: off)")
     p.add_argument("--registry", type=Path,
                    help="registry snapshot for shadow or rules routing (default: bundled)")
     p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
                    help="ranking policy for shadow or rules routing (default: balanced)")
+    p.add_argument("--calibration", type=Path, help="freeze an explicit Phase 4B artifact for adaptive shadow")
+    p.add_argument("--adaptive-protocol", help="declared comparable benchmark protocol SHA-256")
+    p.add_argument("--adaptive-policy", choices=RANKING_POLICIES, help="adaptive objective (default: balanced)")
+    p.add_argument("--adaptive-fallback", choices=("abstain", "rules"), default="abstain",
+                   help="explicit advice fallback after hard admission (default: abstain)")
     p.add_argument("--strict-billing", action="store_true",
                    help="require a provider-enforced billing bound (unsupported by current CLIs)")
     p.add_argument("-n", "--agents", type=int, default=None,
@@ -272,6 +277,22 @@ def build_parser() -> argparse.ArgumentParser:
                                help="authorise one verification invocation that may incur charges")
     routing_show.add_argument("decision_id", type=int)
     routing_show.add_argument("--json", action="store_true", help="print decision JSON (default)")
+    for name, help_text in (("validate", "screen calibration and optionally reproduce it from a snapshot"),
+                            ("evaluate", "replay policies on later recorded decisions")):
+        offline = routing_commands.add_parser(name, help=help_text)
+        offline.add_argument("--calibration", type=Path, required=True)
+        offline.add_argument("--registry", type=Path)
+        offline.add_argument("--source-db", type=Path, help="explicit archived calibration source")
+        if name == "evaluate":
+            offline.add_argument("--db", type=Path, default=argparse.SUPPRESS,
+                                 help="explicit Schema v4 evaluation database (read-only)")
+            offline.add_argument("--adaptive-protocol", required=True)
+            offline.add_argument("--fixed", required=True, metavar="BACKEND:MODEL:EFFORT")
+            offline.add_argument("--until", required=True, metavar="YYYY-MM-DD")
+            offline.add_argument("--data-kind", choices=("synthetic", "historical"), default="historical")
+            offline.add_argument("--adaptive-fallback", choices=("abstain", "rules"), default="abstain")
+            offline.add_argument("--output", type=Path, required=True)
+    routing_commands.add_parser("promotion-status", help="inspect the adaptive live promotion gate")
     return parser
 
 
@@ -294,6 +315,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_models(args)
     if args.cmd == "routing":
         return cmd_routing(args)
+    if args.cmd == "run" and args.router == "adaptive":
+        print(json.dumps({"status": "policy_incompatible", "reason": "adaptive_live_unavailable"}),
+              file=sys.stderr)
+        return 2
+    if args.cmd == "run" and args.router != "shadow" and (
+        args.calibration or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"
+    ):
+        print("orch run: adaptive evidence options require --router shadow", file=sys.stderr)
+        return 2
     try:
         # a database from a newer orch can still be read, not written
         store = Store(args.db or default_db_path(),
@@ -532,6 +562,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             router=args.router,
             registry_path=args.registry,
             ranking_policy=args.ranking_policy,
+            calibration_path=args.calibration,
+            adaptive_protocol=args.adaptive_protocol,
+            adaptive_policy=args.adaptive_policy,
+            adaptive_fallback=args.adaptive_fallback,
         )
         from .supervisor import Supervisor
 
@@ -598,6 +632,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd in ("validate", "evaluate", "promotion-status"):
+        return cmd_adaptive_analysis(args)
     if args.routing_cmd == "verify":
         from . import registry
         from .live_routing import RoutingUnavailable, verify
@@ -629,6 +665,55 @@ def cmd_routing(args: argparse.Namespace) -> int:
         print(f"orch routing: no decision #{args.decision_id}", file=sys.stderr)
         return 1
     print(json.dumps(decision, indent=2))
+    return 0
+
+
+def cmd_adaptive_analysis(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
+
+    from . import registry
+    from .adaptive import LIVE_BLOCKERS, sha256
+    from .adaptive_evaluation import evaluate, inspect, save_evaluation
+
+    if args.routing_cmd == "promotion-status":
+        print(json.dumps({"live_enabled": False, "promotion_supported": False,
+                          "blockers": list(LIVE_BLOCKERS)}, indent=2))
+        return 0
+    try:
+        with ExitStack() as stack:
+            def open_read_only(path):
+                store = Store(path, read_only=True)
+                stack.callback(store.close)
+                return store
+
+            catalog = registry.load(args.registry)
+            source = open_read_only(args.source_db) if args.source_db else None
+            if args.routing_cmd == "validate":
+                output = inspect(args.calibration, catalog, source=source)
+            else:
+                if args.db is None:
+                    raise ValueError("--db is required and must point to the evaluation snapshot")
+                if not sha256(args.adaptive_protocol):
+                    raise ValueError("--adaptive-protocol requires a SHA-256 protocol ID")
+                fixed = parse_spec(args.fixed)
+                if len(fixed) != 1 or not fixed[0].model or not fixed[0].effort:
+                    raise ValueError("--fixed requires exactly one model and effort")
+                end = dt.date.fromisoformat(args.until)
+                if end.isoformat() != args.until:
+                    raise ValueError("--until requires YYYY-MM-DD")
+                until = dt.datetime.combine(end, dt.time(), tzinfo=dt.timezone.utc).timestamp()
+                output = evaluate(open_read_only(args.db), args.calibration, catalog,
+                                  protocol=args.adaptive_protocol, fixed=fixed[0], until=until,
+                                  data_kind=args.data_kind, fallback=args.adaptive_fallback, source=source)
+                save_evaluation(args.output, output)
+                output = {"output": str(args.output), "strata": len(output["strata"]),
+                          "evidence_kind": output["evidence_kind"], "live_enabled": False}
+    except (ValueError, OSError, sqlite3.Error, KeyError, TypeError, OverflowError, RecursionError) as exc:
+        print(f"orch routing {args.routing_cmd}: {type(exc).__name__}", file=sys.stderr)
+        if isinstance(exc, ValueError) and args.routing_cmd == "evaluate":
+            print("Check the input window, protocol, artifact and fixed profile.", file=sys.stderr)
+        return 2
+    print(json.dumps(output, indent=2))
     return 0
 
 

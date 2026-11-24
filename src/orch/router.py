@@ -102,6 +102,11 @@ def _selection(ranking: RankingResult, candidates: list[dict]) -> tuple[dict | N
 
 def recommend(candidates: list[dict], policy: dict) -> tuple[dict | None, str]:
     """Replay a decision using its recorded inputs and version-specific policy."""
+    if "adaptive" in policy:
+        from .adaptive import rank
+
+        decision = rank(candidates, policy["adaptive"], replay_ranking(candidates, policy))
+        return decision["recommendation"], decision["reason"]
     if "ranking_policy" in policy:
         return _selection(replay_ranking(candidates, policy), candidates)
     ranked, reason = _rank_legacy(candidates, policy)
@@ -130,6 +135,14 @@ class ShadowRouter:
         }
         self.policy_hash = _digest(self.policy)
         self.prediction_artifact = None
+        self.adaptive_policy = self.frozen = None
+        if cfg.adaptive_shadow:
+            from .adaptive import load_frozen, make_policy, metadata
+
+            self.frozen = load_frozen(cfg.calibration_path, snapshot)
+            self.adaptive_policy = make_policy(metadata(self.frozen),
+                                               cfg.adaptive_policy or DEFAULT_RANKING_POLICY,
+                                               cfg.adaptive_protocol, cfg.adaptive_fallback)
 
     def observe(self, profiles, task, predictor: Predictor | None, context: dict, *,
                 requirements: TaskRequirements | None = None,
@@ -146,9 +159,10 @@ class ShadowRouter:
         )
         budget = budget or BudgetState(self.policy["max_cost"], None, None)
         eligibility_policy = EligibilityPolicy()
+        adaptive_policy = self.adaptive_policy if context.get("subrole") == "worker" else None
         budget_policy = BudgetPolicy(
             basis=requirements.budget_basis.value if requirements.budget_basis else "estimated",
-            allow_accounted_unknowns=self.mode != "rules",
+            allow_accounted_unknowns=self.mode != "rules" and adaptive_policy is None,
         )
         budget_facts = {k: str(v) if isinstance(v, Decimal) else v for k, v in asdict(budget).items()}
         context = {**context, "requirements": asdict(requirements), "budget_state": budget_facts,
@@ -233,9 +247,12 @@ class ShadowRouter:
         for candidate in candidates:
             candidate["rank"] = positions.get(AgentProfile(**candidate["profile"]))
         recommendation, reason = _selection(ranking, candidates)
-        return self._record(context, candidates, recommendation, reason,
-                            self.prediction_artifact if predictor is not None else None,
-                            budget_policy=budget_policy, ranking=asdict(ranking))
+        record = self._record(context, candidates, recommendation, reason,
+                              self.prediction_artifact if predictor is not None else None,
+                              budget_policy=budget_policy, ranking=asdict(ranking))
+        if adaptive_policy is not None:
+            apply_adaptive(record, self.frozen, adaptive_policy, ranking)
+        return record
 
     def unavailable(self, context: dict) -> dict:
         return self._record(context, [], None, "observer_error", None)
@@ -253,3 +270,26 @@ class ShadowRouter:
                 "prediction_artifact": artifact, "candidates": candidates,
                 "recommendation": recommendation, "reason": reason,
                 "abstained": recommendation is None}
+
+
+def apply_adaptive(record, frozen, policy, ranking=None):
+    """Apply adaptive advice to existing hard-gated candidate records."""
+    from .adaptive import hard_admitted, match, rank
+
+    candidates = record["candidates"]
+    baseline = ranking if ranking is not None else replay_ranking(candidates, record["policy"])
+    for candidate in candidates:
+        candidate["adaptive_evidence"] = (
+            match(frozen, policy, candidate, record["context"])
+            if hard_admitted(candidate, baseline.registry_hash)
+            else {"status": "non_comparable", "reason": "candidate_not_hard_admitted"}
+        )
+    adaptive = rank(candidates, policy, baseline)
+    applied = {**record["policy"], "adaptive": policy}
+    positions = {AgentProfile(**profile): i for i, profile in enumerate(adaptive["ordered"], 1)}
+    for candidate in candidates:
+        candidate["rank"] = positions.get(AgentProfile(**candidate["profile"]))
+    record.update(router_version=4, policy=applied, policy_hash=_digest(applied),
+                  adaptive_ranking=adaptive, recommendation=adaptive["recommendation"],
+                  reason=adaptive["reason"], abstained=adaptive["recommendation"] is None)
+    return record

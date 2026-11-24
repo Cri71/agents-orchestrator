@@ -849,13 +849,23 @@ class Store:
                 {joins} WHERE a.run_id IN {scoped} ORDER BY a.run_id, a.id"""
         return {key: self.conn.execute(sql, params).fetchall() for key, sql in statements.items()}
 
+    def adaptive_evaluation_rows(self, since: float, until: float) -> list[sqlite3.Row]:
+        """Read worker decision inputs and their actual attempt linkage."""
+        return self.conn.execute(
+            """SELECT d.decision_json, d.run_id, a.id AS attempt_id, a.backend, a.model, a.effort
+               FROM routing_decisions d LEFT JOIN attempts a ON a.routing_decision_id = d.id
+               WHERE d.role = 'worker' AND d.created_at >= ? AND d.created_at < ?
+               ORDER BY d.run_id, d.sequence_no""", (since, until)).fetchall()
+
     def routing_decision(self, decision_id: int) -> dict | None:
         if self.schema_version() < 4:
             return None
         row = self.conn.execute(
             """SELECT d.*, r.registry_snapshot_id,
                       a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
-                      a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason
+                      a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason,
+                      CASE WHEN json_extract(d.decision_json, '$.router_version') = 4
+                           THEN a.result_json END AS adaptive_execution_facts
                FROM routing_decisions d JOIN runs r ON r.id = d.run_id
                LEFT JOIN attempts a ON a.routing_decision_id = d.id
                WHERE d.id = ?""", (decision_id,)).fetchone()
@@ -867,6 +877,19 @@ class Store:
         result.update(json.loads(row["decision_json"]))
         actual = {key: row[key] for key in
                   ("attempt_id", "agent", "backend", "model", "effort", "model_resolved", "status")}
+        if result.get("router_version") == 4 and row["attempt_id"] is not None:
+            from .execution_facts import KEY, VERSION, identifier, mapping
+
+            try:
+                facts = mapping(mapping(json.loads(row["adaptive_execution_facts"] or "{}")).get(KEY))
+            except (ValueError, TypeError):
+                facts = {}
+            identity = mapping(facts.get("identity")) if facts.get("version") == VERSION else {}
+            model = identifier(identity.get("model")) if not identity.get("model_conflict") else None
+            version = identifier(identity.get("version")) if model and not identity.get("version_conflict") else None
+            actual.update(observed_model=model, observed_version=version if version != model else None,
+                          observed_effort=identifier(identity.get("effort")) if model
+                          and not identity.get("effort_conflict") else None)
         result["actual"] = actual if row["attempt_id"] is not None else None
         recommended = result["recommendation"]
         result["matches_requested_profile"] = (None if recommended is None or row["attempt_id"] is None else

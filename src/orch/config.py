@@ -109,8 +109,30 @@ class Config:
     router: str = "off"
     registry_path: Path | None = None
     ranking_policy: str | None = None
+    calibration_path: Path | None = None
+    adaptive_protocol: str | None = None
+    adaptive_policy: str | None = None
+    adaptive_fallback: str = "abstain"
+
+    @property
+    def adaptive_shadow(self) -> bool:
+        return (self.calibration_path is not None or self.adaptive_protocol is not None
+                or self.adaptive_policy is not None or self.adaptive_fallback != "abstain")
 
     def __post_init__(self) -> None:
+        if self.router == "adaptive":
+            raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
+        if self.adaptive_shadow:
+            from .adaptive import sha256
+
+            if self.router != "shadow":
+                raise ValueError("adaptive evidence options require --router shadow")
+            if self.adaptive_protocol is not None and not sha256(self.adaptive_protocol):
+                raise ValueError("--adaptive-protocol requires a SHA-256 protocol ID")
+            if self.adaptive_policy is not None and self.adaptive_policy not in RANKING_POLICIES:
+                raise ValueError("invalid adaptive ranking policy")
+            if self.adaptive_fallback not in ("abstain", "rules"):
+                raise ValueError("invalid adaptive fallback policy")
         if self.router not in ("off", "shadow", "rules"):
             raise ValueError("router must be off, shadow or rules")
         if self.registry_path is not None and self.router == "off":
