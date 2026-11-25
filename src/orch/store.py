@@ -770,6 +770,8 @@ class Store:
             conditions.append("a.started_at >= :since")
         if "until" in filters:
             conditions.append("a.started_at < :until")
+        if "selected_runs" in filters:
+            conditions.append("a.run_id IN (SELECT value FROM json_each(:selected_runs))")
         predicate = " AND ".join(conditions) or "1"
         joins = """FROM attempts a LEFT JOIN tasks t ON a.task_id = t.id
                    JOIN runs r ON r.id = a.run_id"""
@@ -832,10 +834,11 @@ class Store:
             # Family linkage is global within the historical window. A model or
             # role filter must not hide a rename witnessed by another run.
             case_window = "WHERE b.created_at < :until AND r.created_at < :until" if "until" in filters else ""
-            statements["case_links"] = f"""
-                SELECT b.suite, b.case_id, b.case_hash, b.created_at, r.created_at AS run_created_at
-                FROM bench_results b JOIN runs r ON r.id = b.run_id
-                {case_window} ORDER BY b.id"""
+            if "selected_runs" not in filters:
+                statements["case_links"] = f"""
+                    SELECT b.suite, b.case_id, b.case_hash, b.created_at, r.created_at AS run_created_at
+                    FROM bench_results b JOIN runs r ON r.id = b.run_id
+                    {case_window} ORDER BY b.id"""
         statements["attempts"] = f"""
                 SELECT a.id, a.run_id, a.task_id, a.backend, a.model, a.model_resolved, a.effort,
                        a.role, a.status, a.exit_code, a.attempt_no, a.started_at, a.finished_at,

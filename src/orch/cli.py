@@ -295,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
             offline.add_argument("--output", type=Path, required=True)
     status = routing_commands.add_parser("promotion-status", help="inspect the adaptive live promotion gate")
     status.add_argument("--promotion", metavar="SHA256")
-    prospective = routing_commands.add_parser("prospective", help="preregister and assess a synthetic trial")
+    prospective = routing_commands.add_parser("prospective", help="preregister, assess or inspect a trial")
     trials = prospective.add_subparsers(dest="trial_cmd", required=True)
     for name in ("freeze", "evaluate"):
         trial = trials.add_parser(name)
@@ -307,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "evaluate":
             trial.add_argument("--observations", type=Path, required=True)
     trials.add_parser("show").add_argument("path", type=Path)
+    readiness = trials.add_parser("readiness", help="inspect scope and execution blockers without model calls")
+    readiness.add_argument("--protocol", type=Path, required=True)
+    capture = trials.add_parser("capture", help="capture unverified run evidence against a frozen schedule")
+    for option in ("protocol", "source-db", "assignments", "output"):
+        capture.add_argument("--" + option, type=Path, required=True)
     authorize = trials.add_parser("authorize", help="record operator authorization for a synthetic trial")
     authorize.add_argument("--protocol", type=Path, required=True)
     authorize.add_argument("--confirm-protocol", required=True, metavar="SHA256")
@@ -764,15 +769,28 @@ def cmd_adaptive_analysis(args: argparse.Namespace) -> int:
 
 
 def cmd_prospective(args: argparse.Namespace) -> int:
-    from . import promotion, prospective, registry
+    from . import promotion, prospective, prospective_capture, registry
     from .execution_facts import identifier
 
     command = args.trial_cmd if args.routing_cmd == "prospective" else args.routing_cmd
     try:
         if command == "show":
             value = prospective.read_json(args.path)
-            result = (prospective.validate_protocol(value) if value.get("kind") == "prospective_protocol"
-                      else prospective.validate_evaluation(value))
+            if value.get("kind") == "prospective_protocol":
+                result = prospective.validate_protocol(value)
+            elif value.get("kind") == prospective_capture.KIND:
+                result = prospective_capture.validate(value)
+            else:
+                result = prospective.validate_evaluation(value)
+        elif command == "readiness":
+            result = prospective_capture.readiness(prospective.read_json(args.protocol))
+        elif command == "capture":
+            protocol = prospective.read_json(args.protocol)
+            assignments = prospective.read_json(args.assignments)
+            with prospective.open_archive(args.source_db) as source:
+                value = prospective_capture.capture(source, protocol, assignments)
+            prospective_capture.save(args.output, value)
+            result = {key: value[key] for key in ("capture_sha256", "evidence_kind", "coverage")}
         elif command == "promotion-status":
             with promotion.ledger() as records:
                 result = records.status(args.promotion)

@@ -710,18 +710,21 @@ def _calibration_run(run, rows, recorded, checks, bench, run_record) -> dict:
 
 
 def calibration_evidence(store: Store, filters: EvidenceFilters, *, level: str,
-                         include_run_ids: tuple[int, ...] = ()) -> dict:
+                         include_run_ids: tuple[int, ...] = (), selected_runs: tuple[int, ...] | None = None) -> dict:
     """Project one snapshot with frozen predictions, evaluation dates and run scope."""
-    return report(store, filters, level=level, _calibration=True, _include_run_ids=include_run_ids)
+    return report(store, filters, level=level, _calibration=True, _include_run_ids=include_run_ids,
+                  _selected_runs=selected_runs)
 
 
 def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level: str = "exact",
            observations: bool = False, _calibration: bool = False,
-           _include_run_ids: tuple[int, ...] = ()) -> dict:
+           _include_run_ids: tuple[int, ...] = (), _selected_runs: tuple[int, ...] | None = None) -> dict:
     """Return descriptive cohorts and optionally per-attempt and per-run evidence."""
     if level not in LEVELS:
         raise ValueError(f"unknown cohort level {level!r}")
     params = filters.parameters()
+    if _selected_runs is not None:
+        params["selected_runs"] = json.dumps(_selected_runs)
     conn = store.conn
     own_transaction = not conn.in_transaction
     if own_transaction:
@@ -740,6 +743,7 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
     matched = []
     runs_by_id = {}
     run_dimensions = {}
+    verification_events = {}
     cost_by_run = {}
     frozen_predictions = {}
     groups = defaultdict(list)
@@ -779,7 +783,14 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
             runs_by_id[run_id] = _calibration_run(run, rows, recorded, run_checks,
                                                   bench[run_id], runs_by_id[run_id])
             if _include_run_ids:
-                run_dimensions[run_id] = {**dimensions_for_run, "verification_protocol": verification["protocol_id"]}
+                run_dimensions[run_id] = {**dimensions_for_run, "verification_protocol": verification["protocol_id"],
+                                          **({"registry_snapshot_hash": snapshot.get("content_hash"),
+                                              "cli_versions": cli_versions} if _selected_runs is not None else {})}
+            if _selected_runs is not None:
+                verification_events[run_id] = {
+                    "checks": [{"id": row["id"], "created_at": row["created_at"]} for row in run_checks],
+                    "bench": [{"id": row["id"], "created_at": row["created_at"]} for row in bench[run_id]],
+                }
         else:
             totals, without_review = _execution_cost(recorded)
             closed = run["finished_at"] is not None
@@ -813,7 +824,8 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         return {"schema_version": version, "runs": runs_by_id,
                 "observations": matched, "predictions": frozen_predictions,
                 **({"run_dimensions": run_dimensions} if _include_run_ids else {}),
-                "case_links": [_case_link(row) for row in data["case_links"]]}
+                **({"verification_events": verification_events} if _selected_runs is not None else {}),
+                "case_links": [_case_link(row) for row in data.get("case_links", ())]}
     environments = defaultdict(set)
     for obs in matched:
         d = obs.dimensions

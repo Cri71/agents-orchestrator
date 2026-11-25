@@ -112,6 +112,11 @@ must use the existing rules revalidation and atomic reservation lifecycle.
 Adaptive shadow checks eligibility and admission for advice. Live rules
 retains dispatch-time revalidation.
 
+Phase 4E adds [no-call readiness and evidence capture](trusted-execution.md).
+The current executor and checker cannot authenticate prospective evidence
+against candidate code running under the recorder's OS identity. Adaptive
+Live and paid prospective execution remain closed.
+
 ## Snapshot storage
 
 Before probing CLI versions or invoking the planner, a shadow or rules run loads the selected
