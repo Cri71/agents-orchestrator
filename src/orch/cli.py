@@ -33,6 +33,7 @@ EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--router", choices=("off", "shadow", "rules", "adaptive"), default="off",
                    help="observe model selection or opt in to live rules routing (default: off)")
+    p.add_argument("--promotion", help="inspect a promotion ID on a refused adaptive live request")
     p.add_argument("--registry", type=Path,
                    help="registry snapshot for shadow or rules routing (default: bundled)")
     p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
@@ -292,7 +293,37 @@ def build_parser() -> argparse.ArgumentParser:
             offline.add_argument("--data-kind", choices=("synthetic", "historical"), default="historical")
             offline.add_argument("--adaptive-fallback", choices=("abstain", "rules"), default="abstain")
             offline.add_argument("--output", type=Path, required=True)
-    routing_commands.add_parser("promotion-status", help="inspect the adaptive live promotion gate")
+    status = routing_commands.add_parser("promotion-status", help="inspect the adaptive live promotion gate")
+    status.add_argument("--promotion", metavar="SHA256")
+    prospective = routing_commands.add_parser("prospective", help="preregister and assess a synthetic trial")
+    trials = prospective.add_subparsers(dest="trial_cmd", required=True)
+    for name in ("freeze", "evaluate"):
+        trial = trials.add_parser(name)
+        trial.add_argument("--spec" if name == "freeze" else "--protocol", type=Path, required=True)
+        trial.add_argument("--calibration", type=Path, required=True)
+        trial.add_argument("--registry", type=Path, required=True)
+        trial.add_argument("--source-db", type=Path, required=True)
+        trial.add_argument("--output", type=Path, required=True)
+        if name == "evaluate":
+            trial.add_argument("--observations", type=Path, required=True)
+    trials.add_parser("show").add_argument("path", type=Path)
+    authorize = trials.add_parser("authorize", help="record operator authorization for a synthetic trial")
+    authorize.add_argument("--protocol", type=Path, required=True)
+    authorize.add_argument("--confirm-protocol", required=True, metavar="SHA256")
+    authorize.add_argument("--budget-usd", required=True, type=float)
+    authorize.add_argument("--acknowledge-estimates", action="store_true")
+    authorize.add_argument("--valid-seconds", required=True, type=int)
+    promote = routing_commands.add_parser("promote", help="approve a synthetic rehearsal in the operator ledger")
+    for option in ("protocol", "calibration", "registry", "source-db", "observations", "evaluation"):
+        promote.add_argument("--" + option, type=Path, required=True)
+    promote.add_argument("--authorization", required=True, metavar="SHA256")
+    promote.add_argument("--confirm-evaluation", required=True, metavar="SHA256")
+    promote.add_argument("--valid-seconds", required=True, type=int)
+    promote.add_argument("--rehearsal", action="store_true")
+    revoke = routing_commands.add_parser("revoke", help="durably revoke an operator record")
+    revoke.add_argument("--promotion", required=True, metavar="SHA256")
+    revoke.add_argument("--reason", required=True, help="non-sensitive reason code")
+    revoke.add_argument("--confirm-revocation", action="store_true")
     return parser
 
 
@@ -316,8 +347,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "routing":
         return cmd_routing(args)
     if args.cmd == "run" and args.router == "adaptive":
-        print(json.dumps({"status": "policy_incompatible", "reason": "adaptive_live_unavailable"}),
-              file=sys.stderr)
+        refusal = {"status": "policy_incompatible", "reason": "adaptive_live_unavailable"}
+        if args.promotion:
+            from .promotion import ledger
+
+            try:
+                with ledger() as records:
+                    refusal["promotion_state"] = records.status(args.promotion)["state"]
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                refusal["promotion_state"] = "unavailable_or_invalid"
+        print(json.dumps(refusal), file=sys.stderr)
+        return 2
+    if args.cmd == "run" and args.promotion is not None:
+        print("orch run: --promotion requires --router adaptive", file=sys.stderr)
         return 2
     if args.cmd == "run" and args.router != "shadow" and (
         args.calibration or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"
@@ -632,6 +674,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd in ("prospective", "promote", "revoke") or (
+        args.routing_cmd == "promotion-status" and args.promotion
+    ):
+        return cmd_prospective(args)
     if args.routing_cmd in ("validate", "evaluate", "promotion-status"):
         return cmd_adaptive_analysis(args)
     if args.routing_cmd == "verify":
@@ -714,6 +760,63 @@ def cmd_adaptive_analysis(args: argparse.Namespace) -> int:
             print("Check the input window, protocol, artifact and fixed profile.", file=sys.stderr)
         return 2
     print(json.dumps(output, indent=2))
+    return 0
+
+
+def cmd_prospective(args: argparse.Namespace) -> int:
+    from . import promotion, prospective, registry
+    from .execution_facts import identifier
+
+    command = args.trial_cmd if args.routing_cmd == "prospective" else args.routing_cmd
+    try:
+        if command == "show":
+            value = prospective.read_json(args.path)
+            result = (prospective.validate_protocol(value) if value.get("kind") == "prospective_protocol"
+                      else prospective.validate_evaluation(value))
+        elif command == "promotion-status":
+            with promotion.ledger() as records:
+                result = records.status(args.promotion)
+        elif command == "authorize":
+            if not args.acknowledge_estimates:
+                raise ValueError("estimated_budget_acknowledgement_required")
+            with promotion.ledger(write=True) as records:
+                result = promotion.authorize(records, prospective.read_json(args.protocol),
+                                             confirmed_protocol=args.confirm_protocol, budget=args.budget_usd,
+                                             valid_seconds=args.valid_seconds)
+        elif command == "revoke":
+            if not args.confirm_revocation:
+                raise ValueError("explicit_revocation_required")
+            with promotion.ledger(write=True) as records:
+                result = records.revoke(args.promotion, args.reason)
+        else:
+            if command == "promote" and not args.rehearsal:
+                raise ValueError("production_evidence_unavailable")
+            catalog = registry.load(args.registry)
+            with prospective.open_archive(args.source_db) as source:
+                bindings = {"calibration": args.calibration, "registry": catalog, "source": source}
+                if command == "freeze":
+                    value = prospective.freeze(prospective.read_json(args.spec), **bindings)
+                    prospective.save(args.output, value)
+                    result = {key: value[key] for key in ("protocol_sha256", "evidence_kind")}
+                else:
+                    protocol = prospective.read_json(args.protocol)
+                    observations = prospective.read_json(args.observations)
+                    if command == "evaluate":
+                        value = prospective.evaluate(protocol, observations, **bindings)
+                        prospective.save(args.output, value, evaluation=True)
+                        result = {key: value[key] for key in ("evaluation_sha256", "evidence_kind", "gates")}
+                    else:
+                        with promotion.ledger(write=True) as records:
+                            result = promotion.promote(records, protocol, prospective.read_json(args.evaluation),
+                                                       observations, **bindings, authorization=args.authorization,
+                                                       confirmed_evaluation=args.confirm_evaluation,
+                                                       valid_seconds=args.valid_seconds)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, OverflowError, RecursionError) as exc:
+        reason = identifier(str(exc)) if type(exc) is ValueError else None
+        print(json.dumps({"status": "unavailable", "reason": reason or "invalid_or_unavailable_input"}),
+              file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
     return 0
 
 

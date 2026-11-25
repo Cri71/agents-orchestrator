@@ -53,6 +53,10 @@ Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
 
 ### `routing_decisions`
 
+Phase 4D prospective protocols, assessments and operator rehearsal records
+are versioned files. They add no routing decision fields or schema migration.
+See [prospective routing](prospective-routing.md).
+
 | Column | Since | Meaning |
 | --- | --- | --- |
 | `id` | 4 | Decision ID |

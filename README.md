@@ -336,8 +336,11 @@ Record an advisory model recommendation for each attempt with
 For evidence-informed advice, explicitly pass a Phase 4B backtest with
 `--router shadow --calibration FILE --adaptive-protocol SHA256`.
 `orch routing validate` checks applicability and `orch routing evaluate`
-replays policies on a read-only evidence snapshot. Adaptive live promotion is
-unavailable. See the [adaptive shadow setup](docs/model-router.md#phase-4c-adaptive-shadow).
+replays policies on a read-only evidence snapshot. Phase 4D adds preregistered
+paired trials and operator approval and revocation for synthetic rehearsals.
+Adaptive live dispatch remains unavailable.
+See [adaptive shadow setup](docs/model-router.md#phase-4c-adaptive-shadow) and
+[prospective evaluation](docs/prospective-routing.md).
 
 ### Opt-in live model routing
 

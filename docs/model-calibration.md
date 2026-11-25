@@ -157,6 +157,12 @@ dispatch prediction interval to score.
 
 ## Artifact and future consumer
 
+Phase 4D [prospective evaluation](prospective-routing.md) binds a frozen
+Phase 4B backtest to a separate preregistered protocol. It reproduces the
+backtest from a read-only archive and rejects known benchmark family or
+case-content reuse. Prospective synthetic artifacts can exercise promotion
+gates without supplying real deployment evidence.
+
 The [JSON schema](calibration.schema.json) validates the versioned envelope,
 cohort structure, and readiness decisions. The artifact records the analysis
 window, cohort rules, thresholds, method version, Orch revision when available,
