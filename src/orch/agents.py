@@ -14,12 +14,14 @@ import re
 import signal
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from .config import Config
 from .execution_facts import ExecutionFacts, identifier
+from .isolation import OfflineIsolation
 from .profiles import AgentProfile
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
@@ -315,6 +317,8 @@ async def run_agent(
     stall_timeout: float,
     on_event: Callable[[AgentResult], None] | None = None,
     read_only: bool = False,
+    *,
+    isolation: OfflineIsolation | None = None,
 ) -> AgentResult:
     """Run one CLI invocation to completion and collect its metrics.
 
@@ -325,17 +329,23 @@ async def run_agent(
     res = AgentResult()
     st = _ParseState()
     started = time.monotonic()
+    bounded_cleanup = backend.bounded_cleanup or isolation is not None
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *backend.command(prompt, profile, read_only),
-            cwd=str(cwd),
-            env=backend.environment,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=STREAM_LIMIT,
-            start_new_session=True,
-        )
+        command = backend.command(prompt, profile, read_only)
+        launcher = (isolation.command(command, cwd, read_only=read_only)
+                    if isolation is not None else nullcontext((command, ())))
+        with launcher as (argv, descriptors):
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(cwd),
+                env={} if isolation is not None else backend.environment,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=STREAM_LIMIT,
+                start_new_session=True,
+                **({"pass_fds": descriptors} if isolation is not None else {}),
+            )
     except (FileNotFoundError, PermissionError) as exc:
         res.facts.process_started = False
         res.facts.process_status = "spawn_failed"
@@ -386,7 +396,7 @@ async def run_agent(
                 on_event(res)
     except asyncio.CancelledError:
         abort = True
-        if not backend.bounded_cleanup:
+        if not bounded_cleanup:
             _kill(proc)
         res.status, res.error = "cancelled", "cancelled"
         raise
@@ -395,7 +405,7 @@ async def run_agent(
         raise
     finally:
         timed_out = res.status in ("timeout", "stalled")
-        if backend.bounded_cleanup:
+        if bounded_cleanup:
             res.exit_code = await _close_verified_process(proc, stderr_task, abort=abort or timed_out)
             if res.exit_code is None and not abort and not timed_out:
                 st.is_error, st.error = True, "subprocess_cleanup_timeout"

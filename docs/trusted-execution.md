@@ -56,6 +56,63 @@ ledger. Phase 4E leaves the original pre-database refusal for
 `--router adaptive` intact. This includes absent, rehearsal-only, stale,
 invalid, and revoked identifiers. No fallback is chosen.
 
+## Offline execution isolation on WSL2
+
+The Linux fixture launcher uses rootless Bubblewrap and libseccomp. It
+starts fresh mount, PID, user, IPC and network namespaces, drops capabilities,
+disables nesting user namespaces, and clears inherited environment variables.
+Sockets and io_uring setup are denied, including socket families that can
+escape network-namespace assumptions. The jail mounts only selected
+root-managed runtime files read-only and a newly created workspace. It has
+no host home, credentials, WSL drive mounts, recorder, ledger or evaluator
+state. It rejects unexpected mounts below its system paths and registered
+fixed binary interpreters. The fixture script itself is mounted read-only.
+The evaluator runs candidate code in a separate jail with the workspace
+read-only. The parent compares the complete bounded output with the frozen
+expected bytes. Candidate exit code zero alone cannot supply a passing verdict.
+
+| Approach | Result on the development host |
+| --- | --- |
+| Rootless Bubblewrap 0.11.1 | Passed the actual adversarial tests as the ordinary WSL2 user. The Codex outer sandbox denies the network namespace's NETLINK setup. The fixture fails closed there. |
+| Separate OS identities | `setpriv` is installed. The current user has no effective capabilities to switch to a dedicated account. Provisioning accounts and credential ownership requires operator administration. |
+| Rootless container runtime | Docker, Podman, and rootless networking helpers were absent from PATH. |
+| Existing CLI sandbox | Claude edit mode covers Bash tools. The benchmark evaluator runs separately from it. Codex's workspace policy also cannot isolate the recorder's own check process. |
+
+The integration uses the existing agent stream parser and check runner.
+The adversarial tests use actual subprocesses to attempt writes to recorder,
+verdict, protocol, promotion, calibration, fixture and supervisor files.
+They also test symlink and hard-link boundaries, credential reads, sockets,
+and termination of a descendant that creates a separate session. The
+paired fixture uses the real Supervisor's eligibility, budget, reservation
+and attempt persistence. It substitutes a deterministic fake CLI and test-only
+account attestation. The Phase 4D evaluator calculates gates on the resulting
+synthetic receipts. The test ledger checks authorization under lock while
+persisting the existing attempt and records an abstention when revoked after
+slot reservation. The approval and dispatch wiring for this fixture exists
+only in the tests.
+
+```bash
+ORCH_REQUIRE_ISOLATION=1 python -m pytest -q tests/test_execution_isolation.py
+```
+
+Run this from the ordinary WSL shell with Bubblewrap, libseccomp, system
+Python and the project test dependencies already installed. The override
+turns unsupported isolation into a test failure. The supported fixture
+scope is Linux x86-64 with a trusted system installation and a root-owned
+sticky temporary directory. It excludes kernel exploits and does not
+provide a host resource quota. It does not retrofit the legacy benchmark
+grade path that copies hidden files into a checkout.
+
+Real Claude CLI execution still needs a verified network and credential
+boundary. The developer installation is in the user's home, and the
+offline jail deliberately omits that tree and blocks all provider sockets.
+Opening the entire host network or mounting host credentials would weaken
+the boundary. The next concrete dependency is an operator-provided disposable
+runner with a trusted CLI installation, restricted provider egress and
+credentials scoped away from candidate code, plus a separately authorized
+evaluator capable of attesting the result snapshot. No production protocol
+or approval in this release can activate that runner.
+
 ## First real evaluation checklist
 
 1. Use the existing Phase 3C target shape for prep work: first-party Claude on
@@ -92,7 +149,7 @@ invalid, and revoked identifiers. No fallback is chosen.
    interruption. An authorization serialized before revocation may be in
    flight. New authorizations after revocation must fail.
 
-This release implements the no-call inspection steps only. There is no
+This release implements no-call inspection and tested offline fixtures. There is no
 paid prospective execution command, production approval path, or Adaptive
 Live activation. For ordinary execution, an operator can explicitly choose
 the existing [Rules Router](model-router.md#phase-3c-live-rules-routing).
