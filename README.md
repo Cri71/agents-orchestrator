@@ -342,6 +342,10 @@ Adaptive live dispatch remains unavailable.
 See [adaptive shadow setup](docs/model-router.md#phase-4c-adaptive-shadow) and
 [prospective evaluation](docs/prospective-routing.md).
 
+`orch routing prospective readiness` and `capture` inspect frozen schedules
+and local execution evidence without model calls. See the [trust boundary and
+first real evaluation checklist](docs/trusted-execution.md).
+
 ### Opt-in live model routing
 
 `--router rules` ranks approved worker profiles and uses the selected profile for

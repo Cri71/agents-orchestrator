@@ -6,6 +6,9 @@ disabled. Orch currently has no independent, trusted source of prospective
 adaptive execution and evaluator receipts. Historical replay and synthetic
 results cannot authorize deployment.
 
+For no-call schedule and archive inspection, see
+[prospective execution readiness](trusted-execution.md).
+
 ## Register an experiment
 
 Prepare the protocol draft before collecting observations. The input fields
