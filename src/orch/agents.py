@@ -17,12 +17,14 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .config import Config
 from .execution_facts import ExecutionFacts, identifier
-from .isolation import OfflineIsolation
 from .profiles import AgentProfile
+
+if TYPE_CHECKING:
+    from .isolation import OfflineIsolation
 
 STREAM_LIMIT = 32 * 1024 * 1024  # stream-json lines can be large
 SKILL_PATH = re.compile(r"([\w.-]+)/SKILL\.md\b")

@@ -148,7 +148,7 @@ async def test_actual_namespace_does_not_leave_escaped_background_process(isolat
         # Start a separate session inside the namespace and force the owning
         # process to time out while the descendant holds the output pipe open.
         result = await run_check("/usr/bin/python3 -c 'import os, time; os.setsid(); time.sleep(20)' & wait",
-                                 boundary.workspace, .2, isolation=boundary)
+                                 boundary.workspace, .2, isolation=boundary, expected_stdout=b"")
         assert result.exit_code is None and not result.passed
         assert result.wall_ms < 4000
 
@@ -162,6 +162,31 @@ async def test_actual_evaluator_limits_claimed_output(isolate):
             timeout=8,
         )
     assert not result.passed and result.output_tail == "isolated_check_output_over_limit"
+
+
+async def test_staged_host_hardlink_cannot_enter_writable_workspace(isolate, tmp_path):
+    protected = tmp_path / "protected"
+    protected.write_bytes(b"original")
+    stack, boundary = isolate("from pathlib import Path; Path('alias').write_text('changed')")
+    with stack:
+        os.link(protected, boundary.workspace / "alias")
+        with pytest.raises(IsolationUnavailable, match="isolation_workspace_hardlink"):
+            await run_agent(FixtureBackend(Config()), AgentProfile("claude", "claude-fixture-a-20260101", "high"),
+                            "fake", boundary.workspace, 3, 3, isolation=boundary)
+    assert protected.read_bytes() == b"original"
+
+
+async def test_actual_evaluator_requires_stdout_channel_and_expected_bytes(isolate):
+    stack, boundary = isolate("pass")
+    with stack:
+        result = await run_check("printf result >&2", boundary.workspace, 3,
+                                 isolation=boundary, expected_stdout=b"result")
+        assert result.exit_code == 0 and not result.passed
+        result = await run_check("printf result", boundary.workspace, 3,
+                                 isolation=boundary, expected_stdout=b"result")
+        assert result.passed
+        with pytest.raises(ValueError, match="expected stdout required"):
+            await run_check("exit 0", boundary.workspace, 3, isolation=boundary)
 
 
 TRIAL_FIXTURE = r"""
@@ -181,7 +206,7 @@ print(json.dumps({"type": "result", "result": reply, "total_cost_usd": 0.25}))
 
 
 async def test_isolated_paired_trial_reuses_supervisor_admission_and_persistence(isolate, tmp_path, monkeypatch):
-    from contextlib import closing
+    from contextlib import closing, nullcontext
     from dataclasses import replace
 
     from test_adaptive_router import (
@@ -195,10 +220,11 @@ async def test_isolated_paired_trial_reuses_supervisor_admission_and_persistence
     )
     from test_prospective_routing import freeze_trial, spec_for
 
-    from orch import live_routing, supervisor
+    from orch import live_routing, promotion, supervisor
     from orch.adaptive import load_frozen, make_policy, metadata
     from orch.admission import CostEvidence
     from orch.calibration import digest
+    from orch.cli import main
     from orch.execution_facts import KEY
     from orch.promotion import _Ledger, authorize
     from orch.prospective import evaluate, open_archive, save
@@ -226,6 +252,11 @@ async def test_isolated_paired_trial_reuses_supervisor_admission_and_persistence
         ledger = _Ledger(descriptor, os.getuid())
         permit = authorize(ledger, protocol, confirmed_protocol=protocol["protocol_sha256"],
                            budget=spec["estimated_budget_usd"], valid_seconds=60)["promotion_id"]
+        monkeypatch.setattr(promotion, "ledger", lambda **_: nullcontext(ledger))
+        production_db = tmp_path / "never-production.db"
+        assert main(["--db", str(production_db), "run", "--router", "adaptive",
+                     "--promotion", permit, "synthetic"]) == 2
+        assert not production_db.exists()
 
         class FixtureTrial(supervisor.Supervisor):
             arm = "rules"

@@ -82,6 +82,31 @@ def _check_binary_formats():
                 raise IsolationUnavailable("isolation_fixed_binary_interpreter_unsupported")
 
 
+def _workspace_error(error):
+    raise IsolationUnavailable("isolation_workspace_unreadable") from error
+
+
+def _check_workspace(workspace: Path) -> None:
+    """Reject staged aliases before exposing workspace objects to either jail."""
+    try:
+        info = workspace.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise IsolationUnavailable("isolation_workspace_untrusted")
+        _no_submounts((str(workspace),))
+        for _, directories, files, descriptor in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
+            for name in (*directories, *files):
+                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                mode = entry.st_mode
+                if stat.S_ISDIR(mode):
+                    continue
+                if entry.st_nlink != 1:
+                    raise IsolationUnavailable("isolation_workspace_hardlink")
+                if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                    raise IsolationUnavailable("isolation_workspace_special_file")
+    except OSError as exc:
+        raise IsolationUnavailable("isolation_workspace_unreadable") from exc
+
+
 class OfflineIsolation:
     """Bind only a recorder-created working directory and trusted fixture bytes."""
 
@@ -130,6 +155,7 @@ class OfflineIsolation:
     def command(self, command, cwd: Path, *, read_only=False):
         if cwd.resolve(strict=True) != self.workspace or not command:
             raise IsolationUnavailable("isolation_workspace_out_of_scope")
+        _check_workspace(self.workspace)
         args = [
             str(BWRAP), "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
             "--die-with-parent", "--new-session", "--clearenv",

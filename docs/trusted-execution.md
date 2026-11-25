@@ -1,5 +1,8 @@
 # Prospective execution readiness
 
+Phase 4E is a partial infrastructure milestone. Trusted online evaluation,
+production promotion and Adaptive Live activation remain deferred.
+
 Use `orch routing prospective readiness` before preparing a prospective run.
 It reads the frozen Phase 4D protocol and reports the exact profile pool,
 paired run count, estimated experiment budget and cost basis. It performs no
@@ -28,8 +31,9 @@ benchmark and check verdicts with timestamps. It preserves real planner
 costs before an abstention and leaves worker verification unknown when there
 was no observed worker execution.
 
-The capture marks mismatched registry, case, time, runtime, evaluation
-protocol or profile bindings. Adaptive shadow can supply a recorded
+The capture marks mismatched registry, case, time, runtime, Rules policy,
+evaluation protocol or profile bindings. Multiple benchmark results make the
+case binding ambiguous. Adaptive shadow can supply a recorded
 recommendation, and is always marked as unverified adaptive execution.
 An assignment and capture hash fingerprint the inspected evidence. Neither
 authenticates who wrote the SQLite rows, how they were collected, or what
@@ -66,10 +70,14 @@ escape network-namespace assumptions. The jail mounts only selected
 root-managed runtime files read-only and a newly created workspace. It has
 no host home, credentials, WSL drive mounts, recorder, ledger or evaluator
 state. It rejects unexpected mounts below its system paths and registered
-fixed binary interpreters. The fixture script itself is mounted read-only.
+fixed binary interpreters. Before launch, it also rejects workspace submounts,
+hard links and special files. A host-side staging process must keep the
+workspace private and finish staging before launch. The fixture script itself
+is mounted read-only.
 The evaluator runs candidate code in a separate jail with the workspace
-read-only. The parent compares the complete bounded output with the frozen
-expected bytes. Candidate exit code zero alone cannot supply a passing verdict.
+read-only. The parent requires frozen expected bytes and compares them against
+complete bounded stdout. Stderr is discarded. Candidate exit code zero alone
+cannot supply a passing verdict.
 
 | Approach | Result on the development host |
 | --- | --- |

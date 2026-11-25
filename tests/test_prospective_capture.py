@@ -136,6 +136,27 @@ def test_duplicate_or_misassigned_run_cannot_complete_schedule(capture_snapshot)
             prospective_capture.capture(store, protocol, {**manifest, "protocol_sha256": "9" * 64})
 
 
+def test_capture_flags_multiple_case_results_and_wrong_rules_policy(capture_snapshot):
+    from orch.prospective import open_archive
+
+    protocol, manifest, archive = capture_snapshot
+    run_id = manifest["assignments"][0]["run_id"]
+    with closing(Store(archive)) as writer:
+        run = writer.run(run_id)
+        configured = json.loads(run["config_json"])
+        configured["ranking_policy"] = "latency"
+        writer.update_run(run_id, config_json=json.dumps(configured))
+        writer.add_bench_result(bench_id=run["bench_id"], suite="synthetic", case_id="other-case", config=A.spec,
+                                repeat_no=0, case_hash="hash-other", hidden_hash="hidden-other",
+                                run_id=run_id, passed=1, score=1, created_at=END + 119)
+    with open_archive(archive) as store:
+        result = prospective_capture.capture(store, protocol, manifest)
+    cell, = [row for row in result["cells"] if row["run_id"] == run_id]
+    assert {"case_binding_unverified", "rules_policy_mismatch"} <= set(cell["issues"])
+    assert len(cell["recorded_verification"]["bench"]) == 2
+    assert not result["deployment_eligible"]
+
+
 def test_capture_cli_is_read_only_and_reports_non_authority(capture_snapshot, tmp_path, capsys):
     protocol, manifest, archive = capture_snapshot
     protocol_path, assignments, output, never = (tmp_path / name for name in (

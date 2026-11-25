@@ -11,8 +11,10 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .isolation import OfflineIsolation
+if TYPE_CHECKING:
+    from .isolation import OfflineIsolation
 
 TAIL_CHARS = 2000
 ISOLATED_OUTPUT_LIMIT = 64 * 1024
@@ -46,8 +48,11 @@ async def run_check(command: str, cwd: Path, timeout: float, kind: str | None = 
                     isolation: OfflineIsolation | None = None,
                     expected_stdout: bytes | None = None) -> CheckResult:
     """Run `command` in a shell. The directory of the Python running orch comes first on
-    PATH, as in an activated virtualenv, so `python -m pytest` finds orch's environment."""
+    PATH for legacy checks. Isolated checks compare only stdout with a frozen
+    expectation, and discard stderr."""
     started = time.monotonic()
+    if isolation is not None and expected_stdout is None:
+        raise ValueError("expected stdout required for an isolated check")
     if expected_stdout is not None and (isolation is None or len(expected_stdout) > ISOLATED_OUTPUT_LIMIT):
         raise ValueError("bounded stdout verification requires isolation")
     options = {"cwd": str(cwd), "stdin": asyncio.subprocess.DEVNULL, "stdout": asyncio.subprocess.PIPE,
@@ -58,6 +63,7 @@ async def run_check(command: str, cwd: Path, timeout: float, kind: str | None = 
         proc = await asyncio.create_subprocess_shell(command, env=env, **options)
     else:
         with isolation.command(("/bin/sh", "-c", command), cwd, read_only=True) as (argv, descriptors):
+            options["stderr"] = asyncio.subprocess.DEVNULL
             proc = await asyncio.create_subprocess_exec(*argv, pass_fds=descriptors, env={}, **options)
 
     async def bounded_output():

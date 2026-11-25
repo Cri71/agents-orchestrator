@@ -102,13 +102,15 @@ def _observed_cell(store, protocol, case, arm, run, dimensions, observations, ve
         reasons.append("assigned_rules_arm_did_not_use_rules")
     if dimensions["registry_snapshot_hash"] != spec["registry_sha256"]:
         reasons.append("registry_snapshot_mismatch")
-    if not any(row["case_identity"] == case["family_sha256"] and row["case_hash"] in (
-        case["case_sha256"], case["case_sha256"][:16]
-    ) for row in run["case_contexts"]):
+    contexts = run["case_contexts"]
+    if (len(contexts) != 1 or contexts[0]["case_identity"] != case["family_sha256"]
+            or contexts[0]["case_hash"] not in (case["case_sha256"], case["case_sha256"][:16])):
         reasons.append("case_binding_unverified")
     if run["created_at"] <= protocol["registered_at"]:
         reasons.append("run_precedes_registration")
     runtime, policy = spec["runtime"], run["run_policy"]
+    if arm == "rules" and (policy["ranking_policy"] or "balanced") != spec["baseline"]:
+        reasons.append("rules_policy_mismatch")
     if (any(dimensions[key] != runtime[key] for key in ("topology", "workspace", "permission_profile"))
             or dimensions["cli_versions"].get(runtime["backend"]) != runtime["cli_version"]
             or any(policy[key] != runtime[key] for key in ("scheduler", "slots", "retry_limit", "review"))
