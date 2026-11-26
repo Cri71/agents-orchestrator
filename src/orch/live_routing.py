@@ -235,6 +235,8 @@ async def verify(cfg: Config, snapshot: Registry, profile: AgentProfile, estimat
     if len(matches) != 1 or matches[0]["provider"] != "anthropic":
         raise RoutingUnavailable("exact_registered_anthropic_model_required")
     model, = matches
+    if model.get("published", {}).get("identity") == "moving_alias":
+        raise RoutingUnavailable("exact_registered_anthropic_model_required")
     if model["backends"].get("claude") is False:
         raise RoutingUnavailable("backend_unsupported")
     scope = invocation(cfg)

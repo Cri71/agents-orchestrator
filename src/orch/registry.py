@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -124,6 +126,12 @@ def parse(data) -> Registry:
         if identity in identities:
             raise Invalid(f"duplicate model identity: {identity}")
         identities.add(identity)
+        published = model.get("published", {})
+        if published.get("identity") == "moving_alias" and model["version"] is not None:
+            raise Invalid("moving alias cannot declare an exact version")
+        if any(published.get(key) == model["model_id"]
+               for key in ("api_alias_target", "claude_code_alias_target")):
+            raise Invalid("alias cannot target itself")
         evidence = model["evidence"]
         for pointer, ids in evidence.items():
             if pointer.startswith("/evidence") or re.search(r"~(?![01])", pointer):
@@ -161,31 +169,167 @@ def _constant(value):
     raise Invalid(f"non-finite JSON number: {value}")
 
 
-def load(path: Path | str | None = None) -> Registry:
-    path = Path(path).expanduser() if path is not None else SHIPPED
+def _read_snapshot(file, path: Path) -> Registry:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object,
-                          parse_constant=_constant)
-    except (OSError, UnicodeError, ValueError) as exc:
+        data = json.load(file, object_pairs_hook=_object, parse_constant=_constant)
+    except (OSError, ValueError, RecursionError) as exc:
         raise Invalid(f"{path}: {exc}") from None
     return parse(data)
 
 
-def import_snapshot(source: Path, destination: Path) -> Registry:
-    """Validate and atomically create a new file; never overwrite or activate it."""
-    snapshot = load(source)
-    destination = destination.expanduser()
-    # Publish by exclusive hard link: readers see complete bytes, and concurrent
-    # imports cannot replace an existing snapshot (or a policy file/symlink).
+def load(path: Path | str | None = None) -> Registry:
+    path = Path(path).expanduser() if path is not None else SHIPPED
+    try:
+        file = path.open(encoding="utf-8")
+    except OSError as exc:
+        raise Invalid(f"{path}: {exc}") from None
+    with file:
+        return _read_snapshot(file, path)
+
+
+def publish_bytes(payload: bytes, destination: Path, *, reuse=False, replace=False) -> None:
+    """Publish complete bytes exclusively, or replace an explicitly mutable pointer."""
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as f:
             temporary = Path(f.name)
-            f.write((snapshot.payload + "\n").encode("utf-8"))
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        os.link(temporary, destination)
+        if replace:
+            os.replace(temporary, destination)
+        else:
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                if (not reuse or destination.is_symlink() or not destination.is_file()
+                        or destination.stat().st_size != len(payload) or destination.read_bytes() != payload):
+                    raise
     finally:
         if temporary is not None:
-            temporary.unlink()
+            temporary.unlink(missing_ok=True)
+
+
+def publish_snapshot(snapshot: Registry, destination: Path, *, reuse=False) -> None:
+    publish_bytes((snapshot.payload + "\n").encode("utf-8"), destination, reuse=reuse)
+
+
+def import_snapshot(source: Path, destination: Path) -> Registry:
+    """Validate and atomically create a new file."""
+    snapshot = load(source)
+    publish_snapshot(snapshot, destination.expanduser())
     return snapshot
+
+
+def state_directory() -> Path:
+    if raw := os.environ.get("ORCH_REGISTRY_STATE"):
+        return Path(raw).expanduser()
+    return Path.home() / ".orch" / "model-registry"
+
+
+def _safe_state_path(directory: Path, write_roots=()) -> None:
+    if not hasattr(os, "getuid"):
+        raise Invalid("active registry requires POSIX filesystem support")
+    try:
+        resolved = directory.resolve()
+    except RuntimeError as exc:
+        raise Invalid("invalid active registry path") from exc
+    if any((candidate / part).is_relative_to(root) for candidate in (directory, resolved)
+           for part in (".", "snapshots", "active") for root in write_roots):
+        raise Invalid("active registry storage is in the agent write scope")
+    if resolved != Path(os.path.abspath(directory)):
+        raise Invalid("active registry storage must use a path without symlinks")
+    trusted = {os.getuid(), Path(resolved.anchor).stat().st_uid}
+    for parent in resolved.parents:
+        try:
+            info = parent.stat()
+        except FileNotFoundError:
+            continue
+        if info.st_uid not in trusted or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise Invalid("active registry storage has an untrusted parent directory")
+
+
+@contextmanager
+def _state_dir(path, *, parent=None):
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise Invalid("active registry requires POSIX filesystem support")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise Invalid("active registry directory must be owned by the operator and protected from other users")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _state_file(name: str, directory: int):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1):
+            raise Invalid("active registry requires an operator-owned regular file without external links")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            yield file
+    finally:
+        os.close(fd)
+
+
+def selection(path: Path | str | None = None, *, write_roots=()) -> tuple[Registry, Path, str]:
+    """Resolve the operator selection for future runs and interactive inspection."""
+    if path is not None:
+        path = Path(path).expanduser()
+        return load(path), path, "explicit"
+    directory = state_directory().absolute()
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return load(), SHIPPED, "bundled"
+    _safe_state_path(directory, write_roots)
+    with _state_dir(directory) as state:
+        try:
+            with _state_file("active", state) as pointer:
+                digest = pointer.read(66)
+        except FileNotFoundError:
+            return load(), SHIPPED, "bundled"
+        if not re.fullmatch(rb"[a-f0-9]{64}\n", digest):
+            raise Invalid("invalid active registry pointer")
+        digest = digest.strip().decode("ascii")
+        name = f"{digest}.json"
+        path = directory / "snapshots" / name
+        with _state_dir("snapshots", parent=state) as snapshots, _state_file(name, snapshots) as file:
+            snapshot = _read_snapshot(file, path)
+        if snapshot.content_hash != digest:
+            raise Invalid("active registry content does not match its hash")
+        return snapshot, path, "active"
+
+
+def activate(path: Path) -> tuple[Registry, Path]:
+    """Retain the reviewed snapshot, then switch the selection atomically."""
+    path = path.expanduser()
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise Invalid("active registry requires POSIX filesystem support")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise Invalid("candidate registry must be a regular file")
+        snapshot = _read_snapshot(file, path)
+    if re.fullmatch(r"[a-f0-9]{64}\.json", path.name) and path.stem != snapshot.content_hash:
+        raise Invalid("candidate filename does not match its registry hash")
+    directory = state_directory().absolute()
+    _safe_state_path(directory)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = directory / "snapshots" / f"{snapshot.content_hash}.json"
+    with _state_dir(directory) as state:
+        (directory / "snapshots").mkdir(exist_ok=True, mode=0o700)
+        with _state_dir("snapshots", parent=state) as snapshots:
+            publish_snapshot(snapshot, destination, reuse=True)
+            with _state_file(destination.name, snapshots) as file:
+                if file.read() != (snapshot.payload + "\n").encode("utf-8"):
+                    raise Invalid("retained registry bytes do not match the reviewed snapshot")
+            os.fsync(snapshots)
+        publish_bytes((snapshot.content_hash + "\n").encode("ascii"), directory / "active", replace=True)
+        os.fsync(state)
+    return snapshot, destination
