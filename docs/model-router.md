@@ -19,6 +19,14 @@ returns JSON and opens the SQLite database read-only. Missing decisions exit 1 a
 file or database errors exit 2. `--registry` and `--ranking-policy` apply to
 `shadow` and `rules`. The bench CLI retains its current options.
 
+`--registry FILE` takes precedence over the operator's active registry.
+Without an explicit file, a future `shadow` or `rules` run pins the active
+snapshot if set, otherwise the bundled snapshot. Routing stays lazy and
+`off` keeps its existing behavior. Refresh and activation do not expand
+the approved profile pool or transfer local access attestations to a new
+snapshot hash. Use the archived snapshot when replaying historical decisions.
+See [registry activation and rollback](model-registry.md#activation-and-rollback).
+
 ## Phase 4C adaptive shadow
 
 Adaptive shadow uses a frozen Phase 4B backtest to advise worker selection. It

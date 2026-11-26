@@ -124,6 +124,12 @@ def parse(data) -> Registry:
         if identity in identities:
             raise Invalid(f"duplicate model identity: {identity}")
         identities.add(identity)
+        published = model.get("published", {})
+        if published.get("identity") == "moving_alias" and model["version"] is not None:
+            raise Invalid("moving alias cannot declare an exact version")
+        if any(published.get(key) == model["model_id"]
+               for key in ("api_alias_target", "claude_code_alias_target")):
+            raise Invalid("alias cannot target itself")
         evidence = model["evidence"]
         for pointer, ids in evidence.items():
             if pointer.startswith("/evidence") or re.search(r"~(?![01])", pointer):
@@ -171,21 +177,74 @@ def load(path: Path | str | None = None) -> Registry:
     return parse(data)
 
 
-def import_snapshot(source: Path, destination: Path) -> Registry:
-    """Validate and atomically create a new file; never overwrite or activate it."""
-    snapshot = load(source)
-    destination = destination.expanduser()
-    # Publish by exclusive hard link: readers see complete bytes, and concurrent
-    # imports cannot replace an existing snapshot (or a policy file/symlink).
+def publish_bytes(payload: bytes, destination: Path, *, reuse=False, replace=False) -> None:
+    """Publish complete bytes exclusively, or replace an explicitly mutable pointer."""
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as f:
             temporary = Path(f.name)
-            f.write((snapshot.payload + "\n").encode("utf-8"))
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        os.link(temporary, destination)
+        if replace:
+            os.replace(temporary, destination)
+        else:
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                if (not reuse or destination.is_symlink() or not destination.is_file()
+                        or destination.stat().st_size != len(payload) or destination.read_bytes() != payload):
+                    raise
     finally:
         if temporary is not None:
-            temporary.unlink()
+            temporary.unlink(missing_ok=True)
+
+
+def publish_snapshot(snapshot: Registry, destination: Path, *, reuse=False) -> None:
+    publish_bytes((snapshot.payload + "\n").encode("utf-8"), destination, reuse=reuse)
+
+
+def import_snapshot(source: Path, destination: Path) -> Registry:
+    """Validate and atomically create a new file."""
+    snapshot = load(source)
+    publish_snapshot(snapshot, destination.expanduser())
     return snapshot
+
+
+def state_directory() -> Path:
+    if raw := os.environ.get("ORCH_REGISTRY_STATE"):
+        return Path(raw).expanduser()
+    return Path.home() / ".orch" / "model-registry"
+
+
+def selection(path: Path | str | None = None) -> tuple[Registry, Path, str]:
+    """Resolve the operator selection for future runs and interactive inspection."""
+    if path is not None:
+        path = Path(path).expanduser()
+        return load(path), path, "explicit"
+    directory = state_directory()
+    try:
+        with (directory / "active").open("rb") as pointer:
+            digest = pointer.read(66)
+    except FileNotFoundError:
+        return load(), SHIPPED, "bundled"
+    if not re.fullmatch(rb"[a-f0-9]{64}\n", digest):
+        raise Invalid("invalid active registry pointer")
+    digest = digest.strip().decode("ascii")
+    path = directory / "snapshots" / f"{digest}.json"
+    snapshot = load(path)
+    if snapshot.content_hash != digest:
+        raise Invalid("active registry content does not match its hash")
+    return snapshot, path, "active"
+
+
+def activate(path: Path) -> tuple[Registry, Path]:
+    """Retain the reviewed snapshot, then switch the selection atomically."""
+    snapshot = load(path)
+    directory = state_directory()
+    snapshots = directory / "snapshots"
+    snapshots.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = snapshots / f"{snapshot.content_hash}.json"
+    publish_snapshot(snapshot, destination, reuse=True)
+    publish_bytes((snapshot.content_hash + "\n").encode("ascii"), directory / "active", replace=True)
+    return snapshot, destination

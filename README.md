@@ -319,14 +319,16 @@ Slots take the profiles in order and cycle when `-n` is larger. Claude efforts a
 `agent-1 Claude Opus 5.5 Low`. When the CLI reports the model it actually used (Claude does,
 so an alias like `opus` resolves to `claude-opus-5-5`), that model is shown and stored.
 
-### Offline Model Registry
+### Model Registry
 
-`orch models list` inspects the bundled provider metadata; `orch models show
-PROVIDER/MODEL_ID` includes evidence and explicit unknowns. Validate a reviewed update
-with `orch models validate FILE`, then copy it to a new snapshot using `orch models
-import FILE --output NEW_FILE`. Use `--registry FILE` with list/show to inspect it.
-These offline commands do not open the database, enable models or change execution,
-model overrides, pricing or user policy. See the [registry contract and limitations](docs/model-registry.md).
+`orch models list` inspects the selected registry. `orch models show PROVIDER/MODEL_ID`
+includes field evidence. Run `orch models refresh --providers openai,anthropic
+--output ./registry-candidates --json` to collect public provider metadata and
+write a candidate and report. Review with `orch models diff OLD CANDIDATE` and
+`orch models validate CANDIDATE`, then use `orch models activate CANDIDATE` to
+select it for future routed runs. Check the selection with `orch models status`.
+Local execution authorization still requires the existing scoped evidence.
+See the [source coverage, activation and scheduling guide](docs/model-registry.md).
 
 Record an advisory model recommendation for each attempt with
 `orch run "..." --router shadow`. Add `--registry FILE` to pin a specific catalog.

@@ -334,6 +334,61 @@
               "uniqueItems": true,
               "minItems": 1
             }
+          },
+          "published": {
+            "description": "Supplementary provider-published facts. CLI fields describe the documented surface, and carry no local execution authority.",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "identity": {
+                "enum": [
+                  "exact",
+                  "moving_alias"
+                ]
+              },
+              "api_alias_target": {
+                "type": "string",
+                "minLength": 1
+              },
+              "api_replacements": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "api_retirement_not_before": {
+                "type": "string",
+                "format": "date"
+              },
+              "api_thinking": {
+                "enum": [
+                  "adaptive",
+                  "adaptive_always_on",
+                  "extended"
+                ]
+              },
+              "api_default_effort": {
+                "type": "string",
+                "minLength": 1
+              },
+              "codex_cli_listed": {
+                "const": true
+              },
+              "codex_cli_efforts": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "claude_code_alias_target": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       }

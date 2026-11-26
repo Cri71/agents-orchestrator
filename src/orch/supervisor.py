@@ -290,7 +290,7 @@ class Supervisor:
         from .router import ShadowRouter
 
         try:
-            snapshot = registry.load(self.cfg.registry_path)
+            snapshot, _, _ = registry.selection(self.cfg.registry_path)
             self.store.pin_registry(self.run_id, snapshot)
         except (ValueError, OSError, sqlite3.Error) as exc:
             if self.cfg.router != "rules":

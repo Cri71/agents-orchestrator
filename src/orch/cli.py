@@ -35,7 +35,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="observe model selection or opt in to live rules routing (default: off)")
     p.add_argument("--promotion", help="inspect a promotion ID on a refused adaptive live request")
     p.add_argument("--registry", type=Path,
-                   help="registry snapshot for shadow or rules routing (default: bundled)")
+                   help="registry snapshot for shadow or rules routing (default: active or bundled)")
     p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
                    help="ranking policy for shadow or rules routing (default: balanced)")
     p.add_argument("--calibration", type=Path, help="freeze an explicit Phase 4B artifact for adaptive shadow")
@@ -197,14 +197,29 @@ def build_parser() -> argparse.ArgumentParser:
     models = sub.add_parser("models", help="inspect model registry and execution evidence")
     model_commands = models.add_subparsers(dest="models_cmd", required=True)
     listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
-    listing.add_argument("--registry", type=Path, help="registry JSON (default: bundled snapshot)")
+    listing.add_argument("--registry", type=Path, help="registry JSON (default: active or bundled snapshot)")
     listing.add_argument("--json", action="store_true", help="print the complete snapshot as JSON")
     model = model_commands.add_parser("show", help="show a model's facts and evidence")
     model.add_argument("identity", metavar="PROVIDER/MODEL_ID")
     model.add_argument("--version", help="exact version when an identity has several records")
-    model.add_argument("--registry", type=Path, help="registry JSON (default: bundled snapshot)")
+    model.add_argument("--registry", type=Path, help="registry JSON (default: active or bundled snapshot)")
     validate = model_commands.add_parser("validate", help="validate a registry without changing it")
     validate.add_argument("path", type=Path)
+    refresh = model_commands.add_parser("refresh", help="collect public provider facts and publish a candidate")
+    refresh.add_argument("--providers", default="openai,anthropic", help="comma-separated providers")
+    refresh.add_argument("--output", type=Path, help="candidate directory (default: registry state/candidates)")
+    refresh.add_argument("--registry", type=Path, help="reviewed base (default: active or bundled)")
+    refresh.add_argument("--stale-days", type=int, default=30, help="unverified evidence age threshold")
+    refresh.add_argument("--dry-run", action="store_true", help="fetch and compare without writing files")
+    difference = model_commands.add_parser("diff", help="compare two validated registries offline")
+    difference.add_argument("old", type=Path)
+    difference.add_argument("new", type=Path)
+    activate = model_commands.add_parser("activate", help="select a validated registry for future runs")
+    activate.add_argument("path", type=Path)
+    status = model_commands.add_parser("status", help="show selected registry and offline evidence age")
+    status.add_argument("--stale-days", type=int, default=30, help="evidence age threshold")
+    for command in (refresh, difference, activate, status, validate):
+        command.add_argument("--json", action="store_true", help="print machine-readable output")
     importing = model_commands.add_parser("import", help="validate and copy to a new snapshot file")
     importing.add_argument("path", type=Path)
     importing.add_argument("--output", type=Path, required=True,
@@ -422,11 +437,18 @@ def cmd_models(args: argparse.Namespace) -> int:
             snapshot = registry.import_snapshot(args.path, args.output)
             print(f"Imported {snapshot.content_hash} to {args.output}; not activated")
             return 0
-        snapshot = registry.load(args.path if args.models_cmd == "validate" else args.registry)
+        if args.models_cmd in ("refresh", "diff", "activate", "status"):
+            return _cmd_registry_maintenance(args)
+        snapshot = (registry.load(args.path) if args.models_cmd == "validate"
+                    else registry.selection(args.registry)[0])
         data = snapshot.as_dict()
         if args.models_cmd == "validate":
-            print(f"Valid registry format {data['format_version']}: "
-                  f"{len(data['models'])} models; sha256 {snapshot.content_hash}")
+            if args.json:
+                print(json.dumps({"valid": True, "format_version": data["format_version"],
+                                  "models": len(data["models"]), "content_hash": snapshot.content_hash}))
+            else:
+                print(f"Valid registry format {data['format_version']}: "
+                      f"{len(data['models'])} models; sha256 {snapshot.content_hash}")
         elif args.models_cmd == "show":
             model = snapshot.find(args.identity, args.version)
             ids = {sid for refs in model["evidence"].values() for sid in refs}
@@ -446,8 +468,92 @@ def cmd_models(args: argparse.Namespace) -> int:
             console.print(table)
         return 0
     except (registry.Invalid, OSError) as exc:
-        print(f"orch models: {exc}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"outcome": "error", "message": str(exc)}))
+        else:
+            print(f"orch models: {exc}", file=sys.stderr)
         return 2
+
+
+def _cmd_registry_maintenance(args: argparse.Namespace) -> int:
+    from . import registry
+    from . import registry_refresh as refresh
+    from .registry_sources import timestamp
+
+    command = args.models_cmd
+    if getattr(args, "stale_days", 0) not in range(36601):
+        raise registry.Invalid("--stale-days must be between 0 and 36600")
+    if command == "refresh":
+        providers = tuple(dict.fromkeys(p.strip() for p in args.providers.split(",")))
+        if not all(p in refresh.PROVIDERS for p in providers):
+            raise registry.Invalid("--providers must contain only openai and/or anthropic")
+        base, _, _ = registry.selection(args.registry)
+        candidate, report = refresh.refresh(base, providers, stale_days=args.stale_days)
+        if not args.dry_run:
+            output = args.output if args.output is not None else registry.state_directory() / "candidates"
+            report = refresh.publish(output, candidate, report)
+        code = refresh.EXIT_CODES[report["outcome"]]
+    elif command == "diff":
+        candidate = registry.load(args.new)
+        report = refresh.diff(registry.load(args.old), candidate)
+        report["freshness"] = refresh.freshness(candidate, timestamp(), 30)
+        code = 0
+    else:
+        if command == "activate":
+            snapshot, path = registry.activate(args.path)
+            selected = "active"
+        else:
+            snapshot, path, selected = registry.selection()
+        report = {"selection": selected, "path": str(path), "content_hash": snapshot.content_hash,
+                  "models": len(snapshot.as_dict()["models"])}
+        if command == "status":
+            report["freshness"] = refresh.freshness(snapshot, timestamp(), args.stale_days)
+        code = 0
+    if args.json:
+        print(json.dumps(report, ensure_ascii=True, indent=2))
+    elif command in ("refresh", "diff"):
+        _print_registry_report(report)
+    else:
+        print(f"{report['selection']} registry {report['content_hash']} at {report['path']} "
+              f"({report['models']} models)")
+        if command == "status":
+            _print_registry_freshness(report["freshness"])
+    return code
+
+
+def _print_registry_freshness(fields) -> None:
+    for status in ("stale", "unknown"):
+        count = sum(field["status"] == status for field in fields)
+        if count:
+            print(f"{count} {status} fact(s). Use --json to see the affected fields.")
+
+
+def _print_registry_report(report) -> None:
+    changes = report["changes"]
+    print(f"{report.get('outcome', 'diff')}: {len(changes)} change(s)")
+    print(f"{report['base_hash']} -> {report['candidate_hash']}")
+    for row in changes:
+        subject = f"{row['provider']}/{row['model_id']}"
+        if row["version"]:
+            subject += "@" + row["version"]
+        print(f"  {row['category']} {json.dumps(subject)} {json.dumps(row['field'])} "
+              f"{json.dumps(row['old'])} -> {json.dumps(row['new'])}")
+    for error in report.get("source_failures", []):
+        print(f"  {error['outcome']} {error['source']}: {error['message']}")
+    for conflict in report.get("conflicts", []):
+        claims = [claim["value"] for claim in conflict["claims"]]
+        print(f"  {conflict['category']} {conflict['provider']}/{conflict['model_id']} "
+              f"{conflict['field']}: {conflict['message']} {json.dumps(claims)}")
+    if failure := report.get("validation_failure"):
+        print(f"  {failure['message']}")
+    if "sources" in report:
+        print(f"{len(report['sources'])} parsed source(s). Use --json for provenance and coverage.")
+    if "freshness" in report:
+        _print_registry_freshness(report["freshness"])
+    if path := report.get("candidate_path"):
+        print(f"Candidate {path}")
+    if path := report.get("report_path"):
+        print(f"Report {path}")
 
 
 def cmd_model_evidence(args: argparse.Namespace) -> int:
@@ -697,7 +803,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
             if len(profiles) != 1:
                 raise ValueError("--agent must specify one exact profile")
             ref = asyncio.run(verify(Config(cwd=args.cwd.resolve(), workspace="shared"),
-                                     registry.load(args.registry), profiles[0], args.estimate_usd))
+                                     registry.selection(args.registry)[0], profiles[0], args.estimate_usd))
         except (RoutingUnavailable, OSError, ValueError) as exc:
             print(f"orch routing: {exc}", file=sys.stderr)
             return 2
