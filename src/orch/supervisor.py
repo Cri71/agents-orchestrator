@@ -128,6 +128,7 @@ class Supervisor:
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
         self._shadow: ShadowRouter | None = None
         self._shadow_cli_versions: dict[str, str | None] = {}
+        self._shadow_codex = None
         self._adaptive_invocation: Invocation | None = None
         self._adaptive_context: dict = {}
         self._adaptive_profiles: tuple[AgentProfile, ...] = ()
@@ -190,6 +191,11 @@ class Supervisor:
                 cli_versions = decision["context"]["cli_versions"]
             else:
                 cli_versions = await self._cli_versions()
+            if (self.cfg.router == "shadow" and "codex" in cli_versions
+                    and self._shadow is not None and self._shadow.snapshot is not None):
+                from .codex_capability import inspect
+
+                self._shadow_codex = await asyncio.to_thread(inspect, self.cfg)
             self._shadow_cli_versions = cli_versions
             self.store.update_run(self.run_id, cli_versions=json.dumps(cli_versions))
             if workspace == "worktree":
@@ -1089,13 +1095,32 @@ class Supervisor:
                                        for p, env in environments.items()}
             context["review_attestations"] = {p.spec: context["attestations"][p.spec]
                                               for p in reviewers}
+        if self._shadow_codex is not None and invocation is None and not adaptive:
+            from .attestations import compatibility
+            from .eligibility import Environment
+
+            environments, diagnostics = {}, {}
+            for candidate in dict.fromkeys(p for p in pool if p.backend == "codex"):
+                check = compatibility(self.cfg, self._shadow.snapshot, candidate, self._shadow_codex,
+                                      now=context["evaluated_at"], workspace=context["workspace"],
+                                      read_only=read_only, permission=context["permission_profile"],
+                                      requirements=requirements)
+                diagnostic = {key: value for key, value in check.items() if key != "receipt"}
+                if receipt := check.get("receipt"):
+                    diagnostic["attestation"] = receipt["attestation"]
+                    diagnostic["verification_registry_hash"] = receipt["registry_hash"]
+                diagnostics[candidate.spec] = diagnostic
+                environments[candidate] = Environment(
+                    now=context["evaluated_at"], invocation_check=("unknown", check["status"]))
+            if diagnostics:
+                context["codex_verification"] = diagnostics
         reserves = RequiredReserves("required" if reserve_review else "disabled", reserve_quotes)
         # The current Predictor measures worker history. Do not pass it off as role evidence.
         predictor = self.sched.pred if role == "worker" and self.sched else None
         try:
             decision = self._shadow.observe(pool, planned, predictor, context, requirements=requirements,
                                             budget=state, reserves=reserves, estimates=estimates,
-                                            **({"environments": environments} if rules or adaptive else {}))
+                                            **({"environments": environments} if environments is not None else {}))
             if self.cfg.router == "shadow" and not adaptive:
                 from .router import encode
                 encode(decision)  # retain the original shadow serialization failure boundary

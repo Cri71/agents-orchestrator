@@ -283,8 +283,16 @@ def build_parser() -> argparse.ArgumentParser:
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
     routing_show = routing_commands.add_parser("show")
-    verify_access = routing_commands.add_parser("verify", help="verify an exact Claude model with one authorised call")
-    verify_access.add_argument("--agent", required=True, metavar="claude:MODEL[:EFFORT]")
+    capabilities = routing_commands.add_parser("capabilities", help="inspect Codex and local verification receipts")
+    capabilities.add_argument("--backend", choices=("codex",), default="codex")
+    capabilities.add_argument("--agent", action="append", default=[], metavar="codex:MODEL:EFFORT")
+    capabilities.add_argument("--attestation", metavar="SHA256", help="inspect a historical Codex receipt")
+    capabilities.add_argument("--registry", type=Path)
+    capabilities.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
+    capabilities.add_argument("--json", action="store_true")
+    verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
+    verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
+    verify_access.add_argument("--auth", choices=("api-key",), help="required for Codex verification")
     verify_access.add_argument("--registry", type=Path)
     verify_access.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     verify_access.add_argument("--estimate-usd", required=True, type=float,
@@ -791,6 +799,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
         return cmd_prospective(args)
     if args.routing_cmd in ("validate", "evaluate", "promotion-status"):
         return cmd_adaptive_analysis(args)
+    if args.routing_cmd == "capabilities":
+        return _cmd_codex_capabilities(args)
     if args.routing_cmd == "verify":
         from . import registry
         from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, verify
@@ -804,11 +814,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 raise ValueError("--agent must specify one exact profile")
             cwd = args.cwd.resolve()
             snapshot, _, _ = registry.selection(args.registry, write_roots=(cwd, *SANDBOX_TEMP_ROOTS))
-            ref = asyncio.run(verify(Config(cwd=cwd, workspace="shared"), snapshot, profiles[0], args.estimate_usd))
+            cfg = Config(cwd=cwd, workspace="shared")
+            profile, = profiles
+            if profile.backend == "codex":
+                from . import attestations
+
+                outcome = asyncio.run(attestations.verify(cfg, snapshot, profile, args.estimate_usd,
+                                                          confirm=True, authentication=args.auth))
+            else:
+                if args.auth:
+                    raise ValueError("--auth is only supported for Codex verification")
+                ref = asyncio.run(verify(cfg, snapshot, profile, args.estimate_usd))
+                outcome = {"attestation": ref, "profile": profile.spec}
         except (RoutingUnavailable, OSError, ValueError) as exc:
             print(f"orch routing: {exc}", file=sys.stderr)
             return 2
-        print(json.dumps({"attestation": ref, "profile": profiles[0].spec}))
+        print(json.dumps(outcome))
         return 0
     try:
         store = Store(args.db or default_db_path(), read_only=True)
@@ -823,6 +844,46 @@ def cmd_routing(args: argparse.Namespace) -> int:
         print(f"orch routing: no decision #{args.decision_id}", file=sys.stderr)
         return 1
     print(json.dumps(decision, indent=2))
+    return 0
+
+
+def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
+    from . import attestations, codex_capability, registry
+    from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable
+
+    try:
+        cfg = Config(cwd=args.cwd.resolve(), workspace="shared")
+        profiles = tuple(dict.fromkeys(p for spec in args.agent for p in parse_spec(spec)))
+        if any(p.backend != "codex" for p in profiles):
+            raise ValueError("capability inspection accepts Codex profiles only")
+        if args.attestation:
+            report = attestations.show(cfg, args.attestation)
+        else:
+            snapshot, _, _ = registry.selection(args.registry, write_roots=(cfg.cwd, *SANDBOX_TEMP_ROOTS))
+            capability = codex_capability.inspect(cfg)
+            model_fields = ("identity", "api_alias_target", "codex_cli_listed", "codex_cli_efforts")
+            published = [{"model": model["model_id"], "version": model["version"],
+                          **{field: model["published"].get(field) for field in model_fields}}
+                         for model in snapshot.as_dict()["models"] if model["provider"] == "openai"
+                         and model.get("published", {}).get("codex_cli_listed")]
+            report = {**capability.public(), "registry_hash": snapshot.content_hash,
+                      "published_models": published,
+                      "profiles": [{"profile": p.spec,
+                                    **attestations.compatibility(cfg, snapshot, p, capability)}
+                                   for p in profiles]}
+    except (OSError, ValueError, RoutingUnavailable, KeyError, TypeError, RecursionError) as exc:
+        if args.attestation:
+            print("orch routing: attestation_unverifiable", file=sys.stderr)
+        else:
+            print(f"orch routing: {exc}", file=sys.stderr)
+        return 2
+    if args.json or args.attestation:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Codex {report['version'] or 'unknown'} · {report['verification_support']}")
+        print(f"Authentication {report['authentication']} · {len(report['published_models'])} published listings")
+        for entry in report["profiles"]:
+            print(f"{entry['profile']}  {entry['status']}")
     return 0
 
 

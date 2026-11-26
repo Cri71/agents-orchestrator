@@ -92,6 +92,7 @@ class Environment:
     evidence: tuple[LocalEvidence, ...] = ()
     read_only: bool = False
     tool_policy_hash: str | None = None
+    invocation_check: tuple[Status, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -164,11 +165,12 @@ def evaluate_eligibility(
             add(name, state, f"{name}_{'incompatible' if state == 'unsupported' else state}", req)
     if environment.passthrough:
         add("invocation", "unknown", "cli_passthrough_unverified")
+    elif environment.invocation_check:
+        add("invocation", *environment.invocation_check)
     if environment.cli_version is None:
         add("cli_version", "unknown", "cli_version_unverified")
 
-    models = registry_snapshot.as_dict()["models"] if registry_snapshot is not None else []
-    matches = [m for m in models if m["model_id"] == profile.model]
+    matches = registry_snapshot.records(profile.model) if registry_snapshot is not None else []
     model = matches[0] if len(matches) == 1 else None
     identity = None
     if model is None:
@@ -236,10 +238,12 @@ def evaluate_eligibility(
         local(f"tool:{req.value}", lambda e: dict(e.tools).get(req.value), req,
               published=True)  # tools are observed at the adapter, including permissions
     if profile.effort is not None:
-        efforts = model["reasoning_efforts"] if model else None
+        effort_path = "/published/codex_cli_efforts" if profile.backend == "codex" else "/reasoning_efforts"
+        efforts = ((model.get("published", {}).get("codex_cli_efforts") if profile.backend == "codex"
+                    else model["reasoning_efforts"]) if model else None)
         local("effort", lambda e: profile.effort in e.efforts if e.efforts is not None else None, unsupported="effort_unsupported",
               published=profile.effort in efforts if efforts is not None else None,
-              source=refs("/reasoning_efforts"))
+              source=refs(effort_path))
 
     for name, req in (("context_tokens", requirements.context_tokens),
                       ("output_tokens", requirements.output_tokens)):

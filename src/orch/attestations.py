@@ -1,0 +1,282 @@
+"""Scoped Codex verification receipts under the existing routing authority."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from contextlib import contextmanager
+from math import isfinite
+from pathlib import Path
+
+from . import codex_capability as codex
+from . import live_routing, registry
+
+FORMAT = 2
+BINDING_VERSION = 1
+DIGEST = re.compile(r"[0-9a-f]{64}")
+TEXT = ("text_input", "text_output")
+
+
+def _canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _sign(key: bytes, purpose: bytes, value: bytes) -> str:
+    return hmac.digest(key, purpose + b"\0" + value, "sha256").hex()
+
+
+def _projection(snapshot, profile) -> dict:
+    if profile.backend != "codex" or not profile.model or not profile.effort or not codex.MODEL_ID.fullmatch(
+        profile.model
+    ):
+        raise live_routing.RoutingUnavailable("codex_exact_profile_required")
+    matches = snapshot.records(profile.model)
+    if len(matches) != 1 or matches[0]["provider"] != "openai":
+        raise live_routing.RoutingUnavailable("codex_registry_identity_unverified")
+    model, = matches
+    published = model.get("published", {})
+    efforts = published.get("codex_cli_efforts")
+    if not published.get("codex_cli_listed") or efforts is None:
+        raise live_routing.RoutingUnavailable("codex_published_profile_unknown")
+    if profile.effort not in efforts:
+        raise live_routing.RoutingUnavailable("effort_unsupported")
+    life = model["lifecycle"]
+    if (life["status"] in ("deprecated", "retired")
+            or model["availability"]["api"] is False or model["availability"]["cli"] is False):
+        raise live_routing.RoutingUnavailable("codex_model_unavailable")
+    if (model["backends"].get("codex") is False
+            or any(model["capabilities"].get(name) is False for name in TEXT)):
+        raise live_routing.RoutingUnavailable("codex_capability_unsupported")
+    return {
+        "identity": [model["provider"], profile.model, model["version"]],
+        "stability": published.get("identity"), "alias_target": published.get("api_alias_target"),
+        "lifecycle": life["status"], "retired_at": life["retired_at"],
+        "api_available": model["availability"]["api"], "cli_available": model["availability"]["cli"],
+        "backend_compatible": model["backends"].get("codex"),
+        "listed_effort": profile.effort, "text": {name: model["capabilities"].get(name) for name in TEXT},
+    }
+
+
+def _check_date(projection: dict, now: float) -> None:
+    today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date().isoformat()
+    if projection["retired_at"] and projection["retired_at"] <= today:
+        raise live_routing.RoutingUnavailable("codex_model_unavailable")
+
+
+def _binding(cfg, profile, capability, projection, seal, credential) -> dict:
+    return {
+        "version": BINDING_VERSION, "method": codex.METHOD, "profile": profile.spec,
+        "registry_facts": projection,
+        "invocation": {
+            "authentication": "api_key", "credential_scope": _sign(seal, b"credential", credential.encode()),
+            "cli_version": capability.version, "executable": _digest([str(capability.path), capability.executable]),
+            "operator_workspace": _digest(str(cfg.cwd.resolve(strict=True))),
+            "sandbox": "read-only", "workspace": "disposable", "approval": "never",
+            "arguments": codex.command_arguments(cfg, profile),
+        },
+    }
+
+
+def _boot_clock() -> tuple[str | None, float]:
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return None, time.monotonic()
+    return _digest(boot) if boot else None, time.monotonic()
+
+
+@contextmanager
+def _storage(cfg, *, create=False):
+    root = live_routing._directory().absolute()
+    workspace = cfg.cwd.resolve(strict=True)
+    registry._safe_state_path(root, (workspace, *live_routing.SANDBOX_TEMP_ROOTS))
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    live_routing._private(root.lstat(), directory=True)
+    with registry._state_dir(root) as parent:
+        directory = root / "codex-v2"
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        with registry._state_dir("codex-v2", parent=parent) as fd:
+            live_routing._private(os.fstat(fd), directory=True)
+            if create:
+                try:
+                    registry.publish_bytes(secrets.token_bytes(32), directory / "seal")
+                except FileExistsError:
+                    pass
+            with registry._state_file("seal", fd) as file:
+                live_routing._private(os.fstat(file.fileno()))
+                seal = file.read(33)
+            if len(seal) != 32:
+                raise ValueError("invalid seal")
+            yield directory, fd, seal
+
+
+def _read(fd: int, name: str, limit: int) -> bytes:
+    with registry._state_file(name, fd) as file:
+        live_routing._private(os.fstat(file.fileno()))
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversized receipt")
+    return data
+
+
+def _receipt(fd: int, seal: bytes, ref: str) -> dict:
+    if not DIGEST.fullmatch(ref):
+        raise ValueError("invalid receipt ID")
+    raw = _read(fd, f"receipt-{ref}.json", 16384)
+    if not hmac.compare_digest(ref, _sign(seal, b"receipt", raw)):
+        raise ValueError("invalid receipt authentication")
+    data = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant)
+    binding = data["binding"]
+    if (type(data["version"]) is not int or data["version"] != FORMAT
+            or type(binding["version"]) is not int or binding["version"] != BINDING_VERSION
+            or binding["method"] != codex.METHOD):
+        raise ValueError("unsupported attestation version or method")
+    if data["binding_digest"] != _digest(binding):
+        raise ValueError("invalid binding digest")
+    return data
+
+
+def _public(data: dict, ref: str) -> dict:
+    return {
+        "attestation": ref, "format_version": FORMAT, "binding_digest": data["binding_digest"],
+        "profile": data["binding"]["profile"], "method": data["binding"]["method"],
+        "registry_hash": data["registry_hash"], "verified_at": data["verified_at"],
+        "expires_at": data["verified_at"] + live_routing.VALID_FOR,
+        "cli_version": data["binding"]["invocation"]["cli_version"], "authentication": "api_key",
+        "scope": "disposable_read_only", "verified_request": data["verified_request"],
+        "arguments": data["binding"]["invocation"]["arguments"],
+        "verification_estimate_usd": data["verification_estimate_usd"], "budget_evidence": None,
+    }
+
+
+def _latest_name(profile) -> str:
+    return f"latest-{_digest(profile.spec)}"
+
+
+def _applicable(data, binding, now, clock) -> str:
+    old = data["binding"]
+    if old["invocation"] != binding["invocation"]:
+        return ("attestation_account_changed" if old["invocation"]["credential_scope"]
+                != binding["invocation"]["credential_scope"] else "attestation_invocation_changed")
+    if old != binding:
+        return "attestation_registry_binding_changed"
+    verified_at = data["verified_at"]
+    boot, ticks = clock
+    if (not isfinite(now) or now < verified_at
+            or (boot is not None and boot == data["boot"] and ticks < data["monotonic"])):
+        return "attestation_clock_rollback"
+    if (now >= verified_at + live_routing.VALID_FOR or (boot is not None and boot == data["boot"]
+            and ticks >= data["monotonic"] + live_routing.VALID_FOR)):
+        return "attestation_expired"
+    return "attestation_request_verified"
+
+
+def _requirement_gaps(profile, requirements, workspace, permission) -> list[str]:
+    gaps = [req.value for req in requirements.capabilities if req.value not in TEXT and req.mandatory]
+    gaps.extend(f"tool:{req.value}" for req in requirements.tools if req.mandatory)
+    gaps.extend(name for name in ("context_tokens", "output_tokens", "quality_floor", "budget_basis")
+                if (req := getattr(requirements, name)) is not None and req.mandatory)
+    for name, value in (("workspace", workspace), ("permission", permission)):
+        requirement = getattr(requirements, name)
+        if requirement and requirement.mandatory and requirement.value != value:
+            gaps.append(name)
+    if (allowed := requirements.allowed_backends) and allowed.mandatory and profile.backend not in allowed.value:
+        gaps.append("backend")
+    if (pin := requirements.pin) and any(
+        (required := getattr(pin.value, field)) is not None and required != getattr(profile, field)
+        for field in ("backend", "model", "effort")
+    ):
+        gaps.append("pin")
+    return gaps
+
+
+def compatibility(cfg, snapshot, profile, capability, *, now=None, workspace="disposable",
+                  read_only=True, permission="read-only", requirements=None) -> dict:
+    """Evaluate current applicability without granting strict eligibility or a cost quote."""
+    now = time.time() if now is None else now
+    if snapshot is None:
+        return {"status": "registry_unavailable"}
+    try:
+        projection = _projection(snapshot, profile)
+        _check_date(projection, now)
+        if capability.reason != "supported" or not codex.current(cfg, capability):
+            return {"status": capability.reason if capability.reason != "supported"
+                    else "codex_invocation_context_changed"}
+        credential = codex.configured_key()
+        if not credential:
+            return {"status": "codex_api_key_required"}
+        with _storage(cfg) as (_, fd, seal):
+            ref = _read(fd, _latest_name(profile), 64).decode("ascii")
+            data = _receipt(fd, seal, ref)
+            binding = _binding(cfg, profile, capability, projection, seal, credential)
+            status = _applicable(data, binding, now, _boot_clock())
+        gaps = [] if requirements is None else _requirement_gaps(profile, requirements, workspace, permission)
+        applicable_scope = workspace == "disposable" and read_only and permission == "read-only"
+        return {
+            "status": status if applicable_scope or status != "attestation_request_verified"
+            else "attestation_invocation_scope_mismatch",
+            "verification_scope_status": status,
+            "receipt": _public(data, ref),
+            "strict_eligibility_evidence": False,
+            "unverified_requirements": ["served_model", "served_effort", *gaps],
+        }
+    except live_routing.RoutingUnavailable as exc:
+        return {"status": str(exc)}
+    except FileNotFoundError:
+        return {"status": "attestation_missing"}
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return {"status": "attestation_unverifiable"}
+
+
+def show(cfg, ref: str) -> dict:
+    with _storage(cfg) as (_, fd, seal):
+        return _public(_receipt(fd, seal, ref), ref)
+
+
+async def verify(cfg, snapshot, profile, estimate: float, *, confirm: bool, authentication: str | None) -> dict:
+    if confirm is not True:
+        raise live_routing.RoutingUnavailable("codex_model_call_confirmation_required")
+    if authentication != "api-key":
+        raise live_routing.RoutingUnavailable("codex_explicit_api_key_authentication_required")
+    if type(estimate) not in (int, float) or not isfinite(estimate) or estimate <= 0:
+        raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
+    projection = _projection(snapshot, profile)
+    started = time.time()
+    _check_date(projection, started)
+    credential = codex.configured_key()
+    if not credential:
+        raise live_routing.RoutingUnavailable("codex_api_key_required")
+    capability = codex.inspect(cfg)
+    if capability.reason != "supported":
+        raise live_routing.RoutingUnavailable(capability.reason)
+    with _storage(cfg, create=True) as (directory, fd, seal):
+        binding = _binding(cfg, profile, capability, projection, seal, credential)
+        request = await codex.witness(cfg, capability, profile, credential)
+        boot, ticks = _boot_clock()
+        now = time.time()
+        if now < started:
+            raise live_routing.RoutingUnavailable("attestation_clock_rollback")
+        data = {
+            "version": FORMAT, "registry_hash": snapshot.content_hash, "binding": binding,
+            "binding_digest": _digest(binding), "verified_at": now, "boot": boot, "monotonic": ticks,
+            "verification_estimate_usd": str(estimate), "verified_request": request,
+        }
+        raw = _canonical(data)
+        ref = _sign(seal, b"receipt", raw)
+        registry.publish_bytes(raw, directory / f"receipt-{ref}.json", reuse=True)
+        os.fsync(fd)
+        registry.publish_bytes(ref.encode("ascii"), directory / _latest_name(profile), replace=True)
+        os.fsync(fd)
+    return _public(data, ref)
