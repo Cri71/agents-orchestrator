@@ -191,10 +191,20 @@ orch models activate "$previous"    # rollback
 Use the reviewed paths from `models status` and the refresh report for
 `previous` and `candidate`. Activation validates the file, retains a canonical
 copy in the registry state's `snapshots/` directory, and atomically replaces
-the selection pointer. The state directory defaults to
+the selection pointer. A file named by its content hash must match that hash
+at activation. The retained snapshot is synced before the pointer is replaced.
+The state directory defaults to
 `~/.orch/model-registry`. Set `ORCH_REGISTRY_STATE` to a private directory for
 an isolated run or installation. A missing selection starts at the bundled
-snapshot. Inspection and refresh report an invalid selection as an error. Activating the original
+snapshot. Inspection and refresh report an invalid selection as an error. Use
+an operator-owned directory on the WSL Linux filesystem. Managed state rejects
+symlink paths, linked or non-regular snapshots and pointers, and directories
+writable by other users. Routed runs and account-access verification reject
+implicit state inside the agent workspace or temporary write roots. Explicit registry overrides remain operator inputs and should be kept in
+trusted storage. Unsandboxed commands and other processes running as the operator
+can write files that this account owns.
+
+Activating the original
 bundled path or any retained copy restores that snapshot without rewriting it.
 
 Future `shadow` and `rules` runs and `orch routing verify` resolve the active
@@ -203,9 +213,19 @@ continue to use their explicit registry or original bootstrap defaults.
 Existing runs retain their pinned bytes and hash. Local attestations are
 keyed by snapshot hash, exact profile and invocation scope. A different hash,
 even from a pricing-only update, requires an applicable attestation for that
-hash before rules routing can use the profile. Rolling back makes any still
-valid old attestation available in its original scope. There is no automatic
-activation, re-verification or profile enrollment.
+hash before rules routing can use the profile. This affects every attestation
+for the previous hash, including when the change is a price update for an unrelated
+model. Re-verification requires an explicitly authorized model call and can incur
+charges for each profile and invocation scope. A freshness-only report keeps the
+prior hash. Moving aliases are refused by local verification. Rolling back
+makes an old attestation available within its original scope and validity window.
+
+A future compatibility design could key attestations by a versioned projection of
+the exact model identity and the eligibility fields actually relied on, alongside
+the existing profile and invocation scope. Keep the original snapshot hash for
+run pinning and replay. Require new verification for a changed exact identity,
+alias target, relevant eligibility field or scope. Existing attestations would
+continue to use their original full-hash key.
 
 ### Official sources and coverage
 
@@ -217,7 +237,10 @@ activation, re-verification or profile enrollment.
 | Claude Code | [Model configuration](https://code.claude.com/docs/en/model-config.md) | Explicit `opus`, `sonnet` and `haiku` resolutions for the Anthropic API backend when the documented model name maps unambiguously to an API ID. Other Claude Code backends can resolve differently. |
 
 API availability is reported where the supported lifecycle evidence establishes
-it. A catalogue listing alone leaves it unknown. Missing expiry dates, exact
+it. OpenAI notice dates are associated with the corresponding confirmed
+shutdown announcement. Earlier tentative dates and notices for other API
+surfaces remain in the linked source. A catalogue listing alone leaves API
+availability unknown. Missing expiry dates, exact
 versions, limits and effort lists remain unknown. A dated snapshot inherits
 no specs from a moving alias. Only direct first-party API lifecycle appears
 in `lifecycle`; CLI account access and third-party availability remain

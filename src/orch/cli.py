@@ -793,7 +793,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         return cmd_adaptive_analysis(args)
     if args.routing_cmd == "verify":
         from . import registry
-        from .live_routing import RoutingUnavailable, verify
+        from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, verify
 
         if not args.confirm_model_call:
             print("orch routing: --confirm-model-call is required and may incur charges", file=sys.stderr)
@@ -802,8 +802,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
             profiles = parse_spec(args.agent)
             if len(profiles) != 1:
                 raise ValueError("--agent must specify one exact profile")
-            ref = asyncio.run(verify(Config(cwd=args.cwd.resolve(), workspace="shared"),
-                                     registry.selection(args.registry)[0], profiles[0], args.estimate_usd))
+            cwd = args.cwd.resolve()
+            snapshot, _, _ = registry.selection(args.registry, write_roots=(cwd, *SANDBOX_TEMP_ROOTS))
+            ref = asyncio.run(verify(Config(cwd=cwd, workspace="shared"), snapshot, profiles[0], args.estimate_usd))
         except (RoutingUnavailable, OSError, ValueError) as exc:
             print(f"orch routing: {exc}", file=sys.stderr)
             return 2

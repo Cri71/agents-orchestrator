@@ -168,7 +168,7 @@ class Supervisor:
                  f"{self.cfg.cwd}: {lineup}")
         try:
             if self.cfg.router != "off":
-                self._pin_registry()
+                self._pin_registry(workspace)
             if self._shadow and self._shadow.adaptive_policy is not None:
                 self._prepare_adaptive_shadow(workspace)
                 cfg_dict["adaptive_calibration"] = {
@@ -285,12 +285,16 @@ class Supervisor:
             self.store.update_run(self.run_id, status=phase)
         self.log(f"phase: {phase}")
 
-    def _pin_registry(self) -> None:
+    def _pin_registry(self, workspace: str) -> None:
         from . import registry
+        from .live_routing import SANDBOX_TEMP_ROOTS
         from .router import ShadowRouter
 
         try:
-            snapshot, _, _ = registry.selection(self.cfg.registry_path)
+            roots = (self.cfg.cwd.resolve(), *SANDBOX_TEMP_ROOTS)
+            if self.cfg.registry_path is None and workspace == "worktree" and (root := repo_root(self.cfg.cwd)):
+                roots += (root.resolve() / ".orch" / "worktrees",)
+            snapshot, _, _ = registry.selection(self.cfg.registry_path, write_roots=roots)
             self.store.pin_registry(self.run_id, snapshot)
         except (ValueError, OSError, sqlite3.Error) as exc:
             if self.cfg.router != "rules":

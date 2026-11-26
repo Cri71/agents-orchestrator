@@ -12,7 +12,7 @@ from . import registry_sources as src
 
 ID = re.compile(src.SLUG)
 DATE_ID = re.compile(r"-(\d{4}-\d{2}-\d{2}|\d{8})$")
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 
 
 @dataclass
@@ -130,16 +130,18 @@ def openai_detail(text):
     details = section(text, "Model details")
     result = Claims()
     result.identity(model, "exact" if dated(model) else None)
-    for field, pattern in (
-        ("context_tokens", r"^- ([0-9][0-9,]{0,15}) context window$"),
-        ("output_tokens", r"^- ([0-9][0-9,]{0,15}) max output tokens$"),
-    ):
-        if value := re.search(pattern, details, re.MULTILINE):
+    for field, label in (("context_tokens", "context window"), ("output_tokens", "max output tokens")):
+        if value := re.search(rf"^- ([0-9,]{{1,16}}) {label}$", details, re.MULTILINE):
+            require(re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", value[1]),
+                    "malformed OpenAI token limit")
             result.put(model, f"/limits/{field}", int(value[1].replace(",", "")))
     for direction in ("input", "output"):
         if value := re.search(rf"^- {direction.title()} modalities: ([a-z, ]+)$", details, re.MULTILINE):
-            modalities = value[1].split(", ")
-            for kind in ("text", "image", "audio", "video"):
+            modalities = set(re.split(r" *, *", value[1].strip()))
+            known = {"text", "image", "audio", "video"}
+            if modalities - known:
+                result.gaps.append(f"Unrecognized OpenAI {direction} modality; omitted modalities stay unknown")
+            for kind in sorted(known if modalities <= known else modalities & known):
                 result.disputed(model, f"/capabilities/{kind}_{direction}", kind in modalities)
     for label, supported in (("Supported features", True), ("Unsupported features", False)):
         if re.search(rf"^## {label}$", text, re.MULTILINE):
@@ -168,8 +170,9 @@ def openai_detail(text):
         unique([version for version, _ in versions])
         for version, state in versions:
             if version != model:
-                result.identity(version, "exact" if dated(version) or (snapshot and snapshot[1] == version)
-                                else None)
+                legacy_snapshot = re.fullmatch(rf"{re.escape(model)}-[0-9]{{4}}", version)
+                exact = dated(version) or legacy_snapshot or (snapshot and snapshot[1] == version)
+                result.identity(version, "exact" if exact else None)
                 if state in ("Deprecated", "Shut down"):
                     result.put(version, "/lifecycle/status", "retired" if state == "Shut down" else "deprecated")
     if snapshot and snapshot[1] != model:
@@ -195,6 +198,25 @@ def openai_lifecycle(text):
         models = announced_ids(affected)
         if not models:
             continue
+        if "Earliest estimate" in shutdown:
+            result.gaps.append("Historical earliest-estimate rows do not confirm a final shutdown or notice date")
+            continue
+        if affected.endswith(" (Codex models)"):
+            result.gaps.append("Historical Codex-model API notices are outside the general API lifecycle scope")
+            continue
+        suffix = affected.rsplit(f"`{models[-1]}`", 1)[1].strip()
+        if len(models) == 1 and suffix.startswith("(including ") and suffix.endswith(
+            ", which point to this snapshot)"
+        ):
+            aliases = suffix.removeprefix("(including ").removesuffix(", which point to this snapshot)")
+            options = re.split(r",? and |, ", aliases)
+            if all(re.fullmatch(rf"`{src.SLUG}`", option) for option in options):
+                target = models[0]
+                result.identity(target, "exact")
+                for alias in map(literal, options):
+                    result.identity(alias, "moving_alias")
+                    result.disputed(alias, "/published/api_alias_target", target)
+                    models.append(alias)
         shutdown = day(shutdown, ("%b %d, %Y",))
         if not shutdown:
             result.gaps.append("Some OpenAI shutdown rows lack an exact date")
@@ -220,7 +242,8 @@ def openai_lifecycle(text):
 
 
 def price(value, anthropic=False):
-    value = re.sub(r"<sup>[1-9][0-9]*</sup>$", "", value)
+    if anthropic:
+        value = re.sub(r"<sup>[1-9][0-9]*</sup>$", "", value)
     if value in ("-", "—", "N/A"):
         return None
     match = re.fullmatch(r"\$((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)" + (" / MTok" if anthropic else ""), value)
@@ -413,9 +436,24 @@ def claude_prices(text, names):
     result = Claims(gaps=[("Only the Claude API base model table and prompt-cache durations are collected "
                            "(other modes, geography, tool fees and other platforms omitted)")])
     require("All prices are in USD" in text, "Claude price currency missing")
-    rows = table(section(text, "Model pricing"), "Model", "Base input tokens", "5m cache writes",
+    block = section(text, "Model pricing")
+    rows = table(block, "Model", "Base input tokens", "5m cache writes",
                  "1h cache writes", "Cache hits and refreshes", "Output tokens")
     unique([row[0] for row in rows], "duplicate Claude price rows")
+    annotations = dict(re.findall(r"^\*?<sup>([1-9][0-9]*) ([^\n<]+)</sup>\*? *$",
+                                  block, re.MULTILINE))
+
+    def rate(value, field):
+        note = re.search(r"<sup>([1-9][0-9]*)</sup>$", value)
+        if note:
+            explanation = annotations.get(note[1], "")
+            known = (field == "cache_read" and re.fullmatch(
+                r"Cache hits and refreshes on .+ are priced at [0-9.]+x the base input price\.", explanation
+            )) or (field in ("input", "output") and " is now the standard price." in explanation)
+            if not known:
+                result.gaps.append("Unrecognized Claude pricing annotation; affected rate left unknown")
+                return None
+        return price(value, anthropic=True)
     for label, inp, short, long, read, out in rows:
         name, _, qualifier = label.partition(" (")
         if name not in names:
@@ -432,7 +470,8 @@ def claude_prices(text, names):
         for duration, write in (("5m", short), ("1h", long)):
             scope = f"Claude API global base model table; {duration} prompt cache writes{context}"
             result.put(names[name], ("pricing", scope), price_row("anthropic-api", scope, [
-                price(value, anthropic=True) for value in (inp, out, read, write)
+                rate(value, field) for value, field in zip(
+                    (inp, out, read, write), ("input", "output", "cache_read", "cache_write"))
             ]))
     require(result.facts, "no Claude prices matched published model IDs")
     return result
@@ -483,6 +522,22 @@ def claude_code(text, names):
     return result
 
 
+def _prose(text):
+    """Exclude displayed examples from the document's asserted facts."""
+    lines = []
+    fence = None
+    for line in text.splitlines():
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = None
+        elif match:
+            fence = match[1]
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 @dataclass
 class Collection:
     documents: list = default_field(default_factory=list)
@@ -497,7 +552,7 @@ class Collection:
             })
             return Claims()
         try:
-            data = document.json() if url == src.CODEX else document.markdown()
+            data = document.json() if url == src.CODEX else _prose(document.markdown())
             claims = parser(data, *args)
         except src.ParseError as exc:
             self.failures.append({

@@ -48,6 +48,9 @@ def test_both_collectors_and_scoped_pricing(docs):
     exact = candidate.find("openai/gpt-example-2026-01-02")
     assert gpt["version"] is None
     assert exact["version"] == exact["model_id"]
+    legacy = candidate.find("openai/gpt-example-0314")
+    assert legacy["version"] == legacy["model_id"]
+    assert legacy["lifecycle"]["status"] == "retired"
     assert exact["limits"]["context_tokens"] is None
     assert gpt["published"]["api_alias_target"] == exact["model_id"]
     assert gpt["published"]["codex_cli_listed"] is True
@@ -280,9 +283,14 @@ def test_cli_refresh_dry_run_diff_and_status(docs, tmp_path, monkeypatch, capsys
 
 
 async def test_activation_changes_only_future_pins_and_keeps_profiles(docs, cfg, store, monkeypatch, tmp_path):
+    from orch import live_routing
     from orch.supervisor import Supervisor
 
+    # Keep the test's disposable parent separate from the simulated write roots.
+    monkeypatch.setattr(live_routing, "SANDBOX_TEMP_ROOTS", (tmp_path / "worker-tmp",))
     monkeypatch.setenv("ORCH_REGISTRY_STATE", str(tmp_path / "state"))
+    cfg.cwd = tmp_path / "workspace"
+    cfg.cwd.mkdir()
     cfg.router = "shadow"
     first = registry.load()
     updated, report = refresh.refresh(first, refresh.PROVIDERS, fetch=fixture_fetch(docs))
@@ -313,7 +321,7 @@ async def test_activation_changes_only_future_pins_and_keeps_profiles(docs, cfg,
 async def test_rules_attestation_remains_bound_to_reviewed_snapshot(tmp_path, monkeypatch):
     from time import time
 
-    from test_shadow_router import A, catalog
+    from test_shadow_router import A, B, catalog
 
     from orch import live_routing
     from orch.agents import AgentResult
@@ -331,19 +339,23 @@ async def test_rules_attestation_remains_bound_to_reviewed_snapshot(tmp_path, mo
         return AgentResult(status="ok", model_resolved=profile.model, cost_usd=0.125)
 
     monkeypatch.setattr(live_routing, "run_agent", verify_agent)
-    ref = await live_routing.verify(Config(cwd=tmp_path, workspace="shared"), base, A, 0.25)
-    assert live_routing.evidence(base, A, scope, time())[0].evidence[0].reference == ref
+    cfg = Config(cwd=tmp_path, workspace="shared")
+    refs = {profile: await live_routing.verify(cfg, base, profile, 0.25) for profile in (A, B)}
     data = base.as_dict()
-    data["generated_at"] = STAMP
+    unrelated = next(model for model in data["models"] if model["provider"] == "openai")
+    unrelated["pricing"][0]["input"] = "2"
     candidate = registry.parse(data)
     changed = tmp_path / "changed.json"
     changed.write_text(candidate.payload)
     registry.activate(changed)
     selected = registry.selection()[0]
     assert selected == candidate
-    assert live_routing.evidence(selected, A, scope, time())[1].source == "attestation_missing"
+    for profile in refs:
+        assert live_routing.evidence(selected, profile, scope, time())[1].source == "attestation_missing"
     registry.activate(path)
-    assert live_routing.evidence(registry.selection()[0], A, scope, time())[0].evidence[0].reference == ref
+    for profile, ref in refs.items():
+        observed, _ = live_routing.evidence(registry.selection()[0], profile, scope, time())
+        assert observed.evidence[0].reference == ref
 
 
 def test_publication_collision_retains_existing_artifacts(docs, tmp_path, monkeypatch):
@@ -388,3 +400,162 @@ def test_validate_rejects_inconsistent_alias_identity(metadata, message):
     model["evidence"]["/published"] = refs
     with pytest.raises(registry.Invalid, match=message):
         registry.parse(data)
+
+
+def test_final_scoped_lifecycle_and_explicit_historical_aliases(docs):
+    claims = parsers.openai_lifecycle(docs[source.OPENAI_LIFECYCLE].decode())
+    assert not claims.conflicts
+    for model, announced, shutdown, replacement in (
+        ("gpt-historical", "2025-09-26", "2026-03-26", "gpt-example"),
+        ("code-example", "2023-07-06", "2024-01-04", "gpt-example"),
+    ):
+        assert claims.facts[model, "/lifecycle/deprecated_at"] == announced
+        assert claims.facts[model, "/lifecycle/retired_at"] == shutdown
+        assert claims.facts[model, "/published/api_replacements"] == [replacement]
+    assert claims.facts["gpt-preview", "/published/api_alias_target"] == "gpt-example-0125-preview"
+    assert claims.facts["gpt-preview-completions", "/published/identity"] == "moving_alias"
+    assert claims.facts["gpt-example-0125-preview", "/published/identity"] == "exact"
+
+
+def test_document_examples_and_unknown_values_do_not_confirm_facts(docs):
+    example = b"```markdown\nModel ID: `gpt-example-in-code`\n```\n"
+    docs[OA_DETAIL] = example + docs[OA_DETAIL].replace(b"text, image", b"text,image")
+    base = registry.load()
+    candidate, report = refresh.refresh(base, ("openai",), fetch=fixture_fetch(docs))
+    assert report["outcome"] == "success"
+    model = candidate.find("openai/gpt-example")
+    assert model["capabilities"]["text_input"] is model["capabilities"]["image_input"] is True
+    assert "gpt-example-in-code" not in candidate.payload
+    docs[OA_DETAIL] = docs[OA_DETAIL].replace(b"text,image", b"text, newmedia")
+    candidate, report = refresh.refresh(base, ("openai",), fetch=fixture_fetch(docs))
+    assert report["outcome"] == "success"
+    model = candidate.find("openai/gpt-example")
+    assert model["capabilities"]["text_input"] is True
+    assert "image_input" not in model["capabilities"]
+    assert not report["conflicts"]
+
+
+def test_conditional_price_annotation_leaves_rate_unknown(docs):
+    docs[source.CLAUDE_PRICES] = docs[source.CLAUDE_PRICES].replace(
+        b"$1 / MTok", b"$1 / MTok<sup>4</sup>")
+    candidate, _ = refresh.refresh(registry.load(), ("anthropic",), fetch=fixture_fetch(docs))
+    pricing = candidate.find("anthropic/claude-opus-8")["pricing"]
+    assert pricing[0]["input"] is None
+    assert pricing[0]["cache_read"] == "0.1"
+    assert pricing[0]["output"] == "5"
+
+
+def test_source_dispute_cannot_confirm_fact_through_activation(docs, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_REGISTRY_STATE", str(tmp_path / "state"))
+    reviewed, _ = registry.activate(registry.SHIPPED)
+    docs[OA_DETAIL] = docs[OA_DETAIL].replace(b"text, image", b"text")
+    docs[OA_DETAIL] = docs[OA_DETAIL].replace(b"- streaming", b"- streaming\n- image_input")
+    candidate, report = refresh.refresh(reviewed, ("openai",), fetch=fixture_fetch(docs))
+    assert report["outcome"] == "conflict_detected"
+    assert report["conflicts"][0]["field"] == "/capabilities/image_input"
+    assert "image_input" not in candidate.find("openai/gpt-example")["capabilities"]
+    path = refresh.publish(tmp_path / "candidates", candidate, report)["candidate_path"]
+    assert registry.selection()[0] == reviewed
+    registry.activate(Path(path))
+    assert "image_input" not in registry.selection()[0].find("openai/gpt-example")["capabilities"]
+
+
+@pytest.mark.parametrize(("target", "kind"), [
+    ("active", "symlink"), ("active", "hardlink"), ("active", "fifo"),
+    ("snapshot", "symlink"), ("snapshot", "hardlink"), ("snapshot", "fifo"),
+    ("snapshots", "symlink"), ("state", "symlink"),
+])
+def test_active_storage_rejects_unsafe_files_and_directories(tmp_path, monkeypatch, target, kind):
+    import os
+
+    state = tmp_path / "state"
+    monkeypatch.setenv("ORCH_REGISTRY_STATE", str(state))
+    _, snapshot = registry.activate(registry.SHIPPED)
+    path = {"active": state / "active", "snapshot": snapshot, "snapshots": snapshot.parent,
+            "state": state}[target]
+    moved = path.with_name(path.name + "-original")
+    path.rename(moved)
+    if kind == "symlink":
+        path.symlink_to(moved)
+    elif kind == "hardlink":
+        os.link(moved, path)
+    else:
+        os.mkfifo(path)
+    with pytest.raises((registry.Invalid, OSError)):
+        registry.selection()
+    assert registry.selection(registry.SHIPPED)[0] == registry.load()
+
+
+def test_interrupted_activation_and_hash_mismatch_preserve_selection(docs, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("ORCH_REGISTRY_STATE", str(tmp_path / "state"))
+    previous, _ = registry.activate(registry.SHIPPED)
+    fifo = tmp_path / "candidate-fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(registry.Invalid, match="candidate registry must be a regular file"):
+        registry.activate(fifo)
+    candidate, report = refresh.refresh(previous, ("openai",), fetch=fixture_fetch(docs))
+    path = Path(refresh.publish(tmp_path / "candidates", candidate, report)["candidate_path"])
+    wrong = path.with_name(f"{'0' * 64}.json")
+    wrong.write_bytes(path.read_bytes())
+    with pytest.raises(registry.Invalid, match="filename does not match"):
+        registry.activate(wrong)
+    publish = registry.publish_bytes
+
+    def interrupt(payload, destination, **kwargs):
+        if kwargs.get("replace"):
+            raise OSError("synthetic interruption before pointer replacement")
+        publish(payload, destination, **kwargs)
+
+    monkeypatch.setattr(registry, "publish_bytes", interrupt)
+    with pytest.raises(OSError, match="synthetic interruption"):
+        registry.activate(path)
+    assert registry.selection()[0] == previous
+
+
+def test_implicit_registry_rejects_workspace_and_explicit_override_wins(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ORCH_REGISTRY_STATE", str(workspace / "state"))
+    registry.activate(registry.SHIPPED)
+    with pytest.raises(registry.Invalid, match="agent write scope"):
+        registry.selection(write_roots=(workspace,))
+    with pytest.raises(registry.Invalid, match="agent write scope"):
+        registry.selection(write_roots=(workspace / "state" / "snapshots",))
+    selected, _, mode = registry.selection(registry.SHIPPED, write_roots=(workspace,))
+    assert selected == registry.load() and mode == "explicit"
+
+
+async def test_known_moving_alias_cannot_be_attested(tmp_path, monkeypatch):
+    from test_shadow_router import A, catalog
+
+    from orch import live_routing
+    from orch.config import Config
+
+    data = catalog().as_dict()
+    model = next(m for m in data["models"] if m["model_id"] == A.model)
+    model["version"] = None
+    model["evidence"].pop("/version", None)
+    model["published"] = {"identity": "moving_alias", "api_alias_target": "claude-exact"}
+    model["evidence"]["/published"] = model["evidence"]["/model_id"]
+    snapshot = registry.parse(data)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a known moving alias reached verification")
+
+    monkeypatch.setattr(live_routing, "invocation", forbidden)
+    monkeypatch.setattr(live_routing, "run_agent", forbidden)
+    with pytest.raises(live_routing.RoutingUnavailable, match="exact_registered_anthropic_model_required"):
+        await live_routing.verify(Config(cwd=tmp_path, workspace="shared"), snapshot, A, 0.25)
+
+
+def test_group_writable_state_parent_is_rejected(tmp_path, monkeypatch):
+    parent = tmp_path / "untrusted"
+    parent.mkdir()
+    parent.chmod(0o770)
+    state = parent / "state"
+    monkeypatch.setenv("ORCH_REGISTRY_STATE", str(state))
+    with pytest.raises(registry.Invalid, match="untrusted parent directory"):
+        registry.activate(registry.SHIPPED)
+    assert not (state / "active").exists()

