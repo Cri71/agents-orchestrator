@@ -1,0 +1,128 @@
+#!/usr/bin/python3
+"""Fake audited Codex CLI for end-to-end request routing. It never uses the network."""
+
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+binary = Path(__file__)
+config_path = binary.with_suffix(".scenario")
+scenario = json.loads(config_path.read_text()) if config_path.exists() else {}
+if args == ["--version"]:
+    print("codex-cli 0.172.0")
+    sys.exit()
+if args == ["exec", "--help"]:
+    for flag in ("model", "config", "sandbox", "json", "skip-git-repo-check",
+                 "ignore-user-config", "ignore-rules", "strict-config"):
+        print(f"      --{flag}")
+    print("read-only, workspace-write, danger-full-access")
+    sys.exit()
+if args[0] == "app-server":
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("id") == 1:
+            print(json.dumps({"id": 1, "result": scenario.get("account", {
+                "account": {"type": "chatgpt", "email": "private@example.invalid"},
+                "userId": "private-fake-user",
+                "workspaceRouting": {"chatgptAccountId": "private-fake-workspace",
+                                     "backendOrigin": "https://chatgpt.com",
+                                     "accountRoutingOverride": "NO_CONSTRAINT"},
+            })}), flush=True)
+    sys.exit()
+
+assert args[:2] == ["exec", "--json"] and args[-2] == "--"
+assert 'approval_policy="never"' in args and 'default_permissions="orch"' in args
+assert "--ignore-user-config" in args and "--ignore-rules" in args
+assert "OPENAI_API_KEY" not in os.environ and "OPENAI_BASE_URL" not in os.environ
+auth = "subscription" if 'forced_login_method="chatgpt"' in args else "api-key"
+if auth == "subscription":
+    assert "CODEX_API_KEY" not in os.environ
+    assert (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
+else:
+    assert os.environ["CODEX_API_KEY"] == "synthetic-key"
+filesystem = next(arg.split("=", 1)[1] for arg in args if arg.startswith("permissions.orch.filesystem="))
+denies = [json.loads(value) for value in re.findall(r'("[^"]+")="deny"', filesystem)]
+assert ":workspace_roots" in filesystem and "/proc" in denies
+model = args[args.index("--model") + 1]
+effort = next(arg.split("=", 1)[1] for arg in args if arg.startswith("model_reasoning_effort="))
+prompt = args[-1]
+challenge = re.search(r"ORCH_VERIFY_[a-f0-9]{32}", prompt)
+thread = str(uuid.uuid4())
+if challenge:
+    role = "verify"
+elif "Your task (t" in prompt:
+    role = "worker"
+elif "fixture plan request" in prompt and "Task 1" not in prompt:
+    role = "planner"
+else:
+    role = "reviewer"
+
+record = {"role": role, "model": model, "effort": effort, "auth": auth}
+with binary.with_suffix(".calls").open("a") as output:
+    print(json.dumps(record), file=output)
+
+
+def emit(kind, **values):
+    print(json.dumps({"type": kind, **values}), flush=True)
+
+
+emit("thread.started", thread_id=thread)
+emit("turn.started")
+mode = scenario.get("mode")
+if role == "reviewer" and mode == "review-failure":
+    emit("turn.failed", error={"message": "private-fixture-error"})
+    sys.exit(1)
+if role == "worker" and mode == "usage-limit":
+    emit("turn.failed", error={"message": "usage limit reached private-fixture-error"})
+    sys.exit(1)
+if role == "worker" and mode == "hold":
+    deadline = time.monotonic() + 5
+    while not binary.with_suffix(".release").exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+if role == "worker" and model == "gpt-example-2026-11-01":
+    time.sleep(.2)
+if challenge:
+    answer = challenge[0]
+    if mode != "no-edit":
+        Path("orch-verification.txt").write_text(answer + "\n")
+        emit("item.completed", item={"id": "edit", "type": "file_change", "changes": []})
+elif role == "planner":
+    count = scenario.get("tasks", 2)
+    answer = json.dumps({"tasks": [{"id": f"t{i}", "title": f"Task {i}", "prompt": "Synthetic",
+                                    "type": "code", "difficulty": "easy", "size": "small"}
+                                   for i in range(1, count + 1)]})
+else:
+    answer = "fixture output"
+emit("item.completed", item={"id": "answer", "type": "agent_message", "text": answer})
+usage = {"input_tokens": scenario.get("input_tokens", 25), "output_tokens": 8, "cached_input_tokens": 5}
+if mode == "unknown-usage" and role == "worker":
+    usage.pop("cached_input_tokens")
+if mode == "reroute" and role == "worker":
+    emit("item.completed", item={"id": "reroute", "type": "error"})
+emit("turn.completed", usage=usage)
+if mode == "missing-rollout" and role == "worker":
+    sys.exit()
+cwd = str(Path.cwd())
+permissions = [{"access": "write", "path": {"type": "special", "value": {"kind": "project_roots"}}}]
+permissions.extend({"access": "deny", "path": {"type": "path", "path": p}} for p in denies)
+if mode == "permission":
+    permissions.append({"access": "write", "path": {"type": "path", "path": "/tmp"}})
+rows = [
+    {"type": "session_meta", "payload": {"id": thread, "session_id": thread, "cwd": cwd,
+                                        "cli_version": "0.172.0", "model_provider": "openai"}},
+    {"type": "turn_context", "payload": {
+        "model": "other" if mode == "wrong-model" else model,
+        "effort": "other" if mode == "wrong-effort" else effort,
+        "cwd": cwd, "approval_policy": "never",
+        "permission_profile": {"type": "managed", "network": "restricted", "file_system": {
+            "type": "restricted", "entries": permissions}},
+    }},
+]
+log = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "11" / "26"
+log.mkdir(parents=True)
+(log / f"rollout-now-{thread}.jsonl").write_text("\n".join(map(json.dumps, rows)))

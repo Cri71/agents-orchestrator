@@ -103,24 +103,47 @@ def _binary(cfg) -> tuple[Path, tuple]:
 
 
 def _probe(path: Path, root: Path, *args) -> str:
-    argv = [str(path), *args]
-    with subprocess.Popen(argv, cwd=root, env=_environment(root), stdin=subprocess.DEVNULL,
+    return _probe_output([str(path), *args], root).decode("utf-8")
+
+
+def rpc_account(argv, root, requests):
+    return _probe_output(argv, root, requests=requests)
+
+
+def _probe_output(argv, root, *, requests=None):
+    with subprocess.Popen(argv, cwd=root, env=_environment(root),
+                          stdin=subprocess.PIPE if requests else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
         try:
-            deadline = time.monotonic() + PROBE_TIMEOUT
+            timeout = 10 if requests else PROBE_TIMEOUT
+            deadline = time.monotonic() + timeout
+            if requests:
+                proc.stdin.write(b"".join(json.dumps(req).encode() + b"\n" for req in requests))
+                proc.stdin.flush()
             output = bytearray()
+            consumed = 0
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not selector.select(remaining):
-                        raise subprocess.TimeoutExpired(argv, PROBE_TIMEOUT)
+                        raise subprocess.TimeoutExpired(argv, timeout)
                     block = os.read(proc.stdout.fileno(), min(65536, PROBE_LIMIT + 1 - len(output)))
                     output.extend(block)
                     if len(output) > PROBE_LIMIT:
                         raise ValueError("probe exceeded output limit")
                     if not block:
                         break
+                    while requests and (end := output.find(b"\n", consumed)) >= 0:
+                        obj = json.loads(output[consumed:end], object_pairs_hook=_object, parse_constant=_constant)
+                        consumed = end + 1
+                        if isinstance(obj, dict) and type(obj.get("id")) is int and obj["id"] == 1:
+                            if not isinstance(obj.get("result"), dict):
+                                raise ValueError("account result unavailable")
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            return obj["result"]
+            if requests:
+                raise ValueError("account response missing")
             if proc.wait(timeout=max(0, deadline - time.monotonic())):
                 raise subprocess.CalledProcessError(proc.returncode, argv)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -129,7 +152,7 @@ def _probe(path: Path, root: Path, *args) -> str:
             except ProcessLookupError:
                 pass
             raise
-    return output.decode("utf-8")
+    return bytes(output)
 
 
 def _scope_problem(cfg) -> str | None:
@@ -245,8 +268,9 @@ class VerificationBackend(CodexBackend):
         pass
 
 
-def _configuration(root: Path, session: str, version: str, profile) -> tuple[dict, str]:
-    home = root / "codex"
+def _configuration(root: Path, session: str, version: str, profile, *,
+                   home: Path | None = None, deny_paths: tuple[Path, ...] = ()) -> tuple[dict, str]:
+    home = root / "codex" if home is None else home
     paths = list(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"))
     if len(paths) != 1:
         raise RoutingUnavailable("codex_verification_rollout_missing")
@@ -284,15 +308,35 @@ def _configuration(root: Path, session: str, version: str, profile) -> tuple[dic
     read_only = (permission.get("type") == "managed" and permission.get("network") == "restricted"
                  and filesystem.get("type") == "restricted" and isinstance(entries, list)
                  and all(mapping(entry).get("access") in ("read", "deny") for entry in entries))
+    sandbox_ok = read_only
+    if deny_paths:
+        writes, denies = [], []
+        for entry in entries if isinstance(entries, list) else ():
+            path = mapping(mapping(entry).get("path"))
+            access = mapping(entry).get("access")
+            if access == "write":
+                writes.append(path)
+            if access == "deny" and path.get("type") == "path":
+                denies.append(path.get("path"))
+        sandbox_ok = (permission.get("type") == "managed" and permission.get("network") == "restricted"
+                      and filesystem.get("type") == "restricted"
+                      and writes and all(_workspace_write(path, root) for path in writes)
+                      and all(str(path) in denies for path in deny_paths))
     if (record.get("id") != session or record.get("session_id") != session
             or record.get("cli_version") != version
             or record.get("model_provider") != "openai" or record.get("cwd") != str(root)
             or any(record.get(field) for field in ("forked_from_id", "parent_thread_id"))
-            or config.get("cwd") != str(root) or config.get("approval_policy") != "never" or not read_only
+            or config.get("cwd") != str(root) or config.get("approval_policy") != "never" or not sandbox_ok
             or config.get("model") != profile.model or config.get("effort") != profile.effort
             or "reasoning_effort" in config):
         raise RoutingUnavailable("codex_verification_configuration_mismatch")
     return {"model": config["model"], "effort": config["effort"]}, hashlib.sha256(raw).hexdigest()
+
+
+def _workspace_write(path: dict, root: Path) -> bool:
+    value = mapping(path.get("value"))
+    return ((path.get("type") == "special" and value == {"kind": "project_roots"})
+            or (path.get("type") == "path" and path.get("path") == str(root)))
 
 
 async def witness(cfg, capability: Capability, profile, key: str) -> dict:

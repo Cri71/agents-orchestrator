@@ -215,12 +215,15 @@ remain keyed by the full snapshot hash, profile and invocation scope. A price-on
 update still changes that hash. Rollback can recover an unexpired attestation
 within its original scope.
 
-Phase 6A Codex request receipts retain the original full hash as provenance
+Codex request receipts retain the original full hash as provenance
 and use a versioned binding for applicability. Unrelated catalogue updates,
 price-only changes, and evidence timestamp changes preserve applicability.
 Model identity, a published alias target, lifecycle and availability, the
 selected CLI effort, and text capabilities are checked against the current
-snapshot. A receipt carries no current price quote. See
+snapshot. Shared-edit receipts bind either API-key or saved subscription
+authentication to the verified scope. Live Rules recalculates API-equivalent
+quotes from the currently pinned registry, including its Standard pricing
+scope. Subscription charges and quota stay separate from those estimates. See
 [Codex capability inspection and verification](model-router.md#codex-capability-inspection-and-verification).
 
 ### Official sources and coverage

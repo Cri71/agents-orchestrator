@@ -1,0 +1,335 @@
+"""Run Phase 6B with real subprocesses, a fake Codex, and disposable SQLite."""
+
+import asyncio
+import json
+import shutil
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import test_codex_attestation
+
+from orch import (
+    attestations,
+    cli,
+    codex_account,
+    codex_capability,
+    codex_rules,
+    registry,
+)
+from orch.live_routing import RoutingUnavailable
+from orch.supervisor import Supervisor
+
+codex_setup = test_codex_attestation.setup
+A = replace(test_codex_attestation.PROFILE, effort="low")
+B = replace(test_codex_attestation.PROFILE, model="gpt-other-2026-11-01")
+FAKE = Path(__file__).parent / "fakes" / "fake_codex_rules"
+
+
+@pytest.fixture
+def rules(codex_setup):
+    cfg, snapshot, binary, _ = codex_setup
+    shutil.copy2(FAKE, binary)
+    data = snapshot.as_dict()
+    base = data["models"][0]
+    base["capabilities"].update(text_input=True, text_output=True)
+    base["pricing"] = [{"scope": codex_rules.STANDARD, "kind": "api_list", "platform": "openai-api",
+                        "currency": "USD", "unit_tokens": 1_000_000, "effective_from": None,
+                        "input": "1", "output": "2", "cache_read": "0.1", "cache_write": None}]
+    base["evidence"]["/pricing"] = base["evidence"]["/model_id"]
+    clone = json.loads(json.dumps(base))
+    clone["model_id"] = clone["version"] = B.model
+    clone["pricing"][0].update(input="2", output="4")
+    data["models"].append(clone)
+    snapshot = registry.parse(data)
+    path = cfg.cwd / "registry.json"
+    path.write_text(snapshot.payload)
+    cfg = replace(cfg, profiles=[A, B], agents=2, profiles_explicit=True, planner=A, reviewer=A,
+                  router="rules", registry_path=path, max_cost=1.0, ranking_policy="cost",
+                  codex_request_profiles=(A, B), codex_auth="api-key", max_attempts=1)
+    return cfg, snapshot, binary
+
+
+async def enroll(cfg, snapshot, *profiles):
+    return [await attestations.verify_shared(cfg, snapshot, p, .01, confirm=True,
+                                             authentication=cfg.codex_auth) for p in profiles]
+
+
+def scenario(binary, **values):
+    binary.with_suffix(".scenario").write_text(json.dumps(values))
+
+
+def calls(binary):
+    path = binary.with_suffix(".calls")
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("policy", ["cost", "performance", "latency", "balanced"])
+async def test_real_dispatch_uses_two_profiles(rules, store, policy):
+    cfg, snapshot, binary = rules
+    cfg.ranking_policy = policy
+    await enroll(cfg, snapshot, A, B)
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "done", list(supervisor.logs)
+    attempts = store.attempts(run_id)
+    decisions = [store.routing_decision(attempt["routing_decision_id"]) for attempt in attempts]
+    workers = [d for d in decisions if d["role"] == "worker"]
+    assert {(d["actual"]["model"], d["actual"]["effort"]) for d in workers} == {
+        (A.model, A.effort), (B.model, B.effort)}
+    assert {(c["model"], c["effort"]) for c in calls(binary) if c["role"] == "worker"} == {
+        (A.model, A.effort), (B.model, B.effort)}
+    assert any(d["role"] == "reviewer" for d in decisions)
+    for decision in decisions:
+        assert decision["matches_requested_profile"]
+        assert decision["actual"]["model_resolved"] is None
+        request = decision["actual"]["codex_request"]
+        assert request["requested"] == request["locally_confirmed"]
+        assert request["provider_observed"] == {"model": None, "version": None, "effort": None}
+        assert request["billed_usd"] is None and request["subscription_quota"] is None
+        assert decision["reservation"]["api_equivalent_usd"] > 0
+        assert decision["reservation"]["state"] == "reconciled"
+    assert all(attempt["cost_usd"] is None for attempt in attempts)
+    assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
+
+
+@pytest.mark.parametrize("pin", [{"model": A.model}, {"effort": A.effort}])
+async def test_explicit_pin(rules, store, pin):
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    supervisor = Supervisor(replace(cfg, **pin), store)
+    await supervisor.run("fixture plan request")
+    assert supervisor.phase == "done", list(supervisor.logs)
+    assert {c["model"] for c in calls(binary) if c["role"] == "worker"} == {A.model}
+
+
+@pytest.mark.parametrize("mode", ["no-edit", "wrong-model", "wrong-effort", "permission"])
+async def test_verification_rejects_invalid_edit_evidence(rules, mode):
+    cfg, snapshot, binary = rules
+    scenario(binary, mode=mode)
+    with pytest.raises(RoutingUnavailable, match="codex_verification_"):
+        await enroll(cfg, snapshot, A)
+    assert not (cfg.cwd / "orch-verification.txt").exists()
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("review-failure", "required_review_failed"),
+    ("missing-rollout", "codex_verification_rollout_missing"),
+    ("usage-limit", "usage limit reached"),
+    ("reroute", "codex_execution_evidence_missing"),
+    ("unknown-usage", "unknown_spend"),
+])
+async def test_failed_evidence_preserves_budget_and_review(rules, store, mode, reason):
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, mode=mode, tasks=1)
+    supervisor = Supervisor(cfg, store)
+    await supervisor.run("fixture plan request")
+    assert supervisor.phase == "failed", list(supervisor.logs)
+    logs = " ".join(supervisor.logs)
+    assert reason in logs and "private-fixture-error" not in logs
+    assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
+
+
+async def test_no_edit_receipt_and_missing_opt_in_fail_closed(rules, store):
+    cfg, snapshot, binary = rules
+    await attestations.verify_shared(cfg, snapshot, B, .01, confirm=True, authentication="api-key")
+    cfg.codex_request_profiles = (A,)
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "failed"
+    assert all(c["role"] == "verify" for c in calls(binary))
+    decision_id, = store.routing_abstentions(run_id)
+    candidates = store.routing_decision(decision_id)["candidates"]
+    reasons = {reason for candidate in candidates for reason in candidate["reasons"]}
+    assert {"attestation_missing", "codex_request_verification_not_authorized"} <= reasons
+
+
+async def test_cancellation_reconciles_slot_and_claim(rules, store):
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, mode="hold")
+    supervisor = Supervisor(cfg, store)
+    execution = asyncio.create_task(supervisor.run("fixture plan request"))
+    try:
+        for _ in range(300):
+            if any(c["role"] == "worker" for c in calls(binary)):
+                break
+            await asyncio.sleep(.01)
+        else:
+            pytest.fail("worker never started")
+    finally:
+        execution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+    assert supervisor.phase == "cancelled"
+    assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
+
+
+@pytest.fixture
+def saved_login(rules, tmp_path, monkeypatch):
+    login = tmp_path / "auth"
+    login.mkdir()
+    source = login / "auth.json"
+    source.touch(mode=0o600)
+    monkeypatch.setattr(codex_account, "SANDBOX_TEMP_ROOTS", ())
+    monkeypatch.setattr(codex_account, "_launcher_identity", lambda: ("fake-bwrap",))
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    monkeypatch.delenv("CODEX_API_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    def fake_mount(self, root, arguments):
+        home = root / "codex"
+        home.mkdir(exist_ok=True)
+        (home / "auth.json").touch()
+        return arguments
+
+    monkeypatch.setattr(codex_account.Account, "launch", fake_mount)
+    return source
+
+
+async def test_subscription_resolves_account_and_dispatches(rules, store, saved_login):
+    cfg, snapshot, binary = rules
+    cfg.codex_auth = "subscription"
+    receipts = await enroll(cfg, snapshot, A, B)
+    assert "private-" not in json.dumps(receipts)
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "done", list(supervisor.logs)
+    assert {call["auth"] for call in calls(binary)} == {"subscription"}
+    assert all(attempt["cost_usd"] is None for attempt in store.attempts(run_id))
+    invocation = supervisor._rules_codex
+    saved_login.write_text("replaced")
+    check = attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())
+    assert check["status"] == "codex_invocation_context_changed"
+
+
+@pytest.mark.parametrize("mode,workspace,user,reason", [
+    ("apiKey", False, False, "authentication_unavailable"),
+    ("chatgpt", False, True, "workspace_unverified"),
+    ("chatgpt", True, False, "account_unverified"),
+])
+def test_unverified_subscription_identity(rules, saved_login, mode, workspace, user, reason):
+    cfg, _, binary = rules
+    response = {"account": {"type": mode}, "userId": "fixture" if user else None}
+    if workspace:
+        response["workspaceRouting"] = {"chatgptAccountId": "workspace", "backendOrigin": "https://chatgpt.com"}
+    scenario(binary, account=response)
+    cap = codex_capability.inspect(cfg)
+    with pytest.raises(RoutingUnavailable, match=reason):
+        codex_account.resolve(cfg, cap, "subscription")
+    assert not calls(binary)
+
+
+def test_subscription_rejects_api_key_override(rules, saved_login, monkeypatch):
+    cfg, _, binary = rules
+    monkeypatch.setenv("OPENAI_API_KEY", "do-not-use")
+    with pytest.raises(RoutingUnavailable, match="subscription_api_key_override"):
+        codex_account.resolve(cfg, codex_capability.inspect(cfg), "subscription")
+    assert not calls(binary)
+
+
+def test_confirmation_and_strict_billing(rules, capsys):
+    cfg, _, binary = rules
+    assert cli.main(["routing", "verify", "--agent", A.spec, "--auth", "subscription"]) == 2
+    assert "subscription_usage_possible" in capsys.readouterr().err
+    assert cli.main(["--db", str(cfg.cwd / "unused.db"), "run", "example", "--strict-billing", "--no-tui"]) == 2
+    assert not calls(binary)
+
+
+@pytest.mark.parametrize("field", ["userId", "chatgptAccountId"])
+async def test_changed_subscription_binding_invalidates_receipt(rules, saved_login, field):
+    cfg, snapshot, binary = rules
+    cfg.codex_auth = "subscription"
+    await enroll(cfg, snapshot, A)
+    response = {"account": {"type": "chatgpt"}, "userId": "private-fake-user",
+                "workspaceRouting": {"chatgptAccountId": "private-fake-workspace",
+                                     "backendOrigin": "https://chatgpt.com",
+                                     "accountRoutingOverride": "NO_CONSTRAINT"}}
+    (response if field == "userId" else response["workspaceRouting"])[field] = "new-binding"
+    scenario(binary, account=response)
+    capability = codex_capability.inspect(cfg)
+    invocation = codex_rules.Invocation(capability, codex_account.resolve(cfg, capability, "subscription"))
+    assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == (
+        "attestation_account_changed")
+
+
+async def test_price_only_refresh_reprices_without_reverification(rules):
+    cfg, snapshot, _ = rules
+    receipt, = await enroll(cfg, snapshot, A)
+    data = snapshot.as_dict()
+    data["models"][0]["pricing"][0]["input"] = "9"
+    changed = registry.parse(data)
+    cap = codex_capability.inspect(cfg)
+    scope = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "api-key"))
+    refreshed = attestations.shared_compatibility(cfg, changed, A, scope, time.time())
+    assert refreshed["status"] == "attestation_request_verified"
+    assert refreshed["receipt"]["attestation"] == receipt["attestation"]
+    assert not refreshed["strict_eligibility_evidence"]
+    assert codex_rules.quote(changed, cfg, A).usd > codex_rules.quote(snapshot, cfg, A).usd
+    assert attestations.shared_compatibility(cfg, changed, A, scope, receipt["expires_at"])["status"] == (
+        "attestation_expired")
+
+
+async def test_read_only_receipt_cannot_authorize_edits(codex_setup):
+    cfg, snapshot, _, _ = codex_setup
+    await attestations.verify(cfg, snapshot, A, .02, confirm=True, authentication="api-key")
+    cap = codex_capability.inspect(cfg)
+    scope = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "api-key"))
+    assert attestations.shared_compatibility(cfg, snapshot, A, scope, time.time())["status"] == "attestation_missing"
+
+
+async def test_reservations_protect_reviewer_when_second_worker_does_not_fit(rules, store):
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    cfg.max_cost = .425
+    cfg.codex_input_tokens = 100_000
+    cfg.codex_output_tokens = 20_000
+    sup = Supervisor(cfg, store)
+    await sup.run("fixture plan request")
+    assert sup.phase == "done", list(sup.logs)
+    work = [c for c in calls(binary) if c["role"] == "worker"]
+    assert len(work) == 2 and {c["model"] for c in work} == {A.model}
+    assert sum(c["role"] == "reviewer" for c in calls(binary)) == 1
+
+
+def test_tiered_estimates_keep_highest_applicable_proxy(rules):
+    cfg, snapshot, _ = rules
+    data = snapshot.as_dict()
+    original = data["models"][0]["pricing"][0]
+    data["models"][0]["pricing"] = [
+        dict(original, scope=f"Standard text tokens; {tier} context; {duration} cache writes",
+             input="2" if tier == "short" else "3", cache_write="4" if duration == "30m" else "5")
+        for tier in ("short", "long") for duration in ("30m", "12h")
+    ]
+    quote = codex_rules.quote(registry.parse(data), cfg, A)
+    assert quote.usd == .54 and quote.source == "codex_api_equivalent_maximum_standard_tier"
+    data["models"][0]["pricing"].pop()
+    assert codex_rules.quote(registry.parse(data), cfg, A).usd is None
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "permissions", "missing"])
+def test_untrusted_saved_login_fails_closed(rules, saved_login, attack):
+    cfg, _, binary = rules
+    if attack in ("symlink", "hardlink"):
+        original = saved_login.rename(saved_login.with_name("original"))
+        if attack == "symlink":
+            saved_login.symlink_to(original)
+        else:
+            saved_login.hardlink_to(original)
+    elif attack == "missing":
+        saved_login.unlink()
+    else:
+        saved_login.chmod(0o644)
+    with pytest.raises(RoutingUnavailable, match="codex_subscription_(file_login|login_path)"):
+        codex_account.resolve(cfg, codex_capability.inspect(cfg), "subscription")
+    assert not calls(binary)
+
+
+async def test_project_configuration_blocks_calls(rules):
+    cfg, snapshot, binary = rules
+    (cfg.cwd / ".codex").mkdir()
+    with pytest.raises(RoutingUnavailable, match="codex_project_configuration_unverified"):
+        await enroll(cfg, snapshot, A)
+    assert not calls(binary)

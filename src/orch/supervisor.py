@@ -33,6 +33,7 @@ from .topology import decide, prior_minutes
 from .workspace import Workspace, repo_root
 
 if TYPE_CHECKING:
+    from .codex_rules import Invocation as CodexInvocation
     from .live_routing import Invocation
     from .router import ShadowRouter
 
@@ -55,7 +56,7 @@ class SlotState:
     reserved: float = 0.0  # --max-cost: what the running attempt is expected to cost
 
     route: dict | None = None
-    invocation: Invocation | None = None
+    invocation: Invocation | CodexInvocation | None = None
 
     @property
     def backend(self) -> str:
@@ -129,6 +130,7 @@ class Supervisor:
         self._shadow: ShadowRouter | None = None
         self._shadow_cli_versions: dict[str, str | None] = {}
         self._shadow_codex = None
+        self._rules_codex: CodexInvocation | None = None
         self._adaptive_invocation: Invocation | None = None
         self._adaptive_context: dict = {}
         self._adaptive_profiles: tuple[AgentProfile, ...] = ()
@@ -148,6 +150,9 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback")}
+        if not self.cfg.codex_request_profiles:
+            for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
+                del cfg_dict[key]
         if self.cfg.router == "off":
             del cfg_dict["router"], cfg_dict["registry_path"], cfg_dict["ranking_policy"]
         cfg_dict["resolved"] = self.cfg.resolved()
@@ -516,8 +521,9 @@ class Supervisor:
 
     def _budget_report(self) -> str:
         skipped = [k for k, t in self.tasks.items() if t.status == "skipped_budget"]
+        basis = "Accounted API-equivalent estimate" if self._rules_codex else "Spent"
         lines = [f"Budget ${self.cfg.max_cost:.2f} stopped the run: {self.budget_stop}.",
-                 f"Spent ${self.spent:.2f}"
+                 f"{basis} ${self.spent:.2f}"
                  + (f" ({self.unknown_cost_attempts} attempt(s) of unknown cost counted at "
                     "their predicted cost)" if self.unknown_cost_attempts else "") + ".",
                  "Not run (budget): " + (", ".join(skipped) or "none") + "."]
@@ -993,7 +999,7 @@ class Supervisor:
 
     def _routing_decision(self, role: str, slot: SlotState, task: TaskState | None,
                           read_only: bool, *, rule_slots: list[SlotState] | None = None,
-                          invocation: Invocation | None = None) -> dict:
+                          invocation: Invocation | CodexInvocation | None = None) -> dict:
         from .admission import BudgetState, CostEvidence, RequiredReserves
         from .eligibility import ProfilePin, Requirement, TaskRequirements
         profile = slot.profile
@@ -1056,7 +1062,7 @@ class Supervisor:
                           Requirement("text_output", "inferred")),
             budget_basis=Requirement("estimated", "inferred") if self.cfg.max_cost is not None else None,
             pin=pin,
-            allowed_backends=Requirement(("claude",), "verified_environment")
+            allowed_backends=Requirement(("codex",) if self._rules_codex else ("claude",), "verified_environment")
             if self.cfg.router == "rules" or adaptive else None,
         )
 
@@ -1077,6 +1083,10 @@ class Supervisor:
         state = BudgetState(self.cfg.max_cost, self.spent, other_reserved,
                             self.unknown_cost_attempts, not rules and self.cfg.max_cost is not None,
                             "estimated" if rules else "legacy_accounted")
+        if self._rules_codex:
+            context["budget"]["basis"] = "api_equivalent_estimate"
+            context["identity_policy"] = "request_verified"
+            context["authentication"] = self._rules_codex.account.mode
         reserve_review = self.cfg.review and role != "reviewer"
         reviewers = self._shadow_reviewer_pool() if reserve_review else []
         environments = None
@@ -1084,13 +1094,20 @@ class Supervisor:
             estimates = {p: quote(p, task) for p in dict.fromkeys(pool)}
             reserve_quotes = tuple(quote(p, None) for p in reviewers)
         else:
-            from .live_routing import evidence
-            attested = {p: evidence(self._shadow.snapshot, p, invocation, context["evaluated_at"])
-                        for p in dict.fromkeys([*pool, *reviewers])}
+            if self._rules_codex:
+                from .attestations import shared_evidence
+
+                attested = {p: shared_evidence(self.cfg, self._shadow.snapshot, p, invocation, context["evaluated_at"])
+                            for p in dict.fromkeys([*pool, *reviewers])}
+            else:
+                from .live_routing import evidence
+
+                attested = {p: evidence(self._shadow.snapshot, p, invocation, context["evaluated_at"])
+                            for p in dict.fromkeys([*pool, *reviewers])}
             environments = {p: environment for p, (environment, _) in attested.items()}
             estimates = {p: estimate for p, (_, estimate) in attested.items()}
             reserve_quotes = tuple(estimates[p] for p in reviewers)
-            context["cli_versions"] = {"claude": invocation.version}
+            context["cli_versions"] = {"codex" if self._rules_codex else "claude": invocation.version}
             context["attestations"] = {p.spec: [e.reference for e in env.evidence]
                                        for p, env in environments.items()}
             context["review_attestations"] = {p.spec: context["attestations"][p.spec]
@@ -1142,7 +1159,22 @@ class Supervisor:
         try:
             if self._shadow.snapshot is None:
                 raise RoutingUnavailable("registry_unavailable")
-            scope = invocation(self.cfg)
+            if self.cfg.codex_auth:
+                from .codex_account import resolve
+                from .codex_capability import inspect
+                from .codex_rules import Invocation, project_check
+
+                project_check(self.cfg.cwd)
+                if self._rules_codex is None:
+                    capability = inspect(self.cfg)
+                    if capability.reason != "supported":
+                        raise RoutingUnavailable(capability.reason)
+                    self._rules_codex = Invocation(capability, resolve(self.cfg, capability, self.cfg.codex_auth))
+                scope = self._rules_codex
+                if not scope.current(self.cfg):
+                    raise RoutingUnavailable("codex_invocation_context_changed")
+            else:
+                scope = invocation(self.cfg)
         except RoutingUnavailable as exc:
             return {**self._shadow.unavailable({}), "reason": str(exc)}, None
         return self._routing_decision(role, slot, task, False, rule_slots=pool, invocation=scope), scope
@@ -1183,8 +1215,13 @@ class Supervisor:
 
     def _pick_rules_slot(self, task):
         # Preserve the existing retry tier. Busy slots wait for their owner.
-        fresh = [s for s in self.slots if s.name not in task.tried_agents]
-        pool = [s for s in (fresh or self.slots) if s.status == "idle"]
+        slots = self.slots
+        if self._rules_codex and task.agent is not None and task.tried_agents:
+            # An automatic retry cannot change the requested model or effort.
+            previous = next(s.profile for s in slots if s.name == task.agent)
+            slots = [s for s in slots if s.profile == previous]
+        fresh = [s for s in slots if s.name not in task.tried_agents]
+        pool = [s for s in (fresh or slots) if s.status == "idle"]
         if not pool:
             return None
         decision, scope = self._rules_decision("worker", pool[0], task, pool=pool)
@@ -1194,7 +1231,7 @@ class Supervisor:
                 return None  # retry the evaluation against reconciled spend
             self._finish_task(task, "failed", self._record_rules_abstention("worker", task, decision))
             return None
-        compatible = [s for s in (fresh or self.slots) if asdict(s.profile) == recommendation]
+        compatible = [s for s in (fresh or slots) if asdict(s.profile) == recommendation]
         slot = self._pick_slot(task, compatible)
         if slot is not None:
             self._reserve_route(slot, decision, scope)
@@ -1234,6 +1271,8 @@ class Supervisor:
 
         res = AgentResult(status="cancelled", error="cancelled")
         call_started = False
+        request_config = None
+        equivalent = None
         try:
             backend = make_backend(profile.backend, self.cfg)
             if rules:
@@ -1251,12 +1290,46 @@ class Supervisor:
                         or check["context"]["review_attestations"] != original_context["review_attestations"]):
                     res.status, res.error = "failed", "live_context_changed"
                     return res
-                backend = scope.executor(self.cfg)
-            call_started = True
-            res = await run_agent(backend, profile, prompt, cwd or self.cfg.cwd,
-                                  self.cfg.task_timeout, self.cfg.stall_timeout, on_event,
-                                  read_only=read_only)
-            if rules and (res.ok or res.model_resolved is not None) and res.model_resolved != profile.model:
+                if not self._rules_codex:
+                    backend = scope.executor(self.cfg)
+            attempt_cwd = cwd or self.cfg.cwd
+            if self._rules_codex:
+                from tempfile import TemporaryDirectory
+
+                from .codex_rules import Backend
+                from .live_routing import RoutingUnavailable
+
+                with TemporaryDirectory(prefix="orch-codex-run-", dir="/tmp") as directory:
+                    backend = Backend(self.cfg, scope, Path(directory), attempt_cwd)
+                    call_started = True
+                    try:
+                        res = await run_agent(backend, profile, prompt, attempt_cwd, self.cfg.task_timeout,
+                                              self.cfg.stall_timeout, on_event, read_only=read_only)
+                    except RoutingUnavailable as exc:
+                        call_started = False
+                        res.status, res.error = "failed", str(exc)
+                    except (ValueError, TypeError, OSError, RecursionError):
+                        res.status, res.error = "failed", "codex_execution_stream_invalid"
+                    if res.facts.process_started is False:
+                        call_started = False
+                    if res.ok:
+                        try:
+                            request_config, _ = backend.configured(res, profile)
+                            if not scope.current(self.cfg):
+                                raise RoutingUnavailable("codex_invocation_context_changed")
+                        except RoutingUnavailable as exc:
+                            res.status, res.error = "failed", str(exc)
+                    elif usage_limit_error(res):
+                        res.error = "usage limit reached"
+                    elif call_started and not (res.error or "").startswith("codex_"):
+                        res.error = ("codex_authentication_unavailable" if backend.auth_failed
+                                     else "codex_execution_failed")
+            else:
+                call_started = True
+                res = await run_agent(backend, profile, prompt, attempt_cwd,
+                                      self.cfg.task_timeout, self.cfg.stall_timeout, on_event,
+                                      read_only=read_only)
+            if rules and not self._rules_codex and (res.ok or res.model_resolved is not None) and res.model_resolved != profile.model:
                 res.status = "failed"
                 res.error = "observed_model_unknown" if res.model_resolved is None else "observed_model_mismatch"
             if res.model_resolved:
@@ -1289,6 +1362,22 @@ class Supervisor:
                 custom_config=bool(custom_args or self.cfg.allowed_tools))
             facts["context"]["subrole"] = (
                 "tagger" if role == "planner" and self.topology == "solo" else role)
+            if self._rules_codex:
+                from .codex_rules import accounted_cost
+
+                if request_config is not None:
+                    equivalent = accounted_cost(self._shadow.snapshot, profile, res.facts)
+                facts["codex_request"] = {
+                    "evidence_level": "request_verified", "authentication": self.cfg.codex_auth,
+                    "requested": {"model": profile.model, "effort": profile.effort},
+                    "locally_confirmed": request_config,
+                    "provider_observed": {"model": None, "version": None, "effort": None},
+                    "api_equivalent_usd": equivalent, "billed_usd": None, "subscription_quota": None,
+                    "status": res.status,
+                }
+                # Keep estimated USD exclusively in routing admission/accounting.
+                res.cost_usd = None
+                cost_source = None
             if not rules and res.cost_usd is None and (res.usage_reported or res.total_tokens):
                 price_model = res.model_resolved or profile.model
                 prices = load_prices()
@@ -1304,7 +1393,8 @@ class Supervisor:
             reason = None if res.ok else res.status
             if rules and not call_started:
                 reason = "live_context_changed"
-            elif rules and res.error in ("observed_model_unknown", "observed_model_mismatch"):
+            elif rules and (res.error in ("observed_model_unknown", "observed_model_mismatch")
+                            or self._rules_codex and res.error and res.error.startswith("codex_")):
                 reason = res.error
             self.store.finish_attempt(attempt_id, label=slot.label, cost_source=cost_source,
                                       retry_reason=reason, result_json=encode(facts), **metrics)
@@ -1313,7 +1403,9 @@ class Supervisor:
             slot.cost += res.cost_usd or 0.0
             self.tokens += res.total_tokens
             self.cost += res.cost_usd or 0.0
-            if res.cost_usd is not None:
+            if equivalent is not None:
+                self.spent += Decimal(str(equivalent))
+            elif res.cost_usd is not None:
                 self.spent += Decimal(str(res.cost_usd)) if rules else res.cost_usd
             elif self.cfg.max_cost is not None and (not rules or call_started):
                 # Unknown incurred cost blocks further rules admission. Keep

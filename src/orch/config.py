@@ -107,6 +107,10 @@ class Config:
     prior_k: float | None = None
     explore: float | None = None  # None: the mode's chance of trying an untried profile
     router: str = "off"
+    codex_request_profiles: tuple[AgentProfile, ...] = ()
+    codex_auth: str | None = None
+    codex_input_tokens: int = 100_000
+    codex_output_tokens: int = 20_000
     registry_path: Path | None = None
     ranking_policy: str | None = None
     calibration_path: Path | None = None
@@ -181,6 +185,21 @@ class Config:
         if self.planner is None:
             self.planner = AgentProfile(self.planner_backend, self.model, self.effort)
         self.backends = list(dict.fromkeys(p.backend for p in self.profiles))
+        if self.codex_request_profiles or self.codex_auth or self.router == "rules" and self.backends == ["codex"]:
+            if (self.router != "rules" or self.backends != ["codex"] or self.planner.backend != "codex"
+                    or self.review and (self.reviewer is None or self.reviewer.backend != "codex")
+                    or self.codex_auth not in ("api-key", "subscription")):
+                raise ValueError("Codex Rules requires a single Codex backend, explicit role profiles and --codex-auth")
+            declared = set(self.profiles) | {self.planner}
+            if self.review:
+                declared.add(self.reviewer)
+            if not set(self.codex_request_profiles) <= declared or not self.codex_request_profiles:
+                raise ValueError("--allow-codex-request must name configured Codex profiles")
+            if any(not p.model or not p.effort for p in declared):
+                raise ValueError("Codex Rules profiles require exact requested model and effort")
+            if any(type(n) is not int or not 0 < n <= 10_000_000
+                   for n in (self.codex_input_tokens, self.codex_output_tokens)):
+                raise ValueError("Codex token estimate envelopes must be between 1 and 10000000")
 
     @property
     def params(self) -> dict:

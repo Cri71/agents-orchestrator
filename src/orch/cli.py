@@ -10,6 +10,7 @@ import json
 import shutil
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from rich.console import Console
@@ -43,6 +44,11 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--adaptive-policy", choices=RANKING_POLICIES, help="adaptive objective (default: balanced)")
     p.add_argument("--adaptive-fallback", choices=("abstain", "rules"), default="abstain",
                    help="explicit advice fallback after hard admission (default: abstain)")
+    p.add_argument("--codex-auth", choices=("subscription", "api-key"))
+    p.add_argument("--allow-codex-request", action="append", default=[], metavar="CODEX:MODEL:EFFORT",
+                   help="approve this exact Rules profile with unknown provider-served identity")
+    p.add_argument("--codex-input-tokens", default=100_000, type=int, help="per-attempt API-equivalent input estimate")
+    p.add_argument("--codex-output-tokens", default=20_000, type=int, help="per-attempt API-equivalent output estimate")
     p.add_argument("--strict-billing", action="store_true",
                    help="require a provider-enforced billing bound (unsupported by current CLIs)")
     p.add_argument("-n", "--agents", type=int, default=None,
@@ -288,14 +294,18 @@ def build_parser() -> argparse.ArgumentParser:
     capabilities.add_argument("--agent", action="append", default=[], metavar="codex:MODEL:EFFORT")
     capabilities.add_argument("--attestation", metavar="SHA256", help="inspect a historical Codex receipt")
     capabilities.add_argument("--registry", type=Path)
+    capabilities.add_argument("--auth", choices=("api-key", "subscription"),
+                              help="inspect account binding for shared-edit verification")
     capabilities.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     capabilities.add_argument("--json", action="store_true")
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
-    verify_access.add_argument("--auth", choices=("api-key",), help="required for Codex verification")
+    verify_access.add_argument("--auth", choices=("api-key", "subscription"), help="required for Codex verification")
+    verify_access.add_argument("--scope", choices=("disposable-read-only", "shared-edit"),
+                               help="verification scope (default: shared-edit for subscription)")
     verify_access.add_argument("--registry", type=Path)
     verify_access.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
-    verify_access.add_argument("--estimate-usd", required=True, type=float,
+    verify_access.add_argument("--estimate-usd", type=float,
                                help="conservative operator estimate for each invocation")
     verify_access.add_argument("--confirm-model-call", action="store_true",
                                help="authorise one verification invocation that may incur charges")
@@ -721,6 +731,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             profiles_explicit=bool(profiles),
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
             router=args.router,
+            codex_request_profiles=tuple(p for spec in args.allow_codex_request for p in parse_spec(spec)),
+            codex_auth=args.codex_auth,
+            codex_input_tokens=args.codex_input_tokens,
+            codex_output_tokens=args.codex_output_tokens,
             registry_path=args.registry,
             ranking_policy=args.ranking_policy,
             calibration_path=args.calibration,
@@ -805,25 +819,35 @@ def cmd_routing(args: argparse.Namespace) -> int:
         from . import registry
         from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, verify
 
-        if not args.confirm_model_call:
-            print("orch routing: --confirm-model-call is required and may incur charges", file=sys.stderr)
-            return 2
         try:
             profiles = parse_spec(args.agent)
             if len(profiles) != 1:
                 raise ValueError("--agent must specify one exact profile")
+            profile, = profiles
+            scope = args.scope or ("shared-edit" if args.auth == "subscription" else "disposable-read-only")
+            if profile.backend == "codex":
+                print(json.dumps({"profile": profile.spec, "requested_model": profile.model,
+                                  "requested_effort": profile.effort, "authentication": args.auth,
+                                  "verification_scope": scope, "expected_invocations": 1,
+                                  "api_equivalent_estimate_usd": args.estimate_usd,
+                                  "subscription_usage_possible": args.auth == "subscription"}),
+                      file=sys.stderr, flush=True)
+            if not args.confirm_model_call:
+                raise ValueError("--confirm-model-call is required and may incur charges or subscription usage")
             cwd = args.cwd.resolve()
             snapshot, _, _ = registry.selection(args.registry, write_roots=(cwd, *SANDBOX_TEMP_ROOTS))
             cfg = Config(cwd=cwd, workspace="shared")
-            profile, = profiles
             if profile.backend == "codex":
                 from . import attestations
 
-                outcome = asyncio.run(attestations.verify(cfg, snapshot, profile, args.estimate_usd,
-                                                          confirm=True, authentication=args.auth))
+                verifier = attestations.verify_shared if scope == "shared-edit" else attestations.verify
+                outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd,
+                                               confirm=True, authentication=args.auth))
             else:
-                if args.auth:
-                    raise ValueError("--auth is only supported for Codex verification")
+                if args.auth or args.scope:
+                    raise ValueError("--auth and --scope are only supported for Codex verification")
+                if args.estimate_usd is None:
+                    raise ValueError("--estimate-usd is required for Claude verification")
                 ref = asyncio.run(verify(cfg, snapshot, profile, args.estimate_usd))
                 outcome = {"attestation": ref, "profile": profile.spec}
         except (RoutingUnavailable, OSError, ValueError) as exc:
@@ -861,6 +885,18 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
         else:
             snapshot, _, _ = registry.selection(args.registry, write_roots=(cfg.cwd, *SANDBOX_TEMP_ROOTS))
             capability = codex_capability.inspect(cfg)
+            invocation = None
+            auth_status = None
+            if args.auth is not None:
+                from .codex_account import resolve
+                from .codex_rules import Invocation, project_check
+
+                try:
+                    project_check(cfg.cwd)
+                    invocation = Invocation(capability, resolve(cfg, capability, args.auth))
+                    auth_status = "account_binding_available"
+                except RoutingUnavailable as exc:
+                    auth_status = str(exc)
             model_fields = ("identity", "api_alias_target", "codex_cli_listed", "codex_cli_efforts")
             published = [{"model": model["model_id"], "version": model["version"],
                           **{field: model["published"].get(field) for field in model_fields}}
@@ -868,9 +904,14 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                          and model.get("published", {}).get("codex_cli_listed")]
             report = {**capability.public(), "registry_hash": snapshot.content_hash,
                       "published_models": published,
-                      "profiles": [{"profile": p.spec,
-                                    **attestations.compatibility(cfg, snapshot, p, capability)}
-                                   for p in profiles]}
+                      "profiles": [{"profile": p.spec, **(
+                          attestations.shared_compatibility(cfg, snapshot, p, invocation, time.time())
+                          if invocation else {"status": auth_status} if auth_status else
+                          attestations.compatibility(cfg, snapshot, p, capability))}
+                          for p in profiles]}
+            if args.auth:
+                report.update(authentication=args.auth, account_binding=auth_status,
+                              subscription_quota=None)
     except (OSError, ValueError, RoutingUnavailable, KeyError, TypeError, RecursionError) as exc:
         if args.attestation:
             print("orch routing: attestation_unverifiable", file=sys.stderr)
@@ -882,6 +923,8 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
     else:
         print(f"Codex {report['version'] or 'unknown'} · {report['verification_support']}")
         print(f"Authentication {report['authentication']} · {len(report['published_models'])} published listings")
+        if args.auth:
+            print(f"Account scope {report['account_binding']}")
         for entry in report["profiles"]:
             print(f"{entry['profile']}  {entry['status']}")
     return 0
