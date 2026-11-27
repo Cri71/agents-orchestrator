@@ -21,6 +21,14 @@ from .registry import Invalid, _state_dir, _state_file
 
 METHOD = "codex-exec-shared-edit-v1"
 STANDARD = "Standard text tokens (untiered table)"
+USAGE_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens",
+              "cache_write_input_tokens", "reasoning_output_tokens")
+CONFIGURATION_REASONS = {
+    "root_session_valid": "codex_verification_root_session_mismatch",
+    "model_match": "codex_verification_model_mismatch",
+    "effort_match": "codex_verification_effort_mismatch",
+    "invocation_configuration_valid": "codex_verification_configuration_mismatch",
+}
 
 
 @dataclass(frozen=True)
@@ -79,7 +87,10 @@ class Backend(CodexBackend):
         self.environment = invocation.account.environment(root)
         self.phase = 0
         self.bad_stream = False
-        self.edited = False
+        self.edits = {"file_change": 0, "command_execution": 0}
+        self.turn_usage = None
+        self.reply_count = 0
+        self.last_reply = None
         self.auth_failed = False
 
     def command(self, prompt, profile, read_only=False):
@@ -110,9 +121,10 @@ class Backend(CodexBackend):
             self.phase = 2
         elif kind == "turn.completed" and self.phase == 2:
             usage = mapping(obj.get("usage"))
-            if any(count(usage.get(key)) is None for key in ("input_tokens", "output_tokens")) or any(
-                key in usage and count(usage[key]) is None for key in (
-                    "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens")
+            if "usage" in obj:
+                self.turn_usage = {key: count(usage.get(key)) for key in USAGE_KEYS if key in usage}
+            if any(count(usage.get(key)) is None for key in USAGE_KEYS[:2]) or any(
+                key in usage and count(usage[key]) is None for key in USAGE_KEYS[2:]
             ):
                 self.bad_stream = True
                 result.facts.truncated()
@@ -122,8 +134,16 @@ class Backend(CodexBackend):
             item = mapping(obj.get("item"))
             if item.get("type") == "error":
                 self.bad_stream = True
-            if kind == "item.completed" and item.get("type") in ("command_execution", "file_change"):
-                self.edited = True
+            if kind == "item.completed":
+                item_type = item.get("type")
+                if item_type == "agent_message" and isinstance(item.get("text"), str):
+                    self.reply_count += 1
+                    self.last_reply = item["text"]
+                if item.get("status") == "completed":
+                    if item_type == "file_change":
+                        self.edits["file_change"] += 1
+                    elif item_type == "command_execution" and count(item.get("exit_code")) == 0:
+                        self.edits["command_execution"] += 1
         elif kind in ("turn.failed", "error"):
             error = mapping(obj.get("error"))
             message = error.get("message", obj.get("message", ""))
@@ -140,17 +160,33 @@ class Backend(CodexBackend):
         # provider identity. Complete the local configuration check separately.
         pass
 
-    def configured(self, result, profile):
-        if self.bad_stream or self.phase != 3 or not result.session_id:
+    def configured(self, result, profile, *, checks=None):
+        if not result.session_id or (checks is None and (self.bad_stream or self.phase != 3)):
             raise RoutingUnavailable("codex_execution_evidence_missing")
         configured, digest = codex._configuration(self.cwd, result.session_id, self.invocation.version,
                                                   profile, home=self.root / "codex",
                                                   deny_paths=_denied_paths(self.root, self.invocation.account),
-                                                  sandbox_executable=self.invocation.capability.path)
+                                                  sandbox_executable=self.invocation.capability.path, checks=checks)
         return configured, digest
 
 
-async def witness(cfg, invocation, profile):
+def verification_diagnostics() -> dict:
+    return {
+        "kind": "codex_shared_edit_verification", "result": "unverified",
+        "cli_version": None, "cli_exit_code": None, "reasons": [],
+        "checks": dict.fromkeys((
+            "cli_completed", "structured_stream_valid", *CONFIGURATION_REASONS,
+            "completed_edit_event", "proof_file_exists", "proof_content_match", "reply_match",
+            "usage_event_present", "input_tokens_valid", "output_tokens_valid", "usage_complete",
+        )),
+        "observations": {},
+    }
+
+
+async def witness(cfg, invocation, profile, *, diagnostics=None):
+    report = verification_diagnostics() if diagnostics is None else diagnostics
+    checks, reasons = report["checks"], report["reasons"]
+    report["cli_version"] = invocation.version
     with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory:
         root = Path(directory)
         cwd = root / "project"
@@ -161,28 +197,82 @@ async def witness(cfg, invocation, profile):
         backend = Backend(cfg, invocation, home, cwd)
         prompt = (f"Create the file orch-verification.txt in the current directory with exactly "
                   f"{challenge} followed by a newline. Then reply with exactly {challenge}.")
-        result = await run_agent(backend, profile, prompt, cwd, 60, 30)
-        if not result.ok:
-            reason = "codex_verification_usage_limit" if usage_limit_error(result) else "codex_verification_incomplete"
-            raise RoutingUnavailable(reason)
-        configured, digest = backend.configured(result, profile)
         try:
-            with _state_dir(cwd) as fd, _state_file("orch-verification.txt", fd) as proof:
-                written = proof.read(128)
-        except (OSError, Invalid):
-            raise RoutingUnavailable("codex_verification_edit_missing") from None
+            result = await run_agent(backend, profile, prompt, cwd, 60, 30)
+        except (OSError, ValueError, TypeError, RecursionError):
+            reasons.append("codex_verification_stream_invalid")
+            raise RoutingUnavailable(reasons[0]) from None
+        checks["cli_completed"] = result.ok
+        report["cli_exit_code"] = result.exit_code
+        if not result.ok:
+            reasons.append("codex_verification_usage_limit" if usage_limit_error(result)
+                           else "codex_verification_incomplete")
+        checks["structured_stream_valid"] = not backend.bad_stream and backend.phase == 3
+        try:
+            configured, digest = backend.configured(result, profile, checks=checks)
+        except RoutingUnavailable as exc:
+            mismatches = [reason for check, reason in CONFIGURATION_REASONS.items() if checks[check] is False]
+            reasons.extend(mismatches or [str(exc)])
+            if not result.session_id:
+                checks["root_session_valid"] = False
+                reasons.append(CONFIGURATION_REASONS["root_session_valid"])
+        _check_edit(cwd, challenge, backend, result, report)
         usage = result.facts.usage("codex")
-        if (not backend.edited or written != (challenge + "\n").encode()
-                or result.text != challenge or usage["status"] != "complete"
-                or not usage["input_tokens"] or not usage["output_tokens"]):
-            raise RoutingUnavailable("codex_verification_edit_unverified")
+        _check_usage(backend.turn_usage, usage, report)
+        if not checks["structured_stream_valid"]:
+            reasons.append("codex_verification_stream_invalid")
+        if reasons:
+            raise RoutingUnavailable(reasons[0])
     if not invocation.current(cfg):
-        raise RoutingUnavailable("codex_invocation_context_changed")
+        reasons.append("codex_invocation_context_changed")
+        raise RoutingUnavailable(reasons[0])
     return {"configured": configured, "observed": {"model": None, "version": None, "effort": None},
             "verified_capabilities": ["text_input", "text_output", "workspace_edit"],
             "completed": True, "usage": {name: usage[name] for name in ("input_tokens", "output_tokens")},
             "provenance": {"completion": usage["source"], "configuration": "codex_rollout_turn_context",
                            "rollout_sha256": digest}}
+
+
+def _check_edit(cwd, challenge, backend, result, report):
+    checks, reasons, observations = report["checks"], report["reasons"], report["observations"]
+    checks["completed_edit_event"] = any(backend.edits.values())
+    observations["completed_edit_events"] = backend.edits
+    if not checks["completed_edit_event"]:
+        reasons.append("codex_verification_edit_event_missing")
+    expected = (challenge + "\n").encode()
+    observations["expected_proof_length"] = len(expected)
+    checks["proof_file_exists"] = os.path.lexists(cwd / "orch-verification.txt")
+    try:
+        with _state_dir(cwd) as fd, _state_file("orch-verification.txt", fd) as proof:
+            written = proof.read(128)
+    except (OSError, Invalid):
+        reasons.append("codex_verification_proof_unreadable" if checks["proof_file_exists"]
+                       else "codex_verification_edit_missing")
+    else:
+        observations["proof_bytes_read"] = len(written)
+        checks["proof_content_match"] = written == expected
+        if not checks["proof_content_match"]:
+            reasons.append("codex_verification_proof_content_mismatch")
+    checks["reply_match"] = result.text == challenge
+    observations["completed_assistant_messages"] = backend.reply_count
+    observations["last_assistant_message_match"] = backend.last_reply == challenge
+    if not checks["reply_match"]:
+        reasons.append("codex_verification_reply_mismatch")
+
+
+def _check_usage(turn_usage, usage, report):
+    checks, reasons, observations = report["checks"], report["reasons"], report["observations"]
+    checks["usage_event_present"] = turn_usage is not None
+    if turn_usage is not None:
+        checks["input_tokens_valid"] = bool(turn_usage.get("input_tokens"))
+        checks["output_tokens_valid"] = bool(turn_usage.get("output_tokens"))
+    checks["usage_complete"] = usage["status"] == "complete"
+    observations["usage_status"] = usage["status"]
+    observations["token_counts"] = turn_usage
+    if turn_usage is None:
+        reasons.append("codex_verification_usage_missing")
+    elif not all(checks[key] for key in ("input_tokens_valid", "output_tokens_valid", "usage_complete")):
+        reasons.append("codex_verification_usage_invalid")
 
 
 TIER_SCOPE = re.compile(r"Standard text tokens; (short|long) context(?: \(<[0-9]+K context length\))?; "

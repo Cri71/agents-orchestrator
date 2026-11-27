@@ -56,6 +56,7 @@ prompt = args[-1]
 challenge = re.search(r"ORCH_VERIFY_[a-f0-9]{32}", prompt)
 thread = str(uuid.uuid4())
 if challenge:
+    binary.with_suffix(".workspace").write_text(str(Path.cwd().parent))
     role = "verify"
 elif "Your task (t" in prompt:
     role = "worker"
@@ -90,11 +91,29 @@ if role == "worker" and mode == "hold":
         time.sleep(.01)
 if role == "worker" and model == "gpt-example-2026-11-01":
     time.sleep(.2)
+if mode == "failed-cli":
+    emit("turn.failed", error={"message": "private-fixture-error"})
+    sys.exit(1)
 if challenge:
     answer = challenge[0]
     if mode != "no-edit":
-        Path("orch-verification.txt").write_text(answer + "\n")
-        emit("item.completed", item={"id": "edit", "type": "file_change", "changes": []})
+        content = "private-file-content" if mode in ("wrong-proof", "combined") else answer
+        Path("orch-verification.txt").write_text(content + ("\r\n" if mode == "crlf-proof" else "\n"))
+        if mode in ("command-edit", "failed-command"):
+            emit("item.completed", item={"id": "edit", "type": "command_execution",
+                                         "status": "completed", "exit_code": int(mode == "failed-command"),
+                                         "command": "private-command", "aggregated_output": "private-tool-output"})
+        elif mode not in ("no-edit-event", "combined"):
+            emit("item.completed", item={"id": "edit", "type": "file_change",
+                                         "status": "failed" if mode == "failed-edit" else "completed",
+                                         "changes": [{"path": "orch-verification.txt", "kind": "add"}]})
+    if mode in ("wrong-reply", "combined"):
+        answer = "private-assistant-response"
+    elif mode == "formatted-reply":
+        answer = f"`{answer}`"
+    elif mode == "progress-reply":
+        emit("item.completed", item={"id": "progress", "type": "agent_message",
+                                     "text": "private-progress-message"})
 elif role == "planner":
     count = scenario.get("tasks", 2)
     answer = json.dumps({"tasks": [{"id": f"t{i}", "title": f"Task {i}", "prompt": "Synthetic",
@@ -108,7 +127,19 @@ if mode == "unknown-usage" and role == "worker":
     usage.pop("cached_input_tokens")
 if mode == "reroute" and role == "worker":
     emit("item.completed", item={"id": "reroute", "type": "error"})
-emit("turn.completed", usage=usage)
+if mode == "missing-usage":
+    emit("turn.completed")
+else:
+    if mode == "zero-input":
+        usage["input_tokens"] = 0
+        usage["cached_input_tokens"] = 0
+    if mode == "invalid-output":
+        usage["output_tokens"] = "private-invalid-token-value"
+    if mode in ("incomplete-usage", "combined"):
+        del usage["cached_input_tokens"]
+    if mode == "invalid-cache":
+        usage["cache_write_input_tokens"] = 30
+    emit("turn.completed", usage=usage)
 if mode == "missing-rollout" and role == "worker":
     sys.exit()
 cwd = str(Path.cwd())
@@ -124,7 +155,7 @@ permissions.extend({"access": "deny", "path": {"type": "path", "path": p}} for p
 if mode == "permission":
     permissions.append({"access": "write", "path": {"type": "path", "path": "/tmp"}})
 rows = [
-    {"type": "session_meta", "payload": {"id": thread, "session_id": thread, "cwd": cwd,
+    {"type": "session_meta", "payload": {"id": thread, "session_id": str(uuid.uuid4()) if mode == "wrong-root" else thread, "cwd": cwd,
                                         "cli_version": "0.172.0", "model_provider": "openai"}},
     {"type": "turn_context", "payload": {
         "model": "other" if mode == "wrong-model" else model,

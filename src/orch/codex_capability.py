@@ -270,7 +270,7 @@ class VerificationBackend(CodexBackend):
 
 def _configuration(root: Path, session: str, version: str, profile, *,
                    home: Path | None = None, deny_paths: tuple[Path, ...] = (),
-                   sandbox_executable: Path | None = None) -> tuple[dict, str]:
+                   sandbox_executable: Path | None = None, checks: dict | None = None) -> tuple[dict, str]:
     home = root / "codex" if home is None else home
     paths = list(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"))
     if len(paths) != 1:
@@ -332,13 +332,20 @@ def _configuration(root: Path, session: str, version: str, profile, *,
                       and filesystem.get("type") == "restricted" and reads_limited
                       and writes and all(_workspace_write(path, root) for path in writes)
                       and all(str(path) in denies for path in deny_paths))
-    if (record.get("id") != session or record.get("session_id") != session
-            or record.get("cli_version") != version
-            or record.get("model_provider") != "openai" or record.get("cwd") != str(root)
-            or any(record.get(field) for field in ("forked_from_id", "parent_thread_id"))
-            or config.get("cwd") != str(root) or config.get("approval_policy") != "never" or not sandbox_ok
-            or config.get("model") != profile.model or config.get("effort") != profile.effort
-            or "reasoning_effort" in config):
+    matched = {
+        "root_session_valid": (record.get("id") == session and record.get("session_id") == session
+                               and not any(record.get(field) for field in ("forked_from_id", "parent_thread_id"))),
+        "model_match": config.get("model") == profile.model,
+        "effort_match": config.get("effort") == profile.effort and "reasoning_effort" not in config,
+        "invocation_configuration_valid": (
+            record.get("cli_version") == version and record.get("model_provider") == "openai"
+            and record.get("cwd") == str(root) and config.get("cwd") == str(root)
+            and config.get("approval_policy") == "never" and bool(sandbox_ok)
+        ),
+    }
+    if checks is not None:
+        checks.update(matched)
+    if not all(matched.values()):
         raise RoutingUnavailable("codex_verification_configuration_mismatch")
     return {"model": config["model"], "effort": config["effort"]}, hashlib.sha256(raw).hexdigest()
 

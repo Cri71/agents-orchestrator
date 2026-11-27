@@ -711,6 +711,23 @@ For API-key authentication, configure `CODEX_API_KEY`, verify with
 Subscription mode refuses the presence of either API-key environment variable
 and never falls back. A Phase 6A read-only receipt cannot cover a shared edit.
 
+
+Shared-edit verification prints a `codex_shared_edit_verification` JSON record
+on stderr after the disposable workspace is cleaned up. Redirect stderr to a
+protected log to retain it. `checks` distinguishes an observed failure
+(`false`) from a check without evidence (`null`). `reasons` lists failures
+found in the invocation. Receipt JSON remains on stdout after successful
+publication. The diagnostic JSON carries no attestation authority and omits
+raw messages, tool output, proof contents, account identifiers, and credentials.
+
+A successful file-change event or a completed command with exit status zero
+must accompany the exact proof file. The verifier checks the challenge bytes
+with a single LF and requires an exact accumulated assistant response. If a
+progress message precedes the exact final reply, the diagnostic reports
+`reply_match: false` and `last_assistant_message_match: true`. It also reports
+normalized usage status and recognized token counters without treating missing
+counters as zero.
+
 #### Account binding and budget
 
 Subscription routing uses the installed app-server's documented `account/read`

@@ -357,7 +357,7 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
         return {"status": "attestation_unverifiable"}
 
 
-async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication):
+async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None):
     from .codex_account import resolve
 
     if confirm is not True:
@@ -371,12 +371,14 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
     _check_date(projection, started)
     codex_rules.project_check(cfg.cwd)
     capability = codex.inspect(cfg)
+    if diagnostics is not None:
+        diagnostics["cli_version"] = capability.version
     if capability.reason != "supported":
         raise live_routing.RoutingUnavailable(capability.reason)
     invocation = codex_rules.Invocation(capability, resolve(cfg, capability, authentication))
     with _storage(cfg, create=True) as (directory, fd, seal):
         binding = _shared_binding(cfg, profile, invocation, projection, seal)
-        request = await codex_rules.witness(cfg, invocation, profile)
+        request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics)
         return _publish(directory, fd, seal, _shared_name(profile, authentication), binding,
                         snapshot, estimate, started, request)
 

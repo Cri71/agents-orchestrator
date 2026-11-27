@@ -425,3 +425,90 @@ async def test_subscription_dispatch_matches_different_model_and_effort_requirem
     assert decision["selection"]["profile"] == decision["recommendation"]
     assert decision["actual"]["codex_request"]["locally_confirmed"] == {
         "model": required.model, "effort": required.effort}
+
+
+@pytest.mark.parametrize(("mode", "check", "reason"), [
+    ("failed-cli", "cli_completed", "incomplete"),
+    ("wrong-root", "root_session_valid", "root_session_mismatch"),
+    ("wrong-model", "model_match", "model_mismatch"),
+    ("wrong-effort", "effort_match", "effort_mismatch"),
+    ("broad-read", "invocation_configuration_valid", "configuration_mismatch"),
+    ("no-edit-event", "completed_edit_event", "edit_event_missing"),
+    ("failed-edit", "completed_edit_event", "edit_event_missing"),
+    ("failed-command", "completed_edit_event", "edit_event_missing"),
+    ("no-edit", "proof_file_exists", "edit_missing"),
+    ("wrong-proof", "proof_content_match", "proof_content_mismatch"),
+    ("crlf-proof", "proof_content_match", "proof_content_mismatch"),
+    ("wrong-reply", "reply_match", "reply_mismatch"),
+    ("formatted-reply", "reply_match", "reply_mismatch"),
+    ("progress-reply", "reply_match", "reply_mismatch"),
+    ("missing-usage", "usage_event_present", "usage_missing"),
+    ("zero-input", "input_tokens_valid", "usage_invalid"),
+    ("invalid-output", "output_tokens_valid", "usage_invalid"),
+    ("incomplete-usage", "usage_complete", "usage_invalid"),
+    ("invalid-cache", "usage_complete", "usage_invalid"),
+])
+async def test_verification_diagnostics_distinguish_failed_checks(rules, mode, check, reason):
+    cfg, snapshot, binary = rules
+    scenario(binary, mode=mode)
+    report = codex_rules.verification_diagnostics()
+    with pytest.raises(RoutingUnavailable, match="codex_verification_"):
+        await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True,
+                                         authentication="api-key", diagnostics=report)
+    assert report["checks"][check] is False
+    assert f"codex_verification_{reason}" in report["reasons"]
+    assert report["result"] == "unverified"
+    if mode == "progress-reply":
+        assert report["observations"]["last_assistant_message_match"] is True
+        assert report["observations"]["completed_assistant_messages"] == 2
+    if mode == "crlf-proof":
+        observations = report["observations"]
+        assert observations["proof_bytes_read"] == observations["expected_proof_length"] + 1
+    assert not Path(binary.with_suffix(".workspace").read_text()).exists()
+    capability = codex_capability.inspect(cfg)
+    scope = codex_rules.Invocation(capability, codex_account.resolve(cfg, capability, "api-key"))
+    assert attestations.shared_compatibility(cfg, snapshot, A, scope, time.time())["status"] == "attestation_missing"
+
+
+@pytest.mark.parametrize("mode", ["normal", "command-edit", "combined"])
+def test_shared_edit_cli_prints_sanitised_diagnostics_after_cleanup(rules, monkeypatch, capsys, mode):
+    cfg, _, binary = rules
+    monkeypatch.setenv("ORCH_CODEX_BIN", str(binary))
+    scenario(binary, mode=mode)
+    rc = cli.main(["routing", "verify", "-C", str(cfg.cwd), "--registry", str(cfg.registry_path),
+                   "--agent", A.spec, "--auth", "api-key", "--scope", "shared-edit",
+                   "--estimate-usd", ".01", "--confirm-model-call"])
+    output = capsys.readouterr()
+    report, = [json.loads(line) for line in output.err.splitlines() if line.startswith(
+        '{"kind": "codex_shared_edit_verification"')]
+    assert report["cli_version"] == "0.172.0" and report["cli_exit_code"] == 0
+    if mode == "combined":
+        assert rc == 2 and not output.out
+        assert report["result"] == "unverified"
+        assert set(report["reasons"]) == {
+            "codex_verification_edit_event_missing", "codex_verification_proof_content_mismatch",
+            "codex_verification_reply_mismatch", "codex_verification_usage_invalid"}
+    else:
+        assert rc == 0 and report["result"] == "verified" and not report["reasons"]
+        assert all(report["checks"].values())
+        assert json.loads(output.out)["attestation"]
+        key = "file_change" if mode == "normal" else "command_execution"
+        assert report["observations"]["completed_edit_events"][key] == 1
+    assert not Path(binary.with_suffix(".workspace").read_text()).exists()
+    for private in ("private-", "synthetic-key", "ORCH_VERIFY_", "fixture-secret", "alternate-key"):
+        assert private not in output.err + output.out
+
+
+def test_shared_edit_subscription_diagnostics_redact_account_identity(rules, saved_login, monkeypatch, capsys):
+    cfg, _, binary = rules
+    monkeypatch.setenv("ORCH_CODEX_BIN", str(binary))
+    scenario(binary, mode="combined")
+    rc = cli.main(["routing", "verify", "-C", str(cfg.cwd), "--registry", str(cfg.registry_path),
+                   "--agent", A.spec, "--auth", "subscription", "--scope", "shared-edit",
+                   "--confirm-model-call"])
+    captured = capsys.readouterr()
+    assert rc == 2 and not captured.out
+    assert "codex_verification_reply_mismatch" in captured.err
+    assert "private-" not in captured.err
+    assert str(saved_login) not in captured.err
+    assert [call["auth"] for call in calls(binary)] == ["subscription"]
