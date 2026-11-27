@@ -14,6 +14,8 @@ args = sys.argv[1:]
 version = "0.171.0" if mode == "version" else "0.172.0"
 
 if args == ["--version"]:
+    if mode == "oversized-probe":
+        print("x" * 262144, flush=True)
     print(f"codex-cli {version}")
     sys.exit()
 if args == ["exec", "--help"]:
@@ -61,25 +63,35 @@ if mode == "tool":
 if mode != "no-answer":
     emit("item.completed", item={"id": "item_1", "type": "agent_message",
                                  "text": "old challenge" if mode == "replay" else challenge})
+usage = {"input_tokens": 25, "output_tokens": 8}
+if mode == "ambiguous-usage":
+    usage["cached_input_tokens"] = 26
+if mode == "negative-usage":
+    usage["reasoning_output_tokens"] = -1
 if mode == "event-conflict":
-    emit("turn.completed", model="other-model", usage={"input_tokens": 25, "output_tokens": 8})
+    emit("turn.completed", model="other-model", usage=usage)
 else:
-    emit("turn.completed", usage={"input_tokens": 25, "output_tokens": 8})
+    emit("turn.completed", usage=usage)
 if mode == "duplicate":
     emit("turn.completed", usage={"input_tokens": 25, "output_tokens": 8})
 if mode == "no-rollout":
     sys.exit()
 folder = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "11" / "26"
 folder.mkdir(parents=True)
-meta = {"id": thread, "cwd": str(Path.cwd()), "cli_version": version, "model_provider": "openai"}
+meta = {"id": thread, "session_id": "another-session" if mode == "foreign-session" else thread,
+        "cwd": str(Path.cwd()), "cli_version": version, "model_provider": "openai"}
 config = {
     "model": "other-model" if mode == "wrong-model" else model,
     "cwd": str(Path.cwd()), "approval_policy": "never",
     "permission_profile": {"type": "managed", "network": "restricted", "file_system": {
         "type": "restricted", "entries": [{"access": "write" if mode == "permission" else "read"}]}},
 }
-if mode != "missing-effort":
+if mode == "legacy-effort-key":
+    config["reasoning_effort"] = effort
+elif mode != "missing-effort":
     config["effort"] = "low" if mode == "wrong-effort" else effort
+if mode == "conflicting-effort-key":
+    config["reasoning_effort"] = "low"
 rows = [{"type": "session_meta", "payload": meta}, {"type": "turn_context", "payload": config}]
 if mode == "multi-model":
     rows.append({"type": "turn_context", "payload": {**config, "model": "another-model"}})

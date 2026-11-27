@@ -76,6 +76,7 @@ def test_capability_probe_and_absent_binary(setup):
 @pytest.mark.parametrize(("mode", "status"), [
     ("version", "codex_verification_version_unsupported"),
     ("arguments", "codex_invocation_arguments_unverified"),
+    ("oversized-probe", "codex_probe_unverified"),
 ])
 async def test_verification_preflight_checks_actual_cli(setup, mode, status):
     cfg, snapshot, binary, _ = setup
@@ -129,14 +130,17 @@ async def test_receipt_separates_configured_and_provider_observed_identity(setup
     requirements = TaskRequirements(Requirement("worker", "explicit"),
                                     capabilities=(Requirement("image_input", "explicit"),),
                                     budget_basis=Requirement("strict_billing", "explicit"))
-    assert inspect(cfg, snapshot, requirements=requirements)["unverified_requirements"] == [
-        "served_model", "served_effort", "image_input", "budget_basis"]
+    check = inspect(cfg, snapshot, requirements=requirements)
+    assert check["status"] == "attestation_requirements_unverified"
+    assert check["verification_scope_status"] == "attestation_request_verified"
+    assert check["unverified_requirements"] == ["served_model", "served_effort", "image_input", "budget_basis"]
 
 
 @pytest.mark.parametrize("mode", [
     "wrong-model", "wrong-effort", "missing-effort", "no-rollout", "interrupt", "no-account",
     "malformed", "reroute", "tool", "no-answer", "replay", "event-conflict", "duplicate",
-    "multi-model", "permission", "link-rollout",
+    "multi-model", "permission", "link-rollout", "foreign-session", "legacy-effort-key",
+    "conflicting-effort-key", "ambiguous-usage", "negative-usage",
 ])
 async def test_untrusted_incomplete_or_replayed_invocations_create_no_receipt(setup, mode):
     cfg, snapshot, binary, root = setup
@@ -317,3 +321,42 @@ async def test_signed_unknown_versions_and_pointer_replay_fail_closed(setup):
         assert inspect(cfg, snapshot)["status"] == "attestation_unverifiable"
     latest.write_text(original["attestation"])
     assert inspect(cfg, snapshot, now=original["expires_at"] + 1)["status"] == "attestation_expired"
+
+
+async def test_nested_receipt_directory_in_workspace_is_rejected(setup):
+    cfg, snapshot, binary, root = setup
+    directory = root / "codex-v2"
+    directory.mkdir(parents=True, mode=0o700)
+    root.chmod(0o700)
+    with pytest.raises(registry.Invalid, match="agent write scope"):
+        await verify(replace(cfg, cwd=directory), snapshot)
+    assert not binary.with_suffix(".called").exists()
+    assert not (directory / "seal").exists()
+
+
+async def test_hard_linked_executable_in_workspace_is_rejected(setup):
+    cfg, snapshot, binary, _ = setup
+    os.link(binary, cfg.cwd / "linked-codex")
+    with pytest.raises(live_routing.RoutingUnavailable, match="codex_executable_untrusted"):
+        await verify(cfg, snapshot)
+    assert not binary.with_suffix(".called").exists()
+
+
+async def test_known_alias_target_is_checked_without_binding_price(setup):
+    cfg, snapshot, _, _ = setup
+    data = snapshot.as_dict()
+    alias = data["models"][0]
+    target_id = "gpt-example-2026-11-02"
+    target = {**snapshot.records(PROFILE.model)[0], "model_id": target_id, "version": target_id}
+    alias["version"] = None
+    del alias["evidence"]["/version"]
+    alias["published"].update(identity="moving_alias", api_alias_target=target_id)
+    data["models"].append(target)
+    snapshot = registry.parse(data)
+    await verify(cfg, snapshot)
+
+    target["pricing"][0]["input"] = "9"
+    assert inspect(cfg, registry.parse(data))["status"] == "attestation_request_verified"
+    target["lifecycle"]["retired_at"] = "2026-11-01"
+    target["evidence"]["/lifecycle/retired_at"] = target["evidence"]["/lifecycle/status"]
+    assert inspect(cfg, registry.parse(data))["status"] == "codex_model_unavailable"

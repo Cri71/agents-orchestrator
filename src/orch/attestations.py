@@ -50,6 +50,22 @@ def _projection(snapshot, profile) -> dict:
         raise live_routing.RoutingUnavailable("codex_published_profile_unknown")
     if profile.effort not in efforts:
         raise live_routing.RoutingUnavailable("effort_unsupported")
+    projection = _model_facts(model)
+    target = published.get("api_alias_target")
+    if target:
+        targets = snapshot.records(target)
+        if targets:
+            if (len(targets) != 1 or targets[0]["provider"] != "openai"
+                    or targets[0].get("published", {}).get("identity") == "moving_alias"
+                    or targets[0].get("published", {}).get("api_alias_target")):
+                raise live_routing.RoutingUnavailable("codex_alias_target_unverified")
+            projection["alias_target_facts"] = _model_facts(targets[0])
+    projection["listed_effort"] = profile.effort
+    return projection
+
+
+def _model_facts(model: dict) -> dict:
+    published = model.get("published", {})
     life = model["lifecycle"]
     if (life["status"] in ("deprecated", "retired")
             or model["availability"]["api"] is False or model["availability"]["cli"] is False):
@@ -58,19 +74,20 @@ def _projection(snapshot, profile) -> dict:
             or any(model["capabilities"].get(name) is False for name in TEXT)):
         raise live_routing.RoutingUnavailable("codex_capability_unsupported")
     return {
-        "identity": [model["provider"], profile.model, model["version"]],
+        "identity": [model["provider"], model["model_id"], model["version"]],
         "stability": published.get("identity"), "alias_target": published.get("api_alias_target"),
         "lifecycle": life["status"], "retired_at": life["retired_at"],
         "api_available": model["availability"]["api"], "cli_available": model["availability"]["cli"],
         "backend_compatible": model["backends"].get("codex"),
-        "listed_effort": profile.effort, "text": {name: model["capabilities"].get(name) for name in TEXT},
+        "text": {name: model["capabilities"].get(name) for name in TEXT},
     }
 
 
 def _check_date(projection: dict, now: float) -> None:
     today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date().isoformat()
-    if projection["retired_at"] and projection["retired_at"] <= today:
-        raise live_routing.RoutingUnavailable("codex_model_unavailable")
+    for facts in (projection, projection.get("alias_target_facts", {})):
+        if (date := facts.get("retired_at")) and date <= today:
+            raise live_routing.RoutingUnavailable("codex_model_unavailable")
 
 
 def _binding(cfg, profile, capability, projection, seal, credential) -> dict:
@@ -99,12 +116,12 @@ def _boot_clock() -> tuple[str | None, float]:
 def _storage(cfg, *, create=False):
     root = live_routing._directory().absolute()
     workspace = cfg.cwd.resolve(strict=True)
-    registry._safe_state_path(root, (workspace, *live_routing.SANDBOX_TEMP_ROOTS))
+    directory = root / "codex-v2"
+    registry._safe_state_path(directory, (workspace, *live_routing.SANDBOX_TEMP_ROOTS))
     if create:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     live_routing._private(root.lstat(), directory=True)
     with registry._state_dir(root) as parent:
-        directory = root / "codex-v2"
         if create:
             directory.mkdir(mode=0o700, exist_ok=True)
         with registry._state_dir("codex-v2", parent=parent) as fd:
@@ -224,9 +241,14 @@ def compatibility(cfg, snapshot, profile, capability, *, now=None, workspace="di
             status = _applicable(data, binding, now, _boot_clock())
         gaps = [] if requirements is None else _requirement_gaps(profile, requirements, workspace, permission)
         applicable_scope = workspace == "disposable" and read_only and permission == "read-only"
+        decision = status
+        if status == "attestation_request_verified":
+            if not applicable_scope:
+                decision = "attestation_invocation_scope_mismatch"
+            elif gaps:
+                decision = "attestation_requirements_unverified"
         return {
-            "status": status if applicable_scope or status != "attestation_request_verified"
-            else "attestation_invocation_scope_mismatch",
+            "status": decision,
             "verification_scope_status": status,
             "receipt": _public(data, ref),
             "strict_eligibility_evidence": False,

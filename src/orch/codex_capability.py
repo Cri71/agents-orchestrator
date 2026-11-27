@@ -7,20 +7,25 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .agents import CodexBackend, run_agent
-from .execution_facts import ExecutionFacts, count, mapping
+from .execution_facts import count, mapping
 from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, _executable_identity
 from .registry import Invalid, _constant, _object, _safe_state_path
 
 AUDITED_VERSION = "0.172.0"
+PROBE_LIMIT = 128 * 1024
+PROBE_TIMEOUT = 4
 METHOD = "codex-exec-api-key-text-v1"
 KEY_ENV = "CODEX_API_KEY"
 MODEL_ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,99}")
@@ -89,7 +94,7 @@ def _binary(cfg) -> tuple[Path, tuple]:
         for candidate in (entry, path):
             _safe_state_path(candidate.parent, roots)
         info = path.stat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022
                 or info.st_uid not in (os.getuid(), Path(path.anchor).stat().st_uid)):
             raise RoutingUnavailable("codex_executable_untrusted")
         return path, _executable_identity(info)
@@ -98,12 +103,33 @@ def _binary(cfg) -> tuple[Path, tuple]:
 
 
 def _probe(path: Path, root: Path, *args) -> str:
-    completed = subprocess.run([str(path), *args], cwd=root, env=_environment(root),
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=4, check=True)
-    if len(completed.stdout) > 131_072:
-        raise ValueError("probe exceeded output limit")
-    return completed.stdout.decode("utf-8")
+    argv = [str(path), *args]
+    with subprocess.Popen(argv, cwd=root, env=_environment(root), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            deadline = time.monotonic() + PROBE_TIMEOUT
+            output = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(argv, PROBE_TIMEOUT)
+                    block = os.read(proc.stdout.fileno(), min(65536, PROBE_LIMIT + 1 - len(output)))
+                    output.extend(block)
+                    if len(output) > PROBE_LIMIT:
+                        raise ValueError("probe exceeded output limit")
+                    if not block:
+                        break
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, argv)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return output.decode("utf-8")
 
 
 def _scope_problem(cfg) -> str | None:
@@ -201,6 +227,10 @@ class VerificationBackend(CodexBackend):
             usage = mapping(obj.get("usage"))
             if any(not count(usage.get(key)) for key in ("input_tokens", "output_tokens")):
                 raise RoutingUnavailable("codex_verification_usage_missing")
+            if any(key in usage and count(usage[key]) is None for key in (
+                "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens"
+            )):
+                raise RoutingUnavailable("codex_verification_usage_invalid")
             self.phase = 3
         else:
             raise RoutingUnavailable("codex_verification_stream_invalid")
@@ -233,7 +263,6 @@ def _configuration(root: Path, session: str, version: str, profile) -> tuple[dic
         if len(raw) > 4_000_000:
             raise ValueError
         meta, turn = [], []
-        facts = ExecutionFacts()
         for line in raw.decode("utf-8").splitlines():
             row = json.loads(line, object_pairs_hook=_object, parse_constant=_constant)
             if not isinstance(row, dict):
@@ -243,27 +272,27 @@ def _configuration(root: Path, session: str, version: str, profile) -> tuple[dic
                 meta.append(data)
             if row.get("type") == "turn_context":
                 turn.append(data)
-                facts.codex_log(row)
             if data.get("type") in ("model_reroute", "turn_aborted"):
                 raise ValueError
         record, = meta
         config, = turn
     except (OSError, ValueError, TypeError, RuntimeError):
         raise RoutingUnavailable("codex_verification_rollout_invalid") from None
-    identity = facts.identity()
     permission = mapping(config.get("permission_profile"))
     filesystem = mapping(permission.get("file_system"))
     entries = filesystem.get("entries")
     read_only = (permission.get("type") == "managed" and permission.get("network") == "restricted"
                  and filesystem.get("type") == "restricted" and isinstance(entries, list)
                  and all(mapping(entry).get("access") in ("read", "deny") for entry in entries))
-    if (record.get("id") != session or record.get("cli_version") != version
+    if (record.get("id") != session or record.get("session_id") != session
+            or record.get("cli_version") != version
             or record.get("model_provider") != "openai" or record.get("cwd") != str(root)
             or any(record.get(field) for field in ("forked_from_id", "parent_thread_id"))
             or config.get("cwd") != str(root) or config.get("approval_policy") != "never" or not read_only
-            or identity["model"] != profile.model or identity["effort"] != profile.effort):
+            or config.get("model") != profile.model or config.get("effort") != profile.effort
+            or "reasoning_effort" in config):
         raise RoutingUnavailable("codex_verification_configuration_mismatch")
-    return {"model": identity["model"], "effort": identity["effort"]}, hashlib.sha256(raw).hexdigest()
+    return {"model": config["model"], "effort": config["effort"]}, hashlib.sha256(raw).hexdigest()
 
 
 async def witness(cfg, capability: Capability, profile, key: str) -> dict:
@@ -283,6 +312,8 @@ async def witness(cfg, capability: Capability, profile, key: str) -> dict:
             raise RoutingUnavailable("codex_verification_incomplete")
         configured, rollout_hash = _configuration(root, result.session_id, capability.version, profile)
         usage = result.facts.usage("codex")
+        if usage["status"] == "ambiguous":
+            raise RoutingUnavailable("codex_verification_usage_invalid")
     if not current(cfg, capability) or configured_key() != key:
         raise RoutingUnavailable("codex_invocation_context_changed")
     return {
