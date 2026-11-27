@@ -269,7 +269,8 @@ class VerificationBackend(CodexBackend):
 
 
 def _configuration(root: Path, session: str, version: str, profile, *,
-                   home: Path | None = None, deny_paths: tuple[Path, ...] = ()) -> tuple[dict, str]:
+                   home: Path | None = None, deny_paths: tuple[Path, ...] = (),
+                   sandbox_executable: Path | None = None) -> tuple[dict, str]:
     home = root / "codex" if home is None else home
     paths = list(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"))
     if len(paths) != 1:
@@ -311,15 +312,24 @@ def _configuration(root: Path, session: str, version: str, profile, *,
     sandbox_ok = read_only
     if deny_paths:
         writes, denies = [], []
+        reads_limited = True
         for entry in entries if isinstance(entries, list) else ():
             path = mapping(mapping(entry).get("path"))
             access = mapping(entry).get("access")
             if access == "write":
                 writes.append(path)
-            if access == "deny" and path.get("type") == "path":
-                denies.append(path.get("path"))
+            elif access == "deny":
+                if path.get("type") == "path":
+                    denies.append(path.get("path"))
+            elif access != "read" or not (
+                _workspace_write(path, root)
+                or _workspace_metadata_read(path, root)
+                or path == {"type": "special", "value": {"kind": "minimal"}}
+                or path == {"type": "path", "path": str(sandbox_executable)}
+            ):
+                reads_limited = False
         sandbox_ok = (permission.get("type") == "managed" and permission.get("network") == "restricted"
-                      and filesystem.get("type") == "restricted"
+                      and filesystem.get("type") == "restricted" and reads_limited
                       and writes and all(_workspace_write(path, root) for path in writes)
                       and all(str(path) in denies for path in deny_paths))
     if (record.get("id") != session or record.get("session_id") != session
@@ -337,6 +347,15 @@ def _workspace_write(path: dict, root: Path) -> bool:
     value = mapping(path.get("value"))
     return ((path.get("type") == "special" and value == {"kind": "project_roots"})
             or (path.get("type") == "path" and path.get("path") == str(root)))
+
+
+def _workspace_metadata_read(path: dict, root: Path) -> bool:
+    # Codex may add read-only carveouts for protected project metadata.
+    for name in (".git", ".agents", ".codex"):
+        if (path == {"type": "special", "value": {"kind": "project_roots", "subpath": name}}
+                or path == {"type": "path", "path": str(root / name)}):
+            return True
+    return False
 
 
 async def witness(cfg, capability: Capability, profile, key: str) -> dict:

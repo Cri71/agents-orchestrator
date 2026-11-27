@@ -104,7 +104,7 @@ async def test_explicit_pin(rules, store, pin):
     assert {c["model"] for c in calls(binary) if c["role"] == "worker"} == {A.model}
 
 
-@pytest.mark.parametrize("mode", ["no-edit", "wrong-model", "wrong-effort", "permission"])
+@pytest.mark.parametrize("mode", ["no-edit", "wrong-model", "wrong-effort", "permission", "broad-read"])
 async def test_verification_rejects_invalid_edit_evidence(rules, mode):
     cfg, snapshot, binary = rules
     scenario(binary, mode=mode)
@@ -333,3 +333,95 @@ async def test_project_configuration_blocks_calls(rules):
     with pytest.raises(RoutingUnavailable, match="codex_project_configuration_unverified"):
         await enroll(cfg, snapshot, A)
     assert not calls(binary)
+
+
+@pytest.mark.parametrize("block", ["expired", "tampered"])
+async def test_unusable_receipts_block_before_model_dispatch(rules, store, monkeypatch, block):
+    cfg, snapshot, binary = rules
+    receipts = await enroll(cfg, snapshot, A, B)
+    if block == "expired":
+        monkeypatch.setattr("orch.live_routing.VALID_FOR", 0)
+    else:
+        storage = attestations.live_routing._directory() / "codex-v2"
+        for receipt in receipts:
+            (storage / f"receipt-{receipt['attestation']}.json").write_text("{}")
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "failed"
+    assert all(call["role"] == "verify" for call in calls(binary))
+    decision_id, = store.routing_abstentions(run_id)
+    candidates = store.routing_decision(decision_id)["candidates"]
+    reason = "attestation_expired" if block == "expired" else "attestation_unverifiable"
+    assert candidates and all(reason in candidate["reasons"] for candidate in candidates)
+
+
+async def test_subscription_change_after_claim_blocks_before_subprocess(rules, store, saved_login, monkeypatch):
+    cfg, snapshot, binary = rules
+    cfg.codex_auth = "subscription"
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    reserve = Supervisor._reserve_route
+
+    def switched(supervisor, slot, decision, scope):
+        reserve(supervisor, slot, decision, scope)
+        if decision["context"]["subrole"] == "worker":
+            saved_login.write_text("new credential state")
+
+    monkeypatch.setattr(Supervisor, "_reserve_route", switched)
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "failed"
+    assert [c["role"] for c in calls(binary)] == ["verify", "verify", "planner"]
+    worker, = [row for row in store.attempts(run_id) if row["role"] == "worker"]
+    decision = store.routing_decision(worker["routing_decision_id"])
+    assert decision["dispatch_failure"] == "live_context_changed"
+    assert decision["reservation"]["state"] == "released"
+    assert supervisor.unknown_cost_attempts == 0
+    assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
+
+
+async def test_subscription_change_during_worker_leaves_spend_uncertain(rules, store, saved_login, monkeypatch):
+    cfg, snapshot, binary = rules
+    cfg.codex_auth = "subscription"
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    configured = codex_rules.Backend.configured
+
+    def switched(backend, result, profile):
+        evidence = configured(backend, result, profile)
+        if calls(binary)[-1]["role"] == "worker":
+            saved_login.write_text("new credential state")
+        return evidence
+
+    monkeypatch.setattr(codex_rules.Backend, "configured", switched)
+    supervisor = Supervisor(cfg, store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "failed"
+    worker, = [row for row in store.attempts(run_id) if row["role"] == "worker"]
+    decision = store.routing_decision(worker["routing_decision_id"])
+    assert decision["dispatch_failure"] == "codex_invocation_context_changed"
+    assert decision["actual"]["codex_request"]["locally_confirmed"] is None
+    assert decision["reservation"]["api_equivalent_usd"] is None
+    assert decision["reservation"]["state"] == "released_cost_unknown"
+    assert supervisor.unknown_cost_attempts == 1
+
+
+@pytest.mark.parametrize("required", [A, B])
+async def test_subscription_dispatch_matches_different_model_and_effort_requirements(
+    rules, store, saved_login, required,
+):
+    cfg, snapshot, binary = rules
+    cfg.codex_auth = "subscription"
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    supervisor = Supervisor(replace(cfg, model=required.model, effort=required.effort), store)
+    run_id = await supervisor.run("fixture plan request")
+    assert supervisor.phase == "done", list(supervisor.logs)
+    call, = [entry for entry in calls(binary) if entry["role"] == "worker"]
+    assert call == {"role": "worker", "task": "t1", "model": required.model,
+                    "effort": required.effort, "auth": "subscription"}
+    worker, = [row for row in store.attempts(run_id) if row["role"] == "worker"]
+    decision = store.routing_decision(worker["routing_decision_id"])
+    assert decision["selection"]["profile"] == decision["recommendation"]
+    assert decision["actual"]["codex_request"]["locally_confirmed"] == {
+        "model": required.model, "effort": required.effort}

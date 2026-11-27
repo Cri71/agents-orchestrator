@@ -60,8 +60,9 @@ def _denied_paths(root, account):
     return (root, Path("/proc"), *((account.source,) if account.source else ()))
 
 
-def _filesystem(root, account):
-    entries = {":root": "read", ":workspace_roots": "write"}
+def _filesystem(root, account, executable):
+    # Codex starts its native sandbox helper from this same binary.
+    entries = {":minimal": "read", ":workspace_roots": "write", str(executable): "read"}
     entries.update((str(path), "deny") for path in _denied_paths(root, account))
     return "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}"
                           for path, access in entries.items()) + "}"
@@ -87,8 +88,9 @@ class Backend(CodexBackend):
         project_check(self.cwd)
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
+        filesystem = _filesystem(self.root, account, self.invocation.capability.path)
         argv = [self.cfg.codex_bin, *arguments(self.cfg, profile, account.mode),
-                "-c", f"permissions.orch.filesystem={_filesystem(self.root, account)}",
+                "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
         return account.launch(self.root, argv)
 
@@ -143,7 +145,8 @@ class Backend(CodexBackend):
             raise RoutingUnavailable("codex_execution_evidence_missing")
         configured, digest = codex._configuration(self.cwd, result.session_id, self.invocation.version,
                                                   profile, home=self.root / "codex",
-                                                  deny_paths=_denied_paths(self.root, self.invocation.account))
+                                                  deny_paths=_denied_paths(self.root, self.invocation.account),
+                                                  sandbox_executable=self.invocation.capability.path)
         return configured, digest
 
 

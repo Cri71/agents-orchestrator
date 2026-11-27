@@ -360,3 +360,24 @@ async def test_isolated_paired_trial_reuses_supervisor_admission_and_persistence
             assert receipt.read_bytes() == original
     finally:
         os.close(descriptor)
+
+
+def test_subscription_credential_mount_preserves_native_sandbox_devices(isolate, tmp_path):
+    import subprocess
+
+    from orch.codex_account import Account
+
+    stack, _ = isolate("")
+    with stack:
+        source = tmp_path / "synthetic-auth.json"
+        source.write_text("synthetic canary")
+        home = tmp_path / "runtime"
+        home.mkdir()
+        target = home / "codex" / "auth.json"
+        account = Account("subscription", "", source=source)
+        script = ('cat /dev/null && test "$(cat "$1")" = "synthetic canary" '
+                  '&& if (printf changed > "$1") 2>/dev/null; then exit 1; fi')
+        launcher = account.launch(home, ["/bin/sh", "-ec", script, "sh", str(target)])
+        subprocess.run(launcher, env=account.environment(home), cwd=home, check=True, timeout=5)
+        assert source.read_text() == "synthetic canary"
+        assert target.stat().st_size == 0

@@ -47,6 +47,8 @@ else:
     assert os.environ["CODEX_API_KEY"] == "synthetic-key"
 filesystem = next(arg.split("=", 1)[1] for arg in args if arg.startswith("permissions.orch.filesystem="))
 denies = [json.loads(value) for value in re.findall(r'("[^"]+")="deny"', filesystem)]
+assert '":minimal"="read"' in filesystem and '":root"=' not in filesystem
+assert f'{json.dumps(str(binary))}="read"' in filesystem
 assert ":workspace_roots" in filesystem and "/proc" in denies
 model = args[args.index("--model") + 1]
 effort = next(arg.split("=", 1)[1] for arg in args if arg.startswith("model_reasoning_effort="))
@@ -63,6 +65,8 @@ else:
     role = "reviewer"
 
 record = {"role": role, "model": model, "effort": effort, "auth": auth}
+if role == "worker":
+    record["task"] = prompt.split("Your task (", 1)[1].split(":", 1)[0]
 with binary.with_suffix(".calls").open("a") as output:
     print(json.dumps(record), file=output)
 
@@ -108,7 +112,14 @@ emit("turn.completed", usage=usage)
 if mode == "missing-rollout" and role == "worker":
     sys.exit()
 cwd = str(Path.cwd())
-permissions = [{"access": "write", "path": {"type": "special", "value": {"kind": "project_roots"}}}]
+permissions = [
+    {"access": "write", "path": {"type": "special", "value": {"kind": "project_roots"}}},
+    {"access": "read", "path": {"type": "special", "value": {"kind": "minimal"}}},
+    {"access": "read", "path": {"type": "path", "path": str(binary)}},
+    {"access": "read", "path": {"type": "special", "value": {"kind": "project_roots", "subpath": ".git"}}},
+]
+if mode == "broad-read":
+    permissions.append({"access": "read", "path": {"type": "special", "value": {"kind": "root"}}})
 permissions.extend({"access": "deny", "path": {"type": "path", "path": p}} for p in denies)
 if mode == "permission":
     permissions.append({"access": "write", "path": {"type": "path", "path": "/tmp"}})

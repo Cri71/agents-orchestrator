@@ -46,7 +46,9 @@ class Account:
         target = root / "codex" / "auth.json"
         target.parent.mkdir(mode=0o700, exist_ok=True)
         target.touch(mode=0o600, exist_ok=True)
-        return [str(BWRAP), "--die-with-parent", "--bind", "/", "/",
+        # The nested native tool sandbox needs /dev/null to mask denied files.
+        # Bubblewrap's root bind alone leaves inherited device nodes unusable.
+        return [str(BWRAP), "--die-with-parent", "--bind", "/", "/", "--dev", "/dev",
                 "--ro-bind", str(self.source), str(target), *arguments]
 
     def current(self, cfg) -> bool:

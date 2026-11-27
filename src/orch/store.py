@@ -896,7 +896,8 @@ class Store:
             if request_verified:
                 request = mapping(facts.get("codex_request"))
                 actual["codex_request"] = request
-            identity = mapping(facts.get("identity")) if facts.get("version") == VERSION else {}
+            identity = (mapping(facts.get("identity"))
+                        if not request_verified and facts.get("version") == VERSION else {})
             model = identifier(identity.get("model")) if not identity.get("model_conflict") else None
             version = identifier(identity.get("version")) if model and not identity.get("version_conflict") else None
             actual.update(observed_model=model, observed_version=version if version != model else None,

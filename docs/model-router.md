@@ -720,8 +720,13 @@ IDs and credential contents stay out of receipts, decisions and diagnostics.
 Linux Bubblewrap exposes the saved Codex file-backed login to a disposable
 Codex home via a read-only bind. Orch does not copy the credential or initiate
 login, logout or renewal. The same isolated configuration is used for execution,
-and the CLI's native tool sandbox restricts writes to the project and denies
-read access to the disposable runtime, source credential file and `/proc`.
+and the CLI's native tool sandbox limits access to the workspace, minimal
+system paths, and the audited executable. It also denies the disposable
+runtime, source credential file, and `/proc`. Reads outside these allowed
+paths, including dependencies in the operator's home, can fail. A read-only
+mount prevents writes to the mounted credential. Its confidentiality depends
+on the separate tool sandbox and trusted CLI, and the operator should keep
+credentials out of the writable project.
 The account query runs once per run. Each dispatch checks the source login
 file's identity and metadata, the trusted launcher, configuration scope and
 receipt. A change during a run blocks further dispatch. The next run resolves

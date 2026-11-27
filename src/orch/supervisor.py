@@ -1314,9 +1314,10 @@ class Supervisor:
                         call_started = False
                     if res.ok:
                         try:
-                            request_config, _ = backend.configured(res, profile)
+                            configured, _ = backend.configured(res, profile)
                             if not scope.current(self.cfg):
                                 raise RoutingUnavailable("codex_invocation_context_changed")
+                            request_config = configured
                         except RoutingUnavailable as exc:
                             res.status, res.error = "failed", str(exc)
                     elif usage_limit_error(res):

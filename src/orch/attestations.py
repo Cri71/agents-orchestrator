@@ -330,7 +330,7 @@ def _shared_binding(cfg, profile, invocation, projection, seal):
             "login_source": _digest(str(account.source)),
             "sandbox": "workspace-only", "workspace": "shared", "approval": "never",
             "arguments": codex_rules.arguments(cfg, profile, account.mode),
-            "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account)),
+            "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
         },
     }
 
