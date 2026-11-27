@@ -10,7 +10,9 @@ import re
 import stat
 import tempfile
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,19 +48,29 @@ class Registry:
 
     payload: str
 
-    @property
+    @cached_property
     def content_hash(self) -> str:
         return hashlib.sha256(self.payload.encode("utf-8")).hexdigest()
 
     def as_dict(self) -> dict:
         return json.loads(self.payload)
 
+    @cached_property
+    def _model_index(self) -> dict:
+        index = {}
+        for model in self.as_dict()["models"]:
+            index.setdefault(model["model_id"], []).append(model)
+        return index
+
+    def records(self, model_id: str | None) -> list[dict]:
+        return deepcopy(self._model_index.get(model_id, []))
+
     def find(self, identity: str, version: str | None = None) -> dict:
         provider, sep, model_id = identity.partition("/")
         if not sep:
             raise Invalid("identity must be PROVIDER/MODEL_ID")
-        matches = [m for m in self.as_dict()["models"]
-                   if (m["provider"], m["model_id"]) == (provider, model_id)
+        matches = [m for m in self.records(model_id)
+                   if m["provider"] == provider
                    and (version is None or m["version"] == version)]
         if not matches:
             raise Invalid(f"model not found: {identity}")

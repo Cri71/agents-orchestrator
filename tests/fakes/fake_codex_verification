@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+"""An offline Codex 0.172 JSONL/rollout fixture. Never calls a provider."""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+binary = Path(__file__)
+mode_file = binary.with_suffix(".mode")
+mode = mode_file.read_text().strip() if mode_file.exists() else ""
+args = sys.argv[1:]
+version = "0.171.0" if mode == "version" else "0.172.0"
+
+if args == ["--version"]:
+    if mode == "oversized-probe":
+        print("x" * 262144, flush=True)
+    print(f"codex-cli {version}")
+    sys.exit()
+if args == ["exec", "--help"]:
+    print("Usage: codex exec [OPTIONS] [PROMPT]")
+    for flag in ("model", "config", "sandbox", "json", "skip-git-repo-check",
+                 "ignore-user-config", "ignore-rules", "strict-config"):
+        if mode != "arguments" or flag != "json":
+            print(f"      --{flag}")
+    print("read-only, workspace-write, danger-full-access")
+    sys.exit()
+
+assert os.environ["CODEX_API_KEY"] == "synthetic-key"
+assert "OPENAI_BASE_URL" not in os.environ
+assert "OPENAI_API_KEY" not in os.environ
+assert "ORCH_TEST_SECRET" not in os.environ
+binary.with_suffix(".called").touch()
+assert args[:2] == ["exec", "--json"]
+assert args[args.index("--sandbox") + 1] == "read-only"
+assert 'model_provider="openai"' in args and "features.shell_tool=false" in args
+match = re.search(r"ORCH_VERIFY_[a-f0-9]{32}", args[-1])
+challenge = match[0]
+model = args[args.index("--model") + 1]
+effort = next(x.partition("=")[2] for x in args if x.startswith("model_reasoning_effort="))
+thread = "180845ee-5711-499b-a6e5-f15b4cd0a530"
+
+
+def emit(kind, **fields):
+    print(json.dumps({"type": kind, **fields}), flush=True)
+
+
+if mode == "malformed":
+    print('{"type":"thread.started","type":"thread.started"}', flush=True)
+    sys.exit()
+emit("thread.started", thread_id=thread)
+emit("turn.started")
+if mode == "interrupt":
+    sys.exit(5)
+if mode == "no-account":
+    emit("turn.failed", error={"message": "synthetic-key"})
+    sys.exit(1)
+if mode == "reroute":
+    emit("item.completed", item={"id": "item_0", "type": "error", "message": "model rerouted"})
+if mode == "tool":
+    emit("item.started", item={"id": "item_0", "type": "command_execution"})
+if mode != "no-answer":
+    emit("item.completed", item={"id": "item_1", "type": "agent_message",
+                                 "text": "old challenge" if mode == "replay" else challenge})
+usage = {"input_tokens": 25, "output_tokens": 8}
+if mode == "ambiguous-usage":
+    usage["cached_input_tokens"] = 26
+if mode == "negative-usage":
+    usage["reasoning_output_tokens"] = -1
+if mode == "event-conflict":
+    emit("turn.completed", model="other-model", usage=usage)
+else:
+    emit("turn.completed", usage=usage)
+if mode == "duplicate":
+    emit("turn.completed", usage={"input_tokens": 25, "output_tokens": 8})
+if mode == "no-rollout":
+    sys.exit()
+folder = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "11" / "26"
+folder.mkdir(parents=True)
+meta = {"id": thread, "session_id": "another-session" if mode == "foreign-session" else thread,
+        "cwd": str(Path.cwd()), "cli_version": version, "model_provider": "openai"}
+config = {
+    "model": "other-model" if mode == "wrong-model" else model,
+    "cwd": str(Path.cwd()), "approval_policy": "never",
+    "permission_profile": {"type": "managed", "network": "restricted", "file_system": {
+        "type": "restricted", "entries": [{"access": "write" if mode == "permission" else "read"}]}},
+}
+if mode == "legacy-effort-key":
+    config["reasoning_effort"] = effort
+elif mode != "missing-effort":
+    config["effort"] = "low" if mode == "wrong-effort" else effort
+if mode == "conflicting-effort-key":
+    config["reasoning_effort"] = "low"
+rows = [{"type": "session_meta", "payload": meta}, {"type": "turn_context", "payload": config}]
+if mode == "multi-model":
+    rows.append({"type": "turn_context", "payload": {**config, "model": "another-model"}})
+path = folder / f"rollout-2026-11-26T01-02-03-{thread}.jsonl"
+if mode == "link-rollout":
+    original = folder / "original"
+    original.write_text("\n".join(map(json.dumps, rows)))
+    path.symlink_to(original)
+else:
+    path.write_text("\n".join(map(json.dumps, rows)))

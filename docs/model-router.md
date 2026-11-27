@@ -533,3 +533,168 @@ Model calibration and backtesting read Schema v4 execution evidence with explici
 time windows and frozen Predictor inputs. They publish versioned artifacts with
 coverage, intervals and readiness. Production ranking, dispatch and budget policy
 remain independent of those artifacts. See the [calibration contract](model-calibration.md).
+
+## Codex capability inspection and verification
+
+`orch routing capabilities --backend codex --json` runs `codex --version`
+and `codex exec --help` in disposable directories with a cleared environment
+and no credentials. It reports the resolved executable, local invocation flags,
+sandbox options and support for JSONL. With a reviewed registry and explicit
+`--agent` values, it also shows published model and effort listings and
+whether a matching local receipt is missing, stale, incompatible or applicable.
+A published listing establishes what the source tree advertises. Local flag
+detection establishes what the installed command exposes. Account access
+requires separate evidence.
+
+The audited verification contract supports Codex CLI **0.172.0 on Linux/WSL**
+when the required flags are also present. Other versions can be inspected.
+Codex must resolve to a trusted executable outside the workspace and temporary
+write roots. The verifier runs in a disposable working directory and home,
+requires managed configuration and ancestor overrides to be absent, and refuses
+Orch passthrough arguments or custom tools. It fixes the provider, model, effort,
+read-only sandbox and approval policy, disables shell, delegation and web search,
+and clears inherited configuration and credentials. The only credential passed
+to the subprocess is the explicitly selected `CODEX_API_KEY`. Discovery bounds
+the subprocess output and refuses executables with external hard links.
+
+Pass the same workspace and profile when inspecting a previous request. These
+examples use a synthetic model ID. Substitute a literal model and an effort
+listed in your reviewed registry. Supply an existing API key through your
+credential setup. The verification command can incur charges.
+
+```bash
+PROFILE=codex:gpt-example-2026-11-01:high
+
+orch routing capabilities --backend codex -C "$PWD" --registry reviewed.json \
+  --agent "$PROFILE" --json
+
+orch routing verify -C "$PWD" --registry reviewed.json --agent "$PROFILE" \
+  --auth api-key --estimate-usd 0.50 --confirm-model-call
+
+orch routing capabilities --backend codex -C "$PWD" --registry refreshed.json \
+  --agent "$PROFILE" --json
+
+orch routing capabilities -C "$PWD" --attestation SHA256 --json
+```
+
+The workflow records one completed, positive-usage turn containing a fresh text
+challenge response. A freshly created rollout must match the CLI's thread and
+root session identifiers. The audited `turn_context.model` and
+`turn_context.effort` fields provide the locally configured model and effort.
+The rollout also establishes the read-only permission profile. Multiple turns or model
+configurations, reroute notices, malformed or incomplete streams, unexpected
+tools, missing configuration and a changed executable or credential fail
+verification. The receipt records the runtime's allowed text interaction and
+the effective local request configuration with completion usage and a rollout
+digest. It leaves the provider-served model,
+immutable version and effort unknown. Codex 0.172.0's terminal JSONL event
+contains usage. Its rollout `turn_context` describes local configuration, and
+the absence of a reroute warning cannot establish the served identity.
+Historical execution-facts parsers retain their existing accounting semantics.
+
+The API-key fingerprint identifies the selected credential, with rotation
+forcing a new verification. It makes no assertion about a stable user, project,
+or organization ID. Saved ChatGPT, OAuth, workload-identity, gateway, and other
+credentials are outside this verification contract. Inspection reports unknown
+when it cannot identify a supported configured mode. An API-key receipt provides
+no evidence of access under a subscription.
+
+The documented `codex login status` can classify a saved ChatGPT login without a
+model call. It supplies neither an account/workspace identifier nor an
+entitlement check. The app-server `account/read` surface can provide the
+authentication mode, plan, canonical user ID and selected-workspace routing
+when available. `account/updated` signals that account and workspace state
+should be read again. Startup and workspace discovery can contact the
+provider even without a model call, and a status query can fail when that
+routing is unavailable. See the [Codex authentication guide](https://learn.chatgpt.com/docs/auth)
+and [audited account protocol](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server/README.md#account-identity).
+
+### Receipt binding and lifetime
+
+Format 2 receipts use a versioned, canonical binding and a deterministic
+SHA-256 digest. The binding includes the literal profile, published identity
+and alias target, current lifecycle and availability, local Codex backend
+constraint, selected published CLI effort, and relevant text facts. It also
+includes the executable identity, version, credential fingerprint,
+operator-workspace fingerprint, purpose, and controlled invocation arguments.
+When a published alias target also has a registry record, the binding checks
+its identity, lifecycle, availability, backend constraint, and text facts.
+The original full snapshot hash is retained separately for audit.
+
+Receipts are signed with a local HMAC key under the existing owner-only
+`~/.orch/routing-attestations` directory. Each immutable receipt has a
+digest-addressed name and the latest selection for a profile uses an atomic
+pointer. Reading state verifies its owner and file type and rejects symlinks,
+hard links, unsupported versions and malformed or tampered records.
+Credential/workspace fingerprints, raw model output, raw rollouts, and HMAC
+key material are omitted from CLI output and routing decisions. The public
+receipt contains the sanitized arguments and the configured and observed
+claim fields. This trust boundary relies on the operator's OS account and the
+trusted local executable. Arbitrary code running as the same user outside
+its sandbox could access the key and change the executable or records.
+
+The validity window is 24 hours after verification. A wall clock before
+issuance fails closed. Within the same boot, monotonic time also enforces
+expiration and detects an earlier monotonic timestamp. Across boots the
+operator's wall clock is used. Replaying an archived receipt cannot extend its
+signed expiry. No background renewal or implicit model call occurs.
+
+Price-only, unrelated model and source timestamp changes preserve a receipt.
+Relevant identity, alias, lifecycle, backend, selected effort, text facts,
+executable, CLI version, account credential or invocation scope changes need
+new evidence. The compatibility check reevaluates the selected registry and
+rejects unavailable or deprecated models even if a matching receipt exists.
+Existing whole-snapshot Claude records keep their original lookup, validity
+and dispatch semantics. They are never converted into format 2 records.
+
+### Shadow decisions and Phase 6B prerequisites
+
+Only configured Codex profiles get diagnostics in shadow decisions. For
+example, a valid receipt can be reported alongside
+`verification_scope_status: attestation_request_verified` and
+`status: attestation_invocation_scope_mismatch` for a shared edit workspace.
+It provides no strict eligibility or budget authority in that workspace.
+Actual profile selection, budget reservations and scheduling follow the
+existing execution paths.
+
+`orch.attestations.compatibility` exposes request receipt applicability and
+unverified requirements for a pinned snapshot and invocation context. Keep
+two explicit evidence levels for any future Codex live integration:
+
+- **Request-verified.** For ordinary Rules Routing, consider a separate opt-in
+  for specifically approved, pinned profiles. Require a current receipt for
+  the actual launcher, account, workspace and permissions, plus current
+  lifecycle, capability, budget and reviewer-reserve checks. Record effective
+  local model/effort configuration and stream outcomes while leaving the
+  served model and effort unknown. Reject or stop processing a reported
+  reroute. This can reuse the existing admission and dispatch path once the
+  receipt covers the intended execution scope. Phase 6A's disposable read-only
+  scope supplies no authorization for a shared edit invocation.
+- **Provider-verified.** Require authoritative served identity and effective
+  effort tied to the completed request and selected account. Keep that
+  requirement for strict identity policies, exact-model calibration, trusted
+  prospective evaluation and Adaptive Live promotion. The audited app-server
+  exposes model catalogues, requested configuration and reroute notifications.
+  Its completion event lacks a positive per-request served model and effort
+  witness. Even the internal server model header does not supply the effective
+  effort. Historical request configuration must not enter these paths as
+  provider-observed identity.
+
+For subscription support, preserve auth through a trusted, operator-controlled
+Codex process while keeping execution workspace and configuration disposable.
+A fresh `CODEX_HOME` with no credential access cannot preserve a saved login.
+Avoid copying OAuth files or moving keyring material. Bind to the provider
+mode and a keyed digest of the canonical user, selected workspace, and trusted
+routing origin when the documented account protocol provides them. Recheck those
+facts after readiness and before spending, and invalidate on account/workspace
+changes or uncertainty. A before/after account check alone cannot prove which
+account an intervening request actually used. Subscription usage limits and
+resets are separate from API-equivalent monetary estimates. Keep existing USD
+admission fail-closed where a current cost and mandatory reserve cannot be
+supported. Subscription support needs an explicit usage policy before it can
+supply budget authority.
+
+[Codex non-interactive JSONL](https://learn.chatgpt.com/docs/non-interactive-mode)
+and [configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+See the audited [exec event definitions](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/exec_events.rs)
+and [rollout protocol](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/protocol.rs).

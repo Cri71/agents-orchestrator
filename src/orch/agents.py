@@ -113,6 +113,7 @@ class Backend:
     name = ""
     environment: dict[str, str] | None = None
     bounded_cleanup = False
+    strict_json = False
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -365,6 +366,11 @@ async def run_agent(
     stderr_task = asyncio.create_task(drain_stderr())
     deadline = started + timeout
     abort = False
+    json_options = {}
+    if backend.strict_json:
+        from .registry import _constant, _object
+
+        json_options = {"object_pairs_hook": _object, "parse_constant": _constant}
     try:
         assert proc.stdout
         while True:
@@ -382,13 +388,19 @@ async def run_agent(
                 break
             if not raw:
                 break
-            line = raw.decode(errors="replace").strip()
-            if not line.startswith("{"):
-                continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
+                line = raw.decode(errors="strict" if backend.strict_json else "replace").strip()
+                if not line.startswith("{") and not backend.strict_json:
+                    continue
+                obj = json.loads(line, **json_options)
+                if backend.strict_json and not isinstance(obj, dict):
+                    raise ValueError("expected JSON object")
+            except (ValueError, RecursionError):
                 res.facts.truncated()
+                if backend.strict_json:
+                    abort = st.is_error = True
+                    st.error = "invalid_structured_output"
+                    break
                 continue
             if not isinstance(obj, dict):
                 continue

@@ -330,6 +330,12 @@ select it for future routed runs. Check the selection with `orch models status`.
 Local execution authorization still requires the existing scoped evidence.
 See the [source coverage, activation and scheduling guide](docs/model-registry.md).
 
+Use `orch routing capabilities --backend codex --json` to inspect the installed
+CLI without a model call. Phase 6A adds an explicitly confirmed API-key
+verification workflow and refresh-compatible request receipts. Actual Codex
+model selection through rules routing remains unavailable.
+See the [Codex inspection and attestation workflow](docs/model-router.md#codex-capability-inspection-and-verification).
+
 Record an advisory model recommendation for each attempt with
 `orch run "..." --router shadow`. Add `--registry FILE` to pin a specific catalog.
 `orch show RUN_ID` lists decision IDs for inspection with

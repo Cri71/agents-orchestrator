@@ -185,7 +185,8 @@ def _attestation_file(snapshot: Registry, profile: AgentProfile, scope: Invocati
 
 def _private(info: os.stat_result, *, directory: bool = False):
     check = stat.S_ISDIR if directory else stat.S_ISREG
-    if not check(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if (not check(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or (not directory and info.st_nlink != 1)):
         raise RoutingUnavailable("attestation_storage_untrusted")
 
 
@@ -203,6 +204,8 @@ def evidence(snapshot: Registry, profile: AgentProfile, scope: Invocation, now: 
         with os.fdopen(fd) as record:
             _private(os.fstat(record.fileno()))
             data = json.load(record)
+        if not isinstance(data, dict) or "version" in data:
+            raise ValueError("unsupported legacy attestation format")
         ref, timestamp, identity = data["reference"], data["verified_at"], tuple(data["identity"])
         estimate = data["estimate_usd"]
         if (type(timestamp) not in (float, int) or not isfinite(timestamp) or timestamp > now

@@ -210,22 +210,18 @@ bundled path or any retained copy restores that snapshot without rewriting it.
 Future `shadow` and `rules` runs and `orch routing verify` resolve the active
 selection when `--registry` is absent. Calibration and historical analysis
 continue to use their explicit registry or original bootstrap defaults.
-Existing runs retain their pinned bytes and hash. Local attestations are
-keyed by snapshot hash, exact profile and invocation scope. A different hash,
-even from a pricing-only update, requires an applicable attestation for that
-hash before rules routing can use the profile. This affects every attestation
-for the previous hash, including when the change is a price update for an unrelated
-model. Re-verification requires an explicitly authorized model call and can incur
-charges for each profile and invocation scope. A freshness-only report keeps the
-prior hash. Moving aliases are refused by local verification. Rolling back
-makes an old attestation available within its original scope and validity window.
+Existing runs retain their pinned bytes and hash. Legacy Claude attestations
+remain keyed by the full snapshot hash, profile and invocation scope. A price-only
+update still changes that hash. Rollback can recover an unexpired attestation
+within its original scope.
 
-A future compatibility design could key attestations by a versioned projection of
-the exact model identity and the eligibility fields actually relied on, alongside
-the existing profile and invocation scope. Keep the original snapshot hash for
-run pinning and replay. Require new verification for a changed exact identity,
-alias target, relevant eligibility field or scope. Existing attestations would
-continue to use their original full-hash key.
+Phase 6A Codex request receipts retain the original full hash as provenance
+and use a versioned binding for applicability. Unrelated catalogue updates,
+price-only changes, and evidence timestamp changes preserve applicability.
+Model identity, a published alias target, lifecycle and availability, the
+selected CLI effort, and text capabilities are checked against the current
+snapshot. A receipt carries no current price quote. See
+[Codex capability inspection and verification](model-router.md#codex-capability-inspection-and-verification).
 
 ### Official sources and coverage
 
@@ -331,9 +327,3 @@ schema version. Existing execution tests provide the broader behavior baseline.
 
 See [Shadow Model Router](model-router.md) for snapshot pinning, decision inspection
 and replay under schema v4.
-
-For Phase 6, use the selected snapshot and existing scoped attestation path
-when evaluating Codex execution support. Keep catalogue visibility, CLI
-version and invocation scope, local authentication and verified capabilities,
-and per-task budget admission as independent inputs. Preserve replay with
-the original recorded snapshot hash.
