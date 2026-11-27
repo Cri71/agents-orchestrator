@@ -1,19 +1,20 @@
 """Planner size tags, tags_source, the actual diff size of each attempt, bench cohorts,
 and that size does not change scheduling (docs/specs/training-dataset.md, PR 2)."""
 
+import asyncio
 import json
 import subprocess
 
 import pytest
+from test_bench import make_repo
+from test_scheduler import CHEAP, FAST, add_history
 
-from orch import gitutil
+from orch import gitutil, supervisor
 from orch.planner import combined_size, parse_plan
 from orch.store import Store
 from orch.supervisor import Supervisor
 from orch.topology import solo_task
 from orch.workspace import Workspace
-from test_bench import make_repo
-from test_scheduler import CHEAP, FAST, add_history
 
 ID = ("-c", "user.name=t", "-c", "user.email=t@t")
 
@@ -133,9 +134,32 @@ def test_attempt_size_covers_commits_and_uncommitted_work(tmp_path):
 
 async def test_attempts_record_their_diff_size(cfg, store, repo, monkeypatch):
     monkeypatch.setenv("FAKE_PLAN", plan(("t1", {}), ("t2", {})))
-    monkeypatch.setenv("FAKE_WRITE", "out-{key}.txt=one\ntwo\n;package-lock.json={key}")
+    # Use a generated file per worker so measuring its diff doesn't introduce
+    # an unrelated Git conflict between the independent tasks.
+    monkeypatch.setenv("FAKE_WRITE", "out-{key}.txt=one\ntwo\n;{key}/package-lock.json={key}")
     monkeypatch.setenv("FAKE_FAIL_ONCE", "t2")
     monkeypatch.setenv("FAKE_JUNK", "junk.txt")
+    retry_started, first_merged = asyncio.Event(), asyncio.Event()
+    run_agent, merge = supervisor.run_agent, Workspace.merge
+
+    async def ordered_run(backend, profile, prompt, cwd, *args, **kwargs):
+        # Both successful attempts start from the old integration tip. Hold
+        # t2's retry after its worktree is created until t1's changes merge.
+        if cwd.name == "t1-1":
+            await asyncio.wait_for(retry_started.wait(), 10)
+        elif cwd.name == "t2-2":
+            retry_started.set()
+            await asyncio.wait_for(first_merged.wait(), 10)
+        return await run_agent(backend, profile, prompt, cwd, *args, **kwargs)
+
+    def ordered_merge(workspace, key, message):
+        outcome = merge(workspace, key, message)
+        if key == "t1":
+            first_merged.set()
+        return outcome
+
+    monkeypatch.setattr(supervisor, "run_agent", ordered_run)
+    monkeypatch.setattr(Workspace, "merge", ordered_merge)
     run_id = await Supervisor(cfg, store).run("x")
     rows = sorted((a["task_key"], a["attempt_no"], a["status"], a["lines_added"],
                    a["lines_removed"], a["files_changed_n"])
@@ -143,9 +167,11 @@ async def test_attempts_record_their_diff_size(cfg, store, repo, monkeypatch):
     assert rows == [("t1", 1, "ok", 2, 0, 1),           # the lockfile is not counted
                     ("t2", 1, "failed", 0, 0, 1),       # its empty junk file
                     ("t2", 2, "ok", 2, 0, 1)]
-    assert {a["files_changed"] for a in store.attempts(run_id)
-            if a["role"] == "worker" and a["status"] == "ok"} \
-        == {'["out-t1.txt", "package-lock.json"]', '["out-t2.txt", "package-lock.json"]'}
+    assert {a["task_key"]: json.loads(a["files_changed"]) for a in store.attempts(run_id)
+            if a["role"] == "worker" and a["status"] == "ok"} == {
+        "t1": ["out-t1.txt", "t1/package-lock.json"],
+        "t2": ["out-t2.txt", "t2/package-lock.json"],
+    }
 
 
 async def test_shared_directory_records_no_diff_size(cfg, store):
