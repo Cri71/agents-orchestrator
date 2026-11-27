@@ -15,7 +15,7 @@ from math import isfinite
 from pathlib import Path
 
 from . import codex_capability as codex
-from . import live_routing, registry
+from . import codex_rules, live_routing, registry
 
 FORMAT = 2
 BINDING_VERSION = 1
@@ -157,8 +157,9 @@ def _receipt(fd: int, seal: bytes, ref: str) -> dict:
     data = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant)
     binding = data["binding"]
     if (type(data["version"]) is not int or data["version"] != FORMAT
-            or type(binding["version"]) is not int or binding["version"] != BINDING_VERSION
-            or binding["method"] != codex.METHOD):
+            or type(binding["version"]) is not int
+            or (binding["version"], binding["method"]) not in (
+                (BINDING_VERSION, codex.METHOD), (2, codex_rules.METHOD))):
         raise ValueError("unsupported attestation version or method")
     if data["binding_digest"] != _digest(binding):
         raise ValueError("invalid binding digest")
@@ -171,8 +172,9 @@ def _public(data: dict, ref: str) -> dict:
         "profile": data["binding"]["profile"], "method": data["binding"]["method"],
         "registry_hash": data["registry_hash"], "verified_at": data["verified_at"],
         "expires_at": data["verified_at"] + live_routing.VALID_FOR,
-        "cli_version": data["binding"]["invocation"]["cli_version"], "authentication": "api_key",
-        "scope": "disposable_read_only", "verified_request": data["verified_request"],
+        "cli_version": data["binding"]["invocation"]["cli_version"],
+        "authentication": data["binding"]["invocation"]["authentication"],
+        "scope": ("shared_edit" if data["binding"]["method"] == codex_rules.METHOD else "disposable_read_only"), "verified_request": data["verified_request"],
         "arguments": data["binding"]["invocation"]["arguments"],
         "verification_estimate_usd": data["verification_estimate_usd"], "budget_evidence": None,
     }
@@ -286,19 +288,120 @@ async def verify(cfg, snapshot, profile, estimate: float, *, confirm: bool, auth
     with _storage(cfg, create=True) as (directory, fd, seal):
         binding = _binding(cfg, profile, capability, projection, seal, credential)
         request = await codex.witness(cfg, capability, profile, credential)
-        boot, ticks = _boot_clock()
-        now = time.time()
-        if now < started:
-            raise live_routing.RoutingUnavailable("attestation_clock_rollback")
-        data = {
-            "version": FORMAT, "registry_hash": snapshot.content_hash, "binding": binding,
-            "binding_digest": _digest(binding), "verified_at": now, "boot": boot, "monotonic": ticks,
-            "verification_estimate_usd": str(estimate), "verified_request": request,
-        }
-        raw = _canonical(data)
-        ref = _sign(seal, b"receipt", raw)
-        registry.publish_bytes(raw, directory / f"receipt-{ref}.json", reuse=True)
-        os.fsync(fd)
-        registry.publish_bytes(ref.encode("ascii"), directory / _latest_name(profile), replace=True)
-        os.fsync(fd)
+        return _publish(directory, fd, seal, _latest_name(profile), binding,
+                        snapshot, estimate, started, request)
+
+
+def _publish(directory, fd, seal, latest, binding, snapshot, estimate, started, request):
+    boot, ticks = _boot_clock()
+    now = time.time()
+    if now < started:
+        raise live_routing.RoutingUnavailable("attestation_clock_rollback")
+    data = {
+        "version": FORMAT, "registry_hash": snapshot.content_hash, "binding": binding,
+        "binding_digest": _digest(binding), "verified_at": now, "boot": boot, "monotonic": ticks,
+        "verification_estimate_usd": str(estimate) if estimate is not None else None, "verified_request": request,
+    }
+    raw = _canonical(data)
+    ref = _sign(seal, b"receipt", raw)
+    registry.publish_bytes(raw, directory / f"receipt-{ref}.json", reuse=True)
+    os.fsync(fd)
+    registry.publish_bytes(ref.encode("ascii"), directory / latest, replace=True)
+    os.fsync(fd)
     return _public(data, ref)
+
+
+def _shared_name(profile, mode):
+    return f"shared-{_digest([profile.spec, mode])}"
+
+
+def _shared_binding(cfg, profile, invocation, projection, seal):
+    account = invocation.account
+    capability = invocation.capability
+    return {
+        "version": 2, "method": codex_rules.METHOD, "profile": profile.spec,
+        "registry_facts": projection,
+        "invocation": {
+            "authentication": account.mode,
+            "credential_scope": _sign(seal, b"shared-account", account.binding.encode()),
+            "cli_version": capability.version,
+            "executable": _digest([str(capability.path), capability.executable, account.launcher]),
+            "operator_workspace": _digest(str(cfg.cwd.resolve(strict=True))),
+            "login_source": _digest(str(account.source)),
+            "sandbox": "workspace-only", "workspace": "shared", "approval": "never",
+            "arguments": codex_rules.arguments(cfg, profile, account.mode),
+            "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
+        },
+    }
+
+
+def shared_compatibility(cfg, snapshot, profile, invocation, now):
+    """The scoped receipt proves a successful local request and an exercised edit."""
+    try:
+        if not invocation.current(cfg):
+            return {"status": "codex_invocation_context_changed"}
+        projection = _projection(snapshot, profile)
+        _check_date(projection, now)
+        with _storage(cfg) as (_, fd, seal):
+            latest = _shared_name(profile, invocation.account.mode)
+            ref = _read(fd, latest, 64).decode("ascii")
+            data = _receipt(fd, seal, ref)
+            binding = _shared_binding(cfg, profile, invocation, projection, seal)
+            reason = _applicable(data, binding, now, _boot_clock())
+        return {"status": reason, "receipt": _public(data, ref), "strict_eligibility_evidence": False}
+    except live_routing.RoutingUnavailable as exc:
+        return {"status": str(exc)}
+    except FileNotFoundError:
+        return {"status": "attestation_missing"}
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return {"status": "attestation_unverifiable"}
+
+
+async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication):
+    from .codex_account import resolve
+
+    if confirm is not True:
+        raise live_routing.RoutingUnavailable("codex_model_call_confirmation_required")
+    if (estimate is not None or authentication == "api-key") and (
+        type(estimate) not in (int, float) or not isfinite(estimate) or estimate <= 0
+    ):
+        raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
+    projection = _projection(snapshot, profile)
+    started = time.time()
+    _check_date(projection, started)
+    codex_rules.project_check(cfg.cwd)
+    capability = codex.inspect(cfg)
+    if capability.reason != "supported":
+        raise live_routing.RoutingUnavailable(capability.reason)
+    invocation = codex_rules.Invocation(capability, resolve(cfg, capability, authentication))
+    with _storage(cfg, create=True) as (directory, fd, seal):
+        binding = _shared_binding(cfg, profile, invocation, projection, seal)
+        request = await codex_rules.witness(cfg, invocation, profile)
+        return _publish(directory, fd, seal, _shared_name(profile, authentication), binding,
+                        snapshot, estimate, started, request)
+
+
+def shared_evidence(cfg, snapshot, profile, invocation, now):
+    from .admission import CostEvidence
+    from .eligibility import Environment, LocalEvidence, LocalScope
+
+    if profile not in cfg.codex_request_profiles:
+        check = {"status": "codex_request_verification_not_authorized"}
+    else:
+        check = shared_compatibility(cfg, snapshot, profile, invocation, now)
+    reason = check["status"]
+    if reason != "attestation_request_verified":
+        return (Environment(now, invocation_check=("unsupported", reason)),
+                CostEvidence(None, "estimate", reason))
+    receipt = check["receipt"]
+    local = LocalScope("codex", receipt["binding_digest"], invocation.version, "edit-sandbox", "shared")
+    model, = snapshot.records(profile.model)
+    evidence = LocalEvidence((model["provider"], model["model_id"], model["version"]), local,
+                             receipt["expires_at"], receipt["attestation"], available=True,
+                             backend_compatible=True,
+                             capabilities=tuple((name, True) for name in TEXT),
+                             efforts=(profile.effort,))
+    return (Environment(now, scope=local, cli_version=invocation.version,
+                        permission=local.permission, workspace=local.workspace, evidence=(evidence,),
+                        invocation_check=("supported", "codex_request_verified_operator_authorized")),
+            codex_rules.quote(snapshot, cfg, profile))

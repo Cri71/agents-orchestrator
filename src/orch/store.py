@@ -871,7 +871,8 @@ class Store:
                       a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
                       a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason,
                       CASE WHEN json_extract(d.decision_json, '$.router_version') = 4
-                           THEN a.result_json END AS adaptive_execution_facts
+                                OR json_extract(d.decision_json, '$.context.identity_policy') = 'request_verified'
+                           THEN a.result_json END AS execution_facts
                FROM routing_decisions d JOIN runs r ON r.id = d.run_id
                LEFT JOIN attempts a ON a.routing_decision_id = d.id
                WHERE d.id = ?""", (decision_id,)).fetchone()
@@ -883,14 +884,20 @@ class Store:
         result.update(json.loads(row["decision_json"]))
         actual = {key: row[key] for key in
                   ("attempt_id", "agent", "backend", "model", "effort", "model_resolved", "status")}
-        if result.get("router_version") == 4 and row["attempt_id"] is not None:
+        request_verified = result.get("context", {}).get("identity_policy") == "request_verified"
+        request = {}
+        if (result.get("router_version") == 4 or request_verified) and row["attempt_id"] is not None:
             from .execution_facts import KEY, VERSION, identifier, mapping
 
             try:
-                facts = mapping(mapping(json.loads(row["adaptive_execution_facts"] or "{}")).get(KEY))
+                facts = mapping(mapping(json.loads(row["execution_facts"] or "{}")).get(KEY))
             except (ValueError, TypeError):
                 facts = {}
-            identity = mapping(facts.get("identity")) if facts.get("version") == VERSION else {}
+            if request_verified:
+                request = mapping(facts.get("codex_request"))
+                actual["codex_request"] = request
+            identity = (mapping(facts.get("identity"))
+                        if not request_verified and facts.get("version") == VERSION else {})
             model = identifier(identity.get("model")) if not identity.get("model_conflict") else None
             version = identifier(identity.get("version")) if model and not identity.get("version_conflict") else None
             actual.update(observed_model=model, observed_version=version if version != model else None,
@@ -902,16 +909,21 @@ class Store:
                                                all(actual[k] == v for k, v in recommended.items()))
         if result.get("reservation") is not None:
             reserve = result["reservation"]
+            equivalent = request.get("api_equivalent_usd")
             if row["status"] != "running":
-                state = "reconciled" if row["cost_usd"] is not None else (
+                state = "reconciled" if row["cost_usd"] is not None or equivalent is not None else (
                     "released" if row["retry_reason"] == "live_context_changed" else "released_cost_unknown")
             else:
                 state = "active_or_interrupted"
             reserve.update(id=row["attempt_id"], state=state, cost_usd=row["cost_usd"],
                            cost_source=row["cost_source"])
-            if row["retry_reason"] in ("live_context_changed", "observed_model_unknown",
-                                       "observed_model_mismatch"):
-                result["dispatch_failure"] = row["retry_reason"]
+            if request_verified:
+                reserve.update(accounting_basis="api_equivalent_estimate", api_equivalent_usd=equivalent)
+            reason = row["retry_reason"]
+            if reason in ("live_context_changed", "observed_model_unknown", "observed_model_mismatch") or (
+                request_verified and reason and reason.startswith("codex_")
+            ):
+                result["dispatch_failure"] = reason
         return result
 
     def runs(self, limit: int = 20) -> list[sqlite3.Row]:

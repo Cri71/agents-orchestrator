@@ -86,6 +86,8 @@ def _dated_id(backend: str, model: str | None) -> bool:
 def _identity(row, cli_versions: dict, facts: dict) -> dict:
     raw = mapping(facts.get("identity"))
     recorded = mapping(facts.get("context"))
+    if mapping(facts.get("codex_request")).get("evidence_level") == "request_verified":
+        raw = {key: value for key, value in raw.items() if key.startswith("cli_version")}
     model = identifier(raw.get("model"))
     observed_version = identifier(raw.get("version")) if model else None
     if observed_version == model:

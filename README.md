@@ -330,11 +330,13 @@ select it for future routed runs. Check the selection with `orch models status`.
 Local execution authorization still requires the existing scoped evidence.
 See the [source coverage, activation and scheduling guide](docs/model-registry.md).
 
-Use `orch routing capabilities --backend codex --json` to inspect the installed
-CLI without a model call. Phase 6A adds an explicitly confirmed API-key
-verification workflow and refresh-compatible request receipts. Actual Codex
-model selection through rules routing remains unavailable.
-See the [Codex inspection and attestation workflow](docs/model-router.md#codex-capability-inspection-and-verification).
+Use `orch routing capabilities --backend codex --auth subscription --json` to
+inspect the installed CLI and saved account scope without a model call. Codex
+Rules can select Worker models and reasoning efforts in shared fanout runs
+after explicit per-profile opt-in and a shared-edit verification. Use a saved
+file-backed ChatGPT login or an explicit API key. Rules counts API-equivalent
+estimates separately from billed amounts and subscription quota.
+See the [Codex Rules first-use checklist](docs/model-router.md#first-use-in-wsl).
 
 Record an advisory model recommendation for each attempt with
 `orch run "..." --router shadow`. Add `--registry FILE` to pin a specific catalog.
