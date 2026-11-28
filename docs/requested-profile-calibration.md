@@ -57,7 +57,14 @@ identify provenance for inspection. They do not cryptographically certify a
 CI decision or prove the digest of an independently tested checkout. Keep the
 checker evidence available for audit.
 
-A functional claim requires executed tests. Contradictory verdicts,
+Each attachable observation pins the evaluated artifact and evaluator
+fingerprints before attaching a verdict. Capture without both fingerprints
+retains telemetry only. For the historical pilot, the artifact fingerprint
+covers the recorded diff summary, including its patch fingerprint. It
+does not establish unrecorded file contents. A functional claim requires
+executed tests. A functional pass without known integrity remains a
+functional pass with unknown delivery acceptance. A known functional
+failure fails delivery. Contradictory verdicts,
 misaddressed labels, invalid checksums, and conflicting duplicate observations
 are rejected. Merge is idempotent. A run may acquire a label once without
 replacing the measured record. Identical labels and records deduplicate.
@@ -86,7 +93,10 @@ totals where known, and independent verdict structure. It preserves original
 case, cell and attempt references without inserting historical SQLite rows.
 The pilot summary provides elapsed times, so the adapter reconstructs
 lower bounds for completion times and uses the explicit conservative
-availability time for all historical splits.
+availability time for all historical splits. A future controlled export
+can retain original per-cell `available_at` and
+`acceptance_available_at` timestamps, bounded by the operator's reviewed
+source availability, to preserve a training/holdout split in one file.
 
 ```bash
 base=~/scratch/20261128_orch-phase7a
@@ -113,7 +123,7 @@ so daily estimates omit independence-based confidence intervals.
 
 The report includes functional success, independent delivery success,
 end-to-end operational success, measured or censored duration, role and
-whole-run usage, estimates, resource ratios, retry frequency and planning
+whole-run usage, estimates, cost/time/tokens per verified delivery, retry frequency and planning
 envelope error. Failed known outcomes are included in the resource
 numerators. Unknown labels or incomplete resources suppress the corresponding
 ratio. Assigned-strategy cohorts retain integrity failures and invocations
@@ -126,7 +136,13 @@ configuration and verified delivery labels.
 The ranker replay assumes affirmative admission, uses the existing balanced
 ranker and supplies the operator's equal quote. A `--comparison` reference
 can supply matched latency and reliability only after offline sample,
-coverage, overlap, precision and holdout checks pass. The resulting
+coverage, overlap, precision and holdout checks pass. To use those
+estimates, pass `--reviewed-report-sha256` from an independently reviewed
+`report` invocation that used the same inputs and cutoffs. The replay
+recomputes the report and checks the digest. A digest originating solely
+in an imported artifact conveys no approval. This is an operator review
+handoff. It provides no signer authentication or proof of truthful
+observations. The resulting
 artifacts are never live-eligible. Both the exact-model calibration and the
 current tie-break remain in place.
 
@@ -144,43 +160,114 @@ observation stays separate.
 
 ## Daily-use workflow
 
-Run ordinary Codex Rules work with approved profiles and record its run ID.
-Continue using an operator-controlled checker or independent CI. Snapshot
-the existing Store with SQLite's backup API into a private archival path.
-Use a fixed pseudonymous SHA-256 source namespace for the lifetime of that
-Store, and a reviewed environment digest for the compatible machine,
-account/workspace group and configuration. Keep private account values out
-of the digest inputs where an operator-issued opaque identifier works.
+Set these paths before using the installed CLI. The workspace must be a
+reviewed disposable Git checkout with applicable subscription receipts.
+Start in a separate telemetry database and use the Registry explicitly.
+The commands use saved ChatGPT login. They leave API key variables unset
+for the Codex invocation.
 
 ```bash
+LOW=codex:gpt-6-luna:low
+HIGH=codex:gpt-6-luna:high
+env -u OPENAI_API_KEY -u CODEX_API_KEY orch routing capabilities \
+  -C "$WORKSPACE" --auth subscription --registry "$REGISTRY" \
+  --agent "$LOW" --agent "$HIGH" --json
+# Run only after confirming profile applicability and authorising usage.
+env -u OPENAI_API_KEY -u CODEX_API_KEY orch --db "$DB" run "$GOAL" \
+  -C "$WORKSPACE" --router rules --ranking-policy balanced \
+  --registry "$REGISTRY" --workspace shared --permissions edit --codex-auth subscription \
+  --planner "$LOW" --agent "$LOW" --agent "$HIGH" \
+  --allow-codex-request "$LOW" --allow-codex-request "$HIGH" \
+  --max-cost 0.15 --codex-input-tokens 50000 --codex-output-tokens 10000 --no-tui
+orch --db "$DB" runs
+sqlite3 -readonly "$DB" ".backup '$ARCHIVE'"
+```
+
+The operator sets `WORKSPACE`, `REGISTRY`, `DB`, `GOAL` and a new private
+backup path `ARCHIVE`. Discover receipts using the call-free first command.
+A missing, stale or out-of-scope receipt requires a separately authorised
+verification. No capture or replay command renews a receipt. Keep the
+actual run ID from the CLI. Use a stable opaque SHA-256 source namespace
+per Store and an operator-reviewed environment hash. Environment scope
+includes comparable machine, account/workspace group and configuration.
+Keep actual account values and credentials out of hash inputs.
+
+If the run will be independently checked, freeze the artifact and
+evaluator manifests first. The artifact manifest should enumerate the
+actual delivered tree and cover untracked deliverables. Preserve both
+manifests and the checker log. Record their digests when capturing the
+run. Omit both fingerprint flags for telemetry-only capture.
+
+```bash
+ARTIFACT_SHA=$(sha256sum "$DELIVERABLE_MANIFEST" | cut -d' ' -f1)
+EVALUATOR_SHA=$(sha256sum "$EVALUATOR_MANIFEST" | cut -d' ' -f1)
 orch models requested-profile capture --db "$ARCHIVE" --run-id "$RUN_ID" \
   --source "$STORE_NAMESPACE_SHA" --environment "$ENVIRONMENT_SHA" \
-  --implementation "$ORCH_COMMIT" --output "run-$RUN_ID-unlabelled.json"
+  --implementation "$ORCH_COMMIT" --artifact-sha256 "$ARTIFACT_SHA" \
+  --evaluator-sha256 "$EVALUATOR_SHA" --output "run-$RUN_ID-unlabelled.json"
+OBSERVATION_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rows"][0]["id"])' \
+  "run-$RUN_ID-unlabelled.json")
 orch models requested-profile attach "run-$RUN_ID-unlabelled.json" \
   --observation "$OBSERVATION_ID" --label "$VERDICT_JSON" --output "run-$RUN_ID-labelled.json"
-orch models requested-profile merge run-*-labelled.json run-*-unlabelled.json \
+orch models requested-profile merge run-42-labelled.json run-43-unlabelled.json \
   --output weekly-requested.json
 orch models requested-profile report weekly-requested.json \
   --cutoff "$UTC_CUTOFF" --output weekly-report.json
 ```
 
-Use the observation ID in `rows[0].id`. For the label JSON, set
-`observation`, `verdict`, `protocol`, `artifact`, `evidence`,
-`observed_at`, `available_at`, `functional_tests`, and `integrity`.
-Time fields in JSON are epoch seconds. The command's cutoff accepts ISO 8601
-with an explicit timezone. An unavailable verdict can be left unattached.
-Use exact configured paths for the merge inputs actually present. Keep
-controlled and daily archives separate and retain the independent checker
-log or CI run link in the operator's records. Review the missing evidence,
-coverage and cutoff before circulating a periodic report. No timer or
-background service is required.
+The manual steps are freezing the deliverable and checker, recording
+the CI or operator verdict JSON, keeping its provenance, and reviewing
+the report. The verdict uses `observation`, `verdict`, `protocol`,
+`artifact`, `evidence`, `observed_at`, `available_at`, `functional_tests` and
+`integrity`. Time fields are epoch seconds. Use explicit timezones for CLI
+cutoffs. An unavailable verdict can be left unattached. The capture
+command accepts audited Codex Rules Store records. Other backends,
+unaudited direct runs, and automatic capture of arbitrary verifier output
+are outside this workflow. Controlled data enters through the importer
+and stays outside weekly observational analysis. The report command
+generates requested-profile estimates and readiness in one artifact.
+For offline replay use the controlled-ingestion example. It can show the
+baseline without a reviewed digest. To project a ready matched comparison:
+
+```bash
+orch models requested-profile report controlled.json --cutoff "$TRAIN_END" --until "$HOLDOUT_END" \
+  --output matched-report.json
+# Set COMPARISON and REVIEWED_REPORT_SHA only after reviewing data and report provenance.
+orch models requested-profile replay controlled.json --cutoff "$TRAIN_END" --until "$HOLDOUT_END" \
+  --registry "$REGISTRY" --model gpt-6-luna --quote-usd 0.0325 \
+  --comparison "$COMPARISON" --reviewed-report-sha256 "$REVIEWED_REPORT_SHA" \
+  --output matched-replay.json
+```
+
+Use the report digest printed by the reviewed `report` invocation. Do not
+promote an imported claim solely because its self-checksum matches.
 
 PATH Orch currently lacks this command even though its package version is
-0.1.0. For immediate use invoke the source checkout's Python environment with
-`PYTHONPATH="$PWD/src" .venv/bin/python -m orch.cli ...` from the repository.
-For a separately approved upgrade build the reviewed local commit into a
-wheel, then run `pipx install --force --python /usr/bin/python3.14 /absolute/path/to/orch-0.1.0-py3-none-any.whl`.
-Verify with `orch models requested-profile --help`. Production was left in place.
+0.1.0. Use the source tree until an operator separately approves installing
+the reviewed wheel. Keep the previous venv copy outside the pipx venv
+directory. This rollout preserves the current entry point path.
+
+```bash
+VENV_ROOT=$(pipx environment --value PIPX_LOCAL_VENVS)
+LIVE="$VENV_ROOT/orch"
+BACKUP=$(mktemp -d "$HOME/scratch/orch-pipx-backup.XXXXXXXX")
+WHEEL="$HOME/scratch/20261128_orch-phase7b-review/wheels/orch-0.1.0-py3-none-any.whl"
+cp -a -- "$LIVE" "$BACKUP/orch"
+pipx install --force --python /usr/bin/python3.14 "$WHEEL"
+orch models requested-profile --help
+```
+
+Record the verified wheel SHA-256, backup path and `command -v orch` before
+the upgrade. Use the same shell variables for rollback. Restore the
+previous venv at its original path so existing entry point shebangs and
+symlinks still resolve.
+
+```bash
+mv -- "$LIVE" "$BACKUP/failed-upgrade"
+cp -a -- "$BACKUP/orch" "$LIVE"
+orch --help
+pipx list
+```
 
 ## Diagnostics and proposed benchmark
 
@@ -202,31 +289,5 @@ versioned protocol may set `PYTHONDONTWRITEBYTECODE=1` inside the tool
 environment and verify propagation with a local preflight. Keep the strict
 file allowlist and the original verdict.
 
-For a separately authorised next block, prepare four new independent
-families:
-
-| Family | Frozen checker |
-| --- | --- |
-| Multi-file debugging | Seeded failure in a parser/caller pair. Hidden reproducer, regression test matrix and module allowlist |
-| Scientific computing | Integrator or root solver. Analytic reference and fixed accuracy bounds including edge cases |
-| Data analysis | Deterministic reconciliation on synthetic tables. Schema, totals, missing-value and permutation checks |
-| Notebook | Fresh-kernel execution, pinned dependencies and checked numerical outputs from synthetic data |
-
-Use Fixed Low, Fixed High, Automatic Rules and Direct Solo. Assign Williams
-sequences `A B D C`, `B C A D`, `C D B A`, `D A C B` across the four families
-using an operator-recorded seed before observing output. Freeze the code,
-Registry, CLI, seed, prompts, checker identities, fresh Stores, budgets,
-workspace permissions and retry policy. Start with Codex 0.172.0 subscription,
-the reviewed Registry, `gpt-6-luna` Low and High, fixed Low Planner and Reviewer,
-shared edit scope, one Worker task and attempt, up to two Planner attempts,
-balanced Rules and shadow scheduling. Use the original 50,000 input and
-10,000 output planning envelope and $0.15 Rules admission limit. Validate
-that the new task sizes fit the envelope before preregistration. Run
-serially, preserve the launch
-ledger, and record cache and incomplete accounting. Plan for 16 cells,
-40 task calls and at most 52 with Planner retries. At the prior envelope
-those are $1.30 and $1.69 estimated. Check receipt applicability without
-calls. If two new receipts are needed, seek separate approval for the two
-verification calls and their $0.013 planning allowance. Ingest the frozen
-results and verdicts as controlled evidence, with case-family separation.
-Keep the next block outside production ranking and strict calibration.
+See the [next benchmark protocol](requested-profile-next-benchmark.md) for
+case families, order, budgets, and outstanding readiness requirements.

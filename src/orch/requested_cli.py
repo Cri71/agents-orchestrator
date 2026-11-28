@@ -26,6 +26,8 @@ def options(parser):
     capture.add_argument("--run-id", type=int, required=True)
     for name in ("source", "environment", "implementation"):
         capture.add_argument(f"--{name}", required=True)
+    capture.add_argument("--artifact-sha256")
+    capture.add_argument("--evaluator-sha256")
     attach = commands.add_parser("attach", help="attach a reviewed independent verdict")
     attach.add_argument("artifact", type=Path)
     attach.add_argument("--observation", required=True)
@@ -42,6 +44,7 @@ def options(parser):
     replay.add_argument("--model", required=True)
     replay.add_argument("--quote-usd", type=float, required=True)
     replay.add_argument("--comparison")
+    replay.add_argument("--reviewed-report-sha256")
     for command in (pilot, capture, attach, merge, report, replay):
         command.add_argument("--output", type=Path, required=True)
 
@@ -62,7 +65,8 @@ def run(args):
         elif command == "capture":
             with closing(Store(args.db, read_only=True)) as store:
                 result = evidence.capture(store, args.run_id, args.source, args.implementation,
-                                          args.environment, time.time())
+                                          args.environment, time.time(), deliverable=args.artifact_sha256,
+                                          evaluator=args.evaluator_sha256)
         elif command == "attach":
             result = evidence.attach(evidence.load(args.artifact), args.observation, evidence.read(args.label))
         elif command == "merge":
@@ -72,7 +76,8 @@ def run(args):
                                         until=timestamp(args.until) if args.until else None)
             if command == "replay":
                 result = calibration.demonstrate(result, registry.load(args.registry), args.model,
-                                                 args.quote_usd, args.comparison)
+                                                 args.quote_usd, args.comparison,
+                                                 reviewed_report=args.reviewed_report_sha256)
         evidence.save(args.output, result)
         print(json.dumps({"kind": result["kind"], "sha256": evidence.digest(result),
                           "rows": len(result["rows"]) if "rows" in result else None}))

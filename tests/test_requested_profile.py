@@ -39,7 +39,8 @@ def observation(name="one", *, effort="low", start=1000, family=None, case=None,
            "task": {"type": "fix", "size": "s", "difficulty": "easy"},
            "started_at": start, "finished_at": start + 10, "available_at": start + 20,
            "execution": "completed", "wall_ms": 10_000, "timing": "measured",
-           "attempts": [invocation(effort)], "retries": 0, "abstentions": 0}
+           "attempts": [invocation(effort)], "retries": 0, "abstentions": 0, "unresolved_invocations": 0,
+           "artifact": digest("tested revision"), "evaluator": digest("checker")}
     row["id"] = evidence.identity(row)
     row["label"] = ({"observation": row["id"], "verdict": verdict, "protocol": digest("checker"),
                      "artifact": digest("tested revision"), "evidence": digest("CI proof"),
@@ -81,7 +82,9 @@ def test_attribution_duplicates_and_contradictions(tmp_path):
     assert evidence.load(path) == stored
     for label in (observation(verdict="functional_failure")["label"],
                   {**labelled["label"], "observation": digest("other run")},
-                  {**labelled["label"], "functional_tests": False}):
+                  {**labelled["label"], "functional_tests": False},
+                  {**labelled["label"], "artifact": digest("wrong artifact")},
+                  {**labelled["label"], "protocol": digest("wrong evaluator")}):
         with pytest.raises(ValueError):
             evidence.attach(stored if label["functional_tests"] else one, base["id"], label)
     with pytest.raises(ValueError, match="conflicting duplicate"):
@@ -197,7 +200,8 @@ def test_frozen_pilot_ingestion_preserves_direct_without_fabricated_store_attemp
             "acceptance_sha256": plan["acceptance_sha256"], "topology": "solo", "workspace": "shared",
             "permission_profile": "edit", "authentication": "subscription", "wall_ms": 10_000,
             "run_identity": "controlled/C-D", "status": "codex_invocation_context_changed",
-            "started_at": 1000, "invocations": 1, "cli_exit": 1, "worker_retries": 0, "planner_retries": 0,
+            "started_at": 1000, "invocations": 1, "launch_attempts": 1, "cli_exit": 1,
+            "worker_retries": 0, "planner_retries": 0,
             "acceptance": {"passed": True, "status": "passed", "integrity": True, "exit_code": 0,
                            "tests": {"dependencies": "ok"}, "wall_ms": 3}, "diff": {},
             "attempts": [{"role": "worker", "status": "codex_invocation_context_changed",
@@ -214,6 +218,16 @@ def test_frozen_pilot_ingestion_preserves_direct_without_fabricated_store_attemp
     path = tmp_path / "pilot.json"
     evidence.save(path, original)
     evidence.save(path, evidence.ingest_pilot(doc, plan, snapshot, 1100))
+    cell.update(available_at=1012, acceptance_available_at=1020)
+    split = evidence.ingest_pilot(doc, plan, snapshot, 1100)
+    observation_, = split["rows"]
+    assert observation_["available_at"] == 1012
+    assert analysis.labels(observation_, 1019) == (None, None, False)
+    assert analysis.labels(observation_, 1021) == (True, True, False)
+    cell["attempts"][0]["provider_observed"] = {"model": "unverified-provider-claim"}
+    with pytest.raises(ValueError, match="provider identity"):
+        evidence.ingest_pilot(doc, plan, snapshot, 1100)
+    del cell["attempts"][0]["provider_observed"]
     cell["acceptance"]["passed"] = False
     with pytest.raises(ValueError, match="contradictory acceptance"):
         evidence.ingest_pilot(doc, plan, snapshot, 1100)
@@ -243,8 +257,92 @@ def test_offline_ranking_only_projects_fresh_matched_evidence():
     calibrated = analysis.report(data, cutoff=2000, until=3000)
     comparison, = calibrated["comparisons"]
     assert comparison["ready_for_offline_projection"]
-    result = analysis.demonstrate(calibrated, snapshot, model, .03, comparison["comparison_sha256"])
+    ref = comparison["comparison_sha256"]
+    unreviewed = analysis.demonstrate(calibrated, snapshot, model, .03, ref)
+    assert unreviewed["ranking"]["reason"] == "canonical_identity"
+    assert unreviewed["projection_used"] is False
+    with pytest.raises(ValueError, match="reviewed report digest"):
+        analysis.demonstrate(calibrated, snapshot, model, .03, ref, reviewed_report=digest(sparse))
+    result = analysis.demonstrate(calibrated, snapshot, model, .03, ref, reviewed_report=digest(calibrated))
     assert result["ranking"]["reason"] == "latency_ms"
     assert result["ranking"]["recommended"]["effort"] == "low"
     assert result["live_eligible"] is False
     assert analysis.report(data, cutoff=2000, freshness_seconds=30)["training_rows"] == 0
+
+    # Reviewing a sparse or stale report cannot override its evidence gates.
+    stale = analysis.report(data, cutoff=2000, until=1000 + analysis.FRESHNESS_SECONDS + 100)
+    stale_pair, = stale["comparisons"]
+    assert "training_stale_at_holdout_end" in stale_pair["reasons"]
+    replay = analysis.demonstrate(stale, snapshot, model, .03, stale_pair["comparison_sha256"],
+                                  reviewed_report=digest(stale))
+    assert replay["projection_used"] is False
+    shifted = deepcopy(rows)
+    for row in shifted:
+        if row["started_at"] >= 2500:
+            row["attempts"][0]["cli_version"] = "0.173.0"
+    incompatible = analysis.report(evidence.artifact(shifted), cutoff=2000, until=3000)
+    changed, = incompatible["comparisons"]
+    assert "incompatible_profiles_across_windows" in changed["reasons"]
+    for row in rows:
+        if row["started_at"] >= 2500:
+            row["attempts"][0]["timing"] = "censored"
+    censored = analysis.report(evidence.artifact(rows), cutoff=2000, until=3000)
+    pair, = censored["comparisons"]
+    assert "insufficient_latency_coverage_or_precision" in pair["reasons"]
+
+
+def test_complete_failed_run_resources_and_missing_launches():
+    first, second = observation(), observation("second", verdict="functional_failure")
+    second["attempts"][0]["cost_usd"] = ".07"
+    summary, = assigned(analysis.report(evidence.artifact([first, second]), cutoff=1100))
+    assert summary["cost_per_verified_success"]["estimate"] == "0.11"
+    assert summary["time_ms_per_verified_success"]["estimate"] == "20000"
+    assert summary["tokens_per_verified_success"]["estimate"] == "220"
+    second["unresolved_invocations"] = 1
+    missing, = assigned(analysis.report(evidence.artifact([first, second]), cutoff=1100))
+    assert missing["tokens_per_verified_success"]["estimate"] is None
+    assert missing["cost_per_verified_success"]["estimate"] is None
+    assert analysis.compatible_profile(second) is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row["attempts"][0].update(started=False),
+    lambda row: row["attempts"][0].update(status="timeout", confirmed=None, cost_usd=None),
+    lambda row: row["attempts"][0].update(provider_model="false-provider-claim"),
+    lambda row: row["attempts"][0].update(context_changes=["Bearer private-header"]),
+    lambda row: row["attempts"][0]["usage"].update(cache_read_tokens=101),
+    lambda row: row.update(unresolved_invocations=-1),
+    lambda row: row.update(execution="cancelled"),
+    lambda row: row.update(artifact=digest("wrong-artifact")),
+    lambda row: row.update(evaluator=digest("wrong-evaluator")),
+])
+def test_resealed_malformed_artifact_refused(tmp_path, change):
+    row = observation()
+    change(row)
+    forged = {"kind": evidence.KIND, "rows": [row]}
+    path = tmp_path / "forged.json"
+    evidence.save(path, {**forged, "sha256": digest(forged)})
+    with pytest.raises(ValueError):
+        evidence.load(path)
+
+
+def test_conflicting_source_run_and_old_label_replays():
+    base = observation("source")
+    renamed = deepcopy(base)
+    renamed["unit"] = "new-unit"
+    renamed["id"] = evidence.identity(renamed)
+    renamed["label"]["observation"] = renamed["id"]
+    with pytest.raises(ValueError, match="duplicate source run"):
+        evidence.artifact([base, renamed])
+    other = observation("elsewhere")
+    with pytest.raises(ValueError, match="attribution"):
+        evidence.attach(evidence.artifact([{**other, "label": None}]), other["id"], base["label"])
+
+
+def test_failure_labels_never_supply_missing_integrity_evidence():
+    passed = observation()
+    passed["label"]["integrity"] = None
+    assert analysis.labels(passed, 1100) == (True, None, None)
+    failed = observation(verdict="functional_failure")
+    failed["label"]["integrity"] = None
+    assert analysis.labels(failed, 1100) == (False, False, False)

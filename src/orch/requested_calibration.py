@@ -27,15 +27,16 @@ def labels(row, as_of):
     label = row["label"]
     verdict = label["verdict"] if label and label["available_at"] < as_of else None
     functional = {"functional_pass": True, "functional_failure": False}.get(verdict)
-    delivery = False if verdict == "integrity_failure" else functional
-    operational = (delivery if row["execution"] == "completed" else
-                   None if row["execution"] == "unknown" else False)
+    delivery = (False if verdict == "integrity_failure" or functional is False else
+                True if functional is True and label["integrity"] is True else None)
+    operational = (None if row["unresolved_invocations"] else delivery) if row["execution"] == "completed" else (
+        None if row["execution"] == "unknown" else False)
     return functional, delivery, operational
 
 
 def compatible_profile(row, role="worker"):
     attempts = [a for a in row["attempts"] if a["role"] == role]
-    if not attempts or any(a["confirmed"] is None for a in attempts):
+    if row["unresolved_invocations"] or not attempts or any(a["confirmed"] is None for a in attempts):
         return None
     a = attempts[0]
     if any((b["confirmed"], b["cli_version"]) != (a["confirmed"], a["cli_version"]) for b in attempts):
@@ -79,16 +80,17 @@ def _resources(row, role=None):
     def duration(items):
         return sum(a["wall_ms"] for a in items) if items and all(a["timing"] == "measured" for a in items) else None
 
-    durations = duration(invoked)
+    durations = duration(invoked) if not row["unresolved_invocations"] else None
     usages = [a["usage"] for a in invoked]
-    complete = invoked and all(a["started"] is True and u and u["status"] == "complete"
+    complete = not row["unresolved_invocations"] and invoked and all(a["started"] is True and u and u["status"] == "complete"
                                for a, u in zip(invoked, usages))
     costs = [money(a["cost_usd"]) for a in invoked]
     monetary = sum(costs, Decimal(0)) if complete and None not in costs else None
     return {
         "execution_ms": durations, "api_equivalent_usd": monetary,
-        **({"worker_execution_ms": duration([a for a in invoked if a["role"] == "worker"])}
-           if role is None else {}),
+        **({"worker_execution_ms": (duration([a for a in invoked if a["role"] == "worker"])
+                                   if not row["unresolved_invocations"] else None)} if role is None else {}),
+        "total_tokens": sum(u["input_tokens"] + u["output_tokens"] for u in usages) if complete else None,
         **{name: sum(u[key] for u in usages) if complete else None for name, key in (
             ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
             ("cached_input_tokens", "cache_read_tokens"))},
@@ -105,7 +107,8 @@ def _ratios(resources, wall, verdicts, policy, unit):
     # Unknown independent verdicts suppress the ratio. Complete failed runs stay in its numerator.
     result = {}
     for name, values in (("cost_per_verified_success", [r["api_equivalent_usd"] for r in resources]),
-                         ("time_ms_per_verified_success", wall)):
+                         ("time_ms_per_verified_success", wall),
+                         ("tokens_per_verified_success", [r["total_tokens"] for r in resources])):
         complete = None not in values and None not in verdicts
         pairs = list(zip(map(Decimal, values), verdicts)) if complete else []
         ratio = stats.cost_per_success(pairs, policy.confidence, policy.min_units)
@@ -132,6 +135,7 @@ def _summary(rows, families, as_of, policy, *, role=None):
               "duplicates_within_family": len(rows) - len(selected),
               "resources": {k: _metric([v[k] for v in metrics], policy, unit, decimal=k == "api_equivalent_usd")
                             for k in metrics[0]},
+              "unresolved_invocations": sum(r["unresolved_invocations"] for r in selected),
               "censored_wall": sum(r["timing"] == "censored" for r in selected),
               "censored_execution": sum(any(a["timing"] == "censored" for a in r["attempts"]
                                             if role is None or a["role"] == role) for r in selected)}
@@ -173,13 +177,13 @@ def _cohorts(rows, families, as_of, policy):
             for k, rows in sorted(groups.items())]
 
 
-def _fixed_pairs(training, held, train_families, held_families, cutoff, until, policy):
+def _fixed_pairs(training, held, train_families, held_families, cutoff, until, freshness, policy):
     def group(rows, families):
         groups = defaultdict(lambda: defaultdict(list))
         for row in rows:
             if row["provenance"] == "controlled" and row["strategy"] in ("A", "B"):
                 # Include incomplete or mixed attempts in coverage. A paired unit requires both verified profiles.
-                key = digest([row["scope"], row["task"]])
+                key = digest([row["scope"], row["task"], row["evaluator"]])
                 groups[key][row["strategy"]].append(row)
         return {key: {arm: representatives(items, families) for arm, items in arms.items()}
                 for key, arms in groups.items()}
@@ -210,6 +214,8 @@ def _fixed_pairs(training, held, train_families, held_families, cutoff, until, p
             reasons.append("insufficient_training_families")
         if len(later) < policy.min_units:
             reasons.append("insufficient_holdout_families")
+        if until is not None and any(r["finished_at"] < until - freshness for pair in matched for r in pair):
+            reasons.append("training_stale_at_holdout_end")
         if not possible or len(matched) / possible < policy.min_overlap or (
                 not held_possible or len(later) / held_possible < policy.min_overlap):
             reasons.append("insufficient_matched_overlap")
@@ -220,6 +226,10 @@ def _fixed_pairs(training, held, train_families, held_families, cutoff, until, p
             rate = stats.binary(values, policy.confidence, "case_family")
             duration = [_resources(r, "worker")["execution_ms"] for r in side]
             latency = _metric(duration, policy, "case_family")
+            future_latency = _metric([_resources(m[i], "worker")["execution_ms"] for m in later],
+                                     policy, "case_family")
+            if len({digest(compatible_profile(m[i])) for m in (*matched, *later)}) > 1:
+                reasons.append("incompatible_profiles_across_windows")
             future = [labels(m[i], until)[1] for m in later]
             error = (stats.probability_errors((rate["estimate"], value) for value in future)
                      if future and rate["estimate"] is not None else None)
@@ -227,15 +237,15 @@ def _fixed_pairs(training, held, train_families, held_families, cutoff, until, p
             if any(rate_["interval"] is None or rate_["interval"][1] - rate_["interval"][0] > policy.max_interval_width
                    for rate_ in (rate, held_rate)):
                 reasons.append("success_interval_too_wide")
-            if (not latency["coverage"] or latency["coverage"] < policy.min_coverage
-                    or None in (latency["p50"]["interval"] or [None])):
+            if any(not v["coverage"] or v["coverage"] < policy.min_coverage
+                   or None in (v["p50"]["interval"] or [None]) for v in (latency, future_latency)):
                 reasons.append("insufficient_latency_coverage_or_precision")
             if error is None or abs(rate["estimate"] - held_rate["estimate"]) > policy.max_calibration_gap:
                 reasons.append("holdout_calibration_unverified")
             if side:
                 profiles.append(compatible_profile(side[0]))
             metrics.append({"success": rate, "worker_latency_ms": latency, "holdout_success": held_rate,
-                            "holdout_calibration": error})
+                            "holdout_worker_latency_ms": future_latency, "holdout_calibration": error})
         output.append({"comparison_sha256": key, "matched_training": len(matched), "training_union": possible,
                        "registry": matched[0][0]["scope"]["registry"] if matched else None,
                        "matched_holdout": len(later), "holdout_union": held_possible, "profiles": profiles,
@@ -258,7 +268,7 @@ def report(artifact, *, cutoff, until=None, freshness_seconds=FRESHNESS_SECONDS)
     seen = {held_families[r["id"]] for r in later_visible if r["started_at"] < cutoff}
     proposed = [r for r in later_visible if r["started_at"] >= cutoff and r["finished_at"] is not None]
     held = [r for r in proposed if held_families[r["id"]] not in seen and r["provenance"] == "controlled"]
-    comparisons = _fixed_pairs(training, held, train_families, held_families, cutoff, until, policy)
+    comparisons = _fixed_pairs(training, held, train_families, held_families, cutoff, until, freshness_seconds, policy)
     return {"kind": KIND, "evidence_sha256": artifact["sha256"], "cutoff": cutoff, "holdout_end": until,
             "freshness_seconds": freshness_seconds, "policy": asdict(policy), "training_rows": len(training),
             "unavailable_at_cutoff": len(artifact["rows"]) - len(visible), "stale_training_rows": len(visible) - len(training),
@@ -270,7 +280,7 @@ def report(artifact, *, cutoff, until=None, freshness_seconds=FRESHNESS_SECONDS)
             else "insufficient_comparable_evidence"}
 
 
-def demonstrate(report_data, snapshot, model, quote, comparison=None):
+def demonstrate(report_data, snapshot, model, quote, comparison=None, *, reviewed_report=None):
     """Replay the existing ranker against hypothetical affirmative admission, offline only."""
     reg = snapshot.find(f"openai/{model}")
     published = reg.get("published", {})
@@ -278,11 +288,15 @@ def demonstrate(report_data, snapshot, model, quote, comparison=None):
             "offline candidates must be listed in the Registry")
     chosen = next((r for r in report_data["comparisons"] if r["comparison_sha256"] == comparison), None)
     require(comparison is None or chosen is not None, "unknown matched comparison")
+    report_digest = digest(report_data)
+    require(reviewed_report is None or reviewed_report == report_digest,
+            "reviewed report digest does not match this replay")
+    projected = bool(chosen and chosen["ready_for_offline_projection"] and reviewed_report)
     candidates = []
     for i, effort in enumerate(("low", "high")):
         cost = (MetricEvidence(quote, "operator_quote_same_basis", "offline_operator_quote"),)
         evidence = RankingEvidence(cost_usd=cost)
-        if chosen and chosen["ready_for_offline_projection"]:
+        if projected:
             require(chosen["registry"] == snapshot.content_hash and chosen["profiles"][i]["model"] == model,
                     "offline comparison differs from candidate configuration")
             basis = chosen["comparison_sha256"]
@@ -295,6 +309,6 @@ def demonstrate(report_data, snapshot, model, quote, comparison=None):
                                            snapshot.content_hash, "eligible", "admitted", evidence=evidence))
     result = asdict(rank_candidates(tuple(candidates), RankingPolicy("balanced"), snapshot.content_hash))
     return {"kind": "orch_requested_profile_offline_ranking_v1", "admission": "hypothetical",
-            "live_eligible": False, "report_sha256": digest(report_data), "ranking": result,
+            "live_eligible": False, "report_sha256": report_digest, "ranking": result,
             "comparison": comparison, "readiness": report_data["readiness"],
-            "projection_used": bool(chosen and chosen["ready_for_offline_projection"])}
+            "projection_used": projected, "operator_review_confirmed": reviewed_report is not None}
