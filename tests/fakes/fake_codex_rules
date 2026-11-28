@@ -98,19 +98,40 @@ if challenge:
     answer = challenge[0]
     if mode != "no-edit":
         content = "private-file-content" if mode in ("wrong-proof", "combined") else answer
-        Path("orch-verification.txt").write_text(content + ("\r\n" if mode == "crlf-proof" else "\n"))
+        proof = Path("orch-verification.txt")
+        ending = "\r\n" if mode == "crlf-proof" else "\n"
+        if mode in ("symlink-proof", "hardlink-proof"):
+            other = Path("alias-target")
+            other.write_text(content + ending)
+            if mode == "symlink-proof":
+                proof.symlink_to(other)
+            else:
+                proof.hardlink_to(other)
+        elif mode == "special-proof":
+            os.mkfifo(proof)
+        else:
+            if mode == "stale-proof":
+                content = "ORCH_VERIFY_" + "0" * 32
+            proof.write_text(content + ending)
+        if mode == "swapped-workspace":
+            workspace = Path.cwd()
+            workspace.rename(workspace.with_name("replacement"))
+            workspace.symlink_to(workspace.with_name("replacement"), target_is_directory=True)
         if mode in ("command-edit", "failed-command"):
             emit("item.completed", item={"id": "edit", "type": "command_execution",
                                          "status": "completed", "exit_code": int(mode == "failed-command"),
                                          "command": "private-command", "aggregated_output": "private-tool-output"})
-        elif mode not in ("no-edit-event", "combined"):
+        elif mode not in ("no-edit-event", "progress-reply", "combined"):
             emit("item.completed", item={"id": "edit", "type": "file_change",
-                                         "status": "failed" if mode == "failed-edit" else "completed",
+                                         "status": {"failed-edit": "failed", "unknown-edit": "private-status"}.get(mode, "completed"),
                                          "changes": [{"path": "orch-verification.txt", "kind": "add"}]})
     if mode in ("wrong-reply", "combined"):
         answer = "private-assistant-response"
     elif mode == "formatted-reply":
         answer = f"`{answer}`"
+    elif mode == "earlier-match":
+        emit("item.completed", item={"id": "earlier", "type": "agent_message", "text": answer})
+        answer = "private-incorrect-final"
     elif mode == "progress-reply":
         emit("item.completed", item={"id": "progress", "type": "agent_message",
                                      "text": "private-progress-message"})
@@ -121,7 +142,18 @@ elif role == "planner":
                                    for i in range(1, count + 1)]})
 else:
     answer = "fixture output"
-emit("item.completed", item={"id": "answer", "type": "agent_message", "text": answer})
+reply = {"id": "answer", "type": "agent_message", "text": answer}
+if mode == "foreign-reply":
+    reply["thread_id"] = str(uuid.uuid4())
+if mode == "malformed-reply":
+    reply["text"] = None
+if mode != "missing-reply":
+    emit("item.completed", item=reply)
+if mode == "unfinished-reply":
+    emit("item.started", item={"id": "unfinished", "type": "agent_message", "text": "progress"})
+if mode == "failed-with-proof":
+    emit("turn.failed", error={"message": "private-fixture-error"})
+    sys.exit(1)
 usage = {"input_tokens": scenario.get("input_tokens", 25), "output_tokens": 8, "cached_input_tokens": 5}
 if mode == "unknown-usage" and role == "worker":
     usage.pop("cached_input_tokens")
@@ -142,7 +174,7 @@ else:
     emit("turn.completed", usage=usage)
 if mode == "missing-rollout" and role == "worker":
     sys.exit()
-cwd = str(Path.cwd())
+cwd = str(Path.cwd().with_name("project") if mode == "swapped-workspace" else Path.cwd())
 permissions = [
     {"access": "write", "path": {"type": "special", "value": {"kind": "project_roots"}}},
     {"access": "read", "path": {"type": "special", "value": {"kind": "minimal"}}},

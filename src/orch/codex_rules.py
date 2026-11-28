@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import stat
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +21,13 @@ from .execution_facts import count, mapping
 from .live_routing import RoutingUnavailable
 from .registry import Invalid, _state_dir, _state_file
 
-METHOD = "codex-exec-shared-edit-v1"
+LEGACY_METHOD = "codex-exec-shared-edit-v1"
+METHOD = "codex-exec-shared-edit-v2"
+PROOF_NAME = "orch-verification.txt"
+TOOL_STATUSES = {
+    "file_change": ("in_progress", "completed", "failed"),
+    "command_execution": ("in_progress", "completed", "failed", "declined"),
+}
 STANDARD = "Standard text tokens (untiered table)"
 USAGE_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens",
               "cache_write_input_tokens", "reasoning_output_tokens")
@@ -87,10 +95,15 @@ class Backend(CodexBackend):
         self.environment = invocation.account.environment(root)
         self.phase = 0
         self.bad_stream = False
-        self.edits = {"file_change": 0, "command_execution": 0}
+        self.observed_edits = dict.fromkeys(TOOL_STATUSES, 0)
+        self.edits = dict.fromkeys(TOOL_STATUSES, 0)
+        self.edit_statuses = {kind: {} for kind in TOOL_STATUSES}
         self.turn_usage = None
         self.reply_count = 0
         self.last_reply = None
+        self.pending_replies = set()
+        self.completed_replies = set()
+        self.reply_attributed = True
         self.auth_failed = False
 
     def command(self, prompt, profile, read_only=False):
@@ -134,16 +147,13 @@ class Backend(CodexBackend):
             item = mapping(obj.get("item"))
             if item.get("type") == "error":
                 self.bad_stream = True
-            if kind == "item.completed":
-                item_type = item.get("type")
-                if item_type == "agent_message" and isinstance(item.get("text"), str):
-                    self.reply_count += 1
-                    self.last_reply = item["text"]
-                if item.get("status") == "completed":
-                    if item_type == "file_change":
-                        self.edits["file_change"] += 1
-                    elif item_type == "command_execution" and count(item.get("exit_code")) == 0:
-                        self.edits["command_execution"] += 1
+            item_type = item.get("type")
+            if item_type == "agent_message":
+                self._reply(kind, obj, item, result.session_id)
+            if isinstance(item_type, str) and item_type in TOOL_STATUSES:
+                self.observed_edits[item_type] += 1
+                if kind == "item.completed":
+                    self._completed_tool(item_type, item)
         elif kind in ("turn.failed", "error"):
             error = mapping(obj.get("error"))
             message = error.get("message", obj.get("message", ""))
@@ -154,6 +164,30 @@ class Backend(CodexBackend):
             self.bad_stream = True
             return
         super().handle(obj, state, result)
+
+    def _completed_tool(self, kind, item):
+        status = item.get("status")
+        label = status if status in TOOL_STATUSES[kind] else "unknown"
+        statuses = self.edit_statuses[kind]
+        statuses[label] = statuses.get(label, 0) + 1
+        if label == "completed" and (kind == "file_change" or count(item.get("exit_code")) == 0):
+            self.edits[kind] += 1
+
+    def _reply(self, kind, event, item, session):
+        item_id = item.get("id")
+        if (not isinstance(item_id, str) or not item_id or item_id in self.completed_replies
+                or any("turn_id" in row or row.get("thread_id", session) != session
+                       for row in (event, item))):
+            self.reply_attributed = False
+            return
+        if kind != "item.completed":
+            self.pending_replies.add(item_id)
+            return
+        self.pending_replies.discard(item_id)
+        self.completed_replies.add(item_id)
+        self.reply_count += 1
+        text = item.get("text")
+        self.last_reply = text if isinstance(text, str) else None
 
     def finish(self, result):
         # Never use the general executor's fallback to treat rollout config as
@@ -176,7 +210,8 @@ def verification_diagnostics() -> dict:
         "cli_version": None, "cli_exit_code": None, "reasons": [],
         "checks": dict.fromkeys((
             "cli_completed", "structured_stream_valid", *CONFIGURATION_REASONS,
-            "completed_edit_event", "proof_file_exists", "proof_content_match", "reply_match",
+            "completed_edit_event", "proof_absent_before", "proof_file_exists", "proof_content_match",
+            "final_reply_attributed", "final_reply_complete", "reply_match",
             "usage_event_present", "input_tokens_valid", "output_tokens_valid", "usage_complete",
         )),
         "observations": {},
@@ -187,15 +222,24 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
     report = verification_diagnostics() if diagnostics is None else diagnostics
     checks, reasons = report["checks"], report["reasons"]
     report["cli_version"] = invocation.version
-    with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory:
+    with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory, ExitStack() as stack:
         root = Path(directory)
         cwd = root / "project"
         cwd.mkdir()
         home = root / "runtime"
         home.mkdir(mode=0o700)
+        workspace = stack.enter_context(_state_dir(cwd))
+        try:
+            os.stat(PROOF_NAME, dir_fd=workspace, follow_symlinks=False)
+        except FileNotFoundError:
+            checks["proof_absent_before"] = True
+        else:
+            checks["proof_absent_before"] = False
+            reasons.append("codex_verification_proof_preexisting")
+            raise RoutingUnavailable(reasons[0])
         challenge = "ORCH_VERIFY_" + secrets.token_hex(16)
         backend = Backend(cfg, invocation, home, cwd)
-        prompt = (f"Create the file orch-verification.txt in the current directory with exactly "
+        prompt = (f"Create the file {PROOF_NAME} in the current directory with exactly "
                   f"{challenge} followed by a newline. Then reply with exactly {challenge}.")
         try:
             result = await run_agent(backend, profile, prompt, cwd, 60, 30)
@@ -216,7 +260,7 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             if not result.session_id:
                 checks["root_session_valid"] = False
                 reasons.append(CONFIGURATION_REASONS["root_session_valid"])
-        _check_edit(cwd, challenge, backend, result, report)
+        _check_edit(cwd, workspace, challenge, backend, result, report)
         usage = result.facts.usage("codex")
         _check_usage(backend.turn_usage, usage, report)
         if not checks["structured_stream_valid"]:
@@ -230,34 +274,68 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             "verified_capabilities": ["text_input", "text_output", "workspace_edit"],
             "completed": True, "usage": {name: usage[name] for name in ("input_tokens", "output_tokens")},
             "provenance": {"completion": usage["source"], "configuration": "codex_rollout_turn_context",
-                           "rollout_sha256": digest}}
+                           "rollout_sha256": digest, "edit": "fresh_workspace_challenge",
+                           "reply": "last_completed_root_assistant_message"}}
 
 
-def _check_edit(cwd, challenge, backend, result, report):
+def _check_edit(cwd, workspace, challenge, backend, result, report):
     checks, reasons, observations = report["checks"], report["reasons"], report["observations"]
     checks["completed_edit_event"] = any(backend.edits.values())
+    observations["observed_edit_events"] = backend.observed_edits
     observations["completed_edit_events"] = backend.edits
-    if not checks["completed_edit_event"]:
-        reasons.append("codex_verification_edit_event_missing")
-    expected = (challenge + "\n").encode()
-    observations["expected_proof_length"] = len(expected)
-    checks["proof_file_exists"] = os.path.lexists(cwd / "orch-verification.txt")
-    try:
-        with _state_dir(cwd) as fd, _state_file("orch-verification.txt", fd) as proof:
-            written = proof.read(128)
-    except (OSError, Invalid):
-        reasons.append("codex_verification_proof_unreadable" if checks["proof_file_exists"]
-                       else "codex_verification_edit_missing")
-    else:
-        observations["proof_bytes_read"] = len(written)
-        checks["proof_content_match"] = written == expected
-        if not checks["proof_content_match"]:
-            reasons.append("codex_verification_proof_content_mismatch")
-    checks["reply_match"] = result.text == challenge
+    observations["terminal_tool_statuses"] = backend.edit_statuses
+    observations["rejected_edit_events"] = {
+        kind: sum(statuses.values()) - statuses.get("unknown", 0) - backend.edits[kind]
+        for kind, statuses in backend.edit_statuses.items()
+    }
+    if result.ok:
+        _check_proof(cwd, workspace, (challenge + "\n").encode(), report)
+    checks["final_reply_attributed"] = backend.reply_attributed and checks["root_session_valid"] is True
+    checks["final_reply_complete"] = backend.last_reply is not None and not backend.pending_replies
+    checks["reply_match"] = checks["final_reply_complete"] and backend.last_reply == challenge
     observations["completed_assistant_messages"] = backend.reply_count
     observations["last_assistant_message_match"] = backend.last_reply == challenge
-    if not checks["reply_match"]:
+    observations["accumulated_response_match"] = result.text == challenge
+    if not checks["final_reply_attributed"]:
+        reasons.append("codex_verification_reply_attribution_mismatch")
+    if not checks["final_reply_complete"]:
+        reasons.append("codex_verification_reply_incomplete")
+    elif not checks["reply_match"]:
         reasons.append("codex_verification_reply_mismatch")
+
+
+def _check_proof(cwd, workspace, expected, report):
+    checks, reasons, observations = report["checks"], report["reasons"], report["observations"]
+    observations["expected_proof_length"] = len(expected)
+    try:
+        with _state_dir(cwd) as current:
+            if cwd.resolve(strict=True) != cwd or not os.path.samestat(os.fstat(workspace), os.fstat(current)):
+                raise Invalid("verification workspace was replaced")
+    except (OSError, Invalid, RuntimeError):
+        reasons.append("codex_verification_proof_workspace_changed")
+        return
+    try:
+        info = os.stat(PROOF_NAME, dir_fd=workspace, follow_symlinks=False)
+    except FileNotFoundError:
+        checks["proof_file_exists"] = False
+        reasons.append("codex_verification_edit_missing")
+        return
+    except OSError:
+        reasons.append("codex_verification_proof_unreadable")
+        return
+    checks["proof_file_exists"] = True
+    try:
+        if not stat.S_ISREG(info.st_mode):
+            raise Invalid("expected regular proof file")
+        with _state_file(PROOF_NAME, workspace) as proof:
+            written = proof.read(128)
+    except (OSError, Invalid):
+        reasons.append("codex_verification_proof_unreadable")
+        return
+    observations["proof_bytes_read"] = len(written)
+    checks["proof_content_match"] = written == expected
+    if not checks["proof_content_match"]:
+        reasons.append("codex_verification_proof_content_mismatch")
 
 
 def _check_usage(turn_usage, usage, report):

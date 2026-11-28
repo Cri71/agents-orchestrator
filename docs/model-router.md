@@ -720,13 +720,20 @@ found in the invocation. Receipt JSON remains on stdout after successful
 publication. The diagnostic JSON carries no attestation authority and omits
 raw messages, tool output, proof contents, account identifiers, and credentials.
 
-A successful file-change event or a completed command with exit status zero
-must accompany the exact proof file. The verifier checks the challenge bytes
-with a single LF and requires an exact accumulated assistant response. If a
-progress message precedes the exact final reply, the diagnostic reports
-`reply_match: false` and `last_assistant_message_match: true`. It also reports
-normalized usage status and recognized token counters without treating missing
-counters as zero.
+The shared-edit verifier uses a fresh private workspace and an unpredictable
+challenge. It confirms the proof file is absent before the call. After successful
+completion it checks the original workspace and reads the exact nonce plus one
+LF from an owner-controlled regular file without following links. It requires
+the exact last completed assistant message from the validated root session.
+Earlier progress messages are allowed. The accumulated response match and
+allowlisted tool-event counts and terminal statuses are diagnostic only.
+Incomplete replies and mismatched root, model, effort, permission, or usage
+evidence prevent verification.
+
+New receipts use the `codex-exec-shared-edit-v2` evidence method. Existing
+`v1` shared-edit receipts retain their original method, scope, compatibility,
+and expiry. Neither method grants eligibility for a specific tool action or
+establishes provider-served identity for strict calibration.
 
 #### Account binding and budget
 

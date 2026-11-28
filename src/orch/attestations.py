@@ -159,7 +159,7 @@ def _receipt(fd: int, seal: bytes, ref: str) -> dict:
     if (type(data["version"]) is not int or data["version"] != FORMAT
             or type(binding["version"]) is not int
             or (binding["version"], binding["method"]) not in (
-                (BINDING_VERSION, codex.METHOD), (2, codex_rules.METHOD))):
+                (BINDING_VERSION, codex.METHOD), (2, codex_rules.LEGACY_METHOD), (2, codex_rules.METHOD))):
         raise ValueError("unsupported attestation version or method")
     if data["binding_digest"] != _digest(binding):
         raise ValueError("invalid binding digest")
@@ -174,7 +174,8 @@ def _public(data: dict, ref: str) -> dict:
         "expires_at": data["verified_at"] + live_routing.VALID_FOR,
         "cli_version": data["binding"]["invocation"]["cli_version"],
         "authentication": data["binding"]["invocation"]["authentication"],
-        "scope": ("shared_edit" if data["binding"]["method"] == codex_rules.METHOD else "disposable_read_only"), "verified_request": data["verified_request"],
+        "scope": ("shared_edit" if data["binding"]["method"] in (codex_rules.LEGACY_METHOD, codex_rules.METHOD)
+                  else "disposable_read_only"), "verified_request": data["verified_request"],
         "arguments": data["binding"]["invocation"]["arguments"],
         "verification_estimate_usd": data["verification_estimate_usd"], "budget_evidence": None,
     }
@@ -315,11 +316,11 @@ def _shared_name(profile, mode):
     return f"shared-{_digest([profile.spec, mode])}"
 
 
-def _shared_binding(cfg, profile, invocation, projection, seal):
+def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_rules.METHOD):
     account = invocation.account
     capability = invocation.capability
     return {
-        "version": 2, "method": codex_rules.METHOD, "profile": profile.spec,
+        "version": 2, "method": method, "profile": profile.spec,
         "registry_facts": projection,
         "invocation": {
             "authentication": account.mode,
@@ -346,7 +347,10 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
             latest = _shared_name(profile, invocation.account.mode)
             ref = _read(fd, latest, 64).decode("ascii")
             data = _receipt(fd, seal, ref)
-            binding = _shared_binding(cfg, profile, invocation, projection, seal)
+            method = data["binding"]["method"]
+            if method not in (codex_rules.LEGACY_METHOD, codex_rules.METHOD):
+                raise ValueError("expected shared-edit attestation")
+            binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method)
             reason = _applicable(data, binding, now, _boot_clock())
         return {"status": reason, "receipt": _public(data, ref), "strict_eligibility_evidence": False}
     except live_routing.RoutingUnavailable as exc:

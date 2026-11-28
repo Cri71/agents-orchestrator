@@ -16,8 +16,10 @@ from orch import (
     codex_account,
     codex_capability,
     codex_rules,
+    evidence,
     registry,
 )
+from orch.eligibility import Requirement, TaskRequirements, evaluate_eligibility
 from orch.live_routing import RoutingUnavailable
 from orch.supervisor import Supervisor
 
@@ -91,6 +93,12 @@ async def test_real_dispatch_uses_two_profiles(rules, store, policy):
         assert decision["reservation"]["api_equivalent_usd"] > 0
         assert decision["reservation"]["state"] == "reconciled"
     assert all(attempt["cost_usd"] is None for attempt in attempts)
+    exact = evidence.report(store, observations=True, _calibration=True)
+    worker_observations = [item for item in exact["observations"] if item.dimensions["role"] == "worker"]
+    assert len(worker_observations) == 2
+    for observation in worker_observations:
+        assert observation.dimensions["observed_model"] is None
+        assert "missing_observed_model" in observation.reasons
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
 
 
@@ -433,15 +441,18 @@ async def test_subscription_dispatch_matches_different_model_and_effort_requirem
     ("wrong-model", "model_match", "model_mismatch"),
     ("wrong-effort", "effort_match", "effort_mismatch"),
     ("broad-read", "invocation_configuration_valid", "configuration_mismatch"),
-    ("no-edit-event", "completed_edit_event", "edit_event_missing"),
-    ("failed-edit", "completed_edit_event", "edit_event_missing"),
-    ("failed-command", "completed_edit_event", "edit_event_missing"),
     ("no-edit", "proof_file_exists", "edit_missing"),
     ("wrong-proof", "proof_content_match", "proof_content_mismatch"),
     ("crlf-proof", "proof_content_match", "proof_content_mismatch"),
     ("wrong-reply", "reply_match", "reply_mismatch"),
+    ("earlier-match", "reply_match", "reply_mismatch"),
+    ("missing-reply", "final_reply_complete", "reply_incomplete"),
+    ("malformed-reply", "final_reply_complete", "reply_incomplete"),
+    ("unfinished-reply", "final_reply_complete", "reply_incomplete"),
+    ("foreign-reply", "final_reply_attributed", "reply_attribution_mismatch"),
+    ("stale-proof", "proof_content_match", "proof_content_mismatch"),
+    ("failed-with-proof", "cli_completed", "incomplete"),
     ("formatted-reply", "reply_match", "reply_mismatch"),
-    ("progress-reply", "reply_match", "reply_mismatch"),
     ("missing-usage", "usage_event_present", "usage_missing"),
     ("zero-input", "input_tokens_valid", "usage_invalid"),
     ("invalid-output", "output_tokens_valid", "usage_invalid"),
@@ -458,9 +469,8 @@ async def test_verification_diagnostics_distinguish_failed_checks(rules, mode, c
     assert report["checks"][check] is False
     assert f"codex_verification_{reason}" in report["reasons"]
     assert report["result"] == "unverified"
-    if mode == "progress-reply":
-        assert report["observations"]["last_assistant_message_match"] is True
-        assert report["observations"]["completed_assistant_messages"] == 2
+    if mode == "failed-with-proof":
+        assert report["checks"]["proof_content_match"] is None
     if mode == "crlf-proof":
         observations = report["observations"]
         assert observations["proof_bytes_read"] == observations["expected_proof_length"] + 1
@@ -486,8 +496,8 @@ def test_shared_edit_cli_prints_sanitised_diagnostics_after_cleanup(rules, monke
         assert rc == 2 and not output.out
         assert report["result"] == "unverified"
         assert set(report["reasons"]) == {
-            "codex_verification_edit_event_missing", "codex_verification_proof_content_mismatch",
-            "codex_verification_reply_mismatch", "codex_verification_usage_invalid"}
+            "codex_verification_proof_content_mismatch", "codex_verification_reply_mismatch",
+            "codex_verification_usage_invalid"}
     else:
         assert rc == 0 and report["result"] == "verified" and not report["reasons"]
         assert all(report["checks"].values())
@@ -512,3 +522,92 @@ def test_shared_edit_subscription_diagnostics_redact_account_identity(rules, sav
     assert "private-" not in captured.err
     assert str(saved_login) not in captured.err
     assert [call["auth"] for call in calls(binary)] == ["subscription"]
+
+
+@pytest.mark.parametrize(("mode", "tool", "status"), [
+    ("progress-reply", None, None),
+    ("no-edit-event", None, None),
+    ("failed-edit", "file_change", "failed"),
+    ("failed-command", "command_execution", "completed"),
+    ("unknown-edit", "file_change", "unknown"),
+])
+async def test_independent_proof_with_no_qualifying_tool_events(rules, mode, tool, status):
+    cfg, snapshot, binary = rules
+    scenario(binary, mode=mode)
+    report = codex_rules.verification_diagnostics()
+    receipt = await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True,
+                                                authentication="api-key", diagnostics=report)
+    assert receipt["method"] == codex_rules.METHOD
+    assert receipt["verified_request"]["provenance"]["edit"] == "fresh_workspace_challenge"
+    assert receipt["verified_request"]["observed"] == dict.fromkeys(("model", "version", "effort"))
+    assert report["checks"]["proof_absent_before"] and report["checks"]["proof_content_match"]
+    assert report["checks"]["reply_match"] and not report["checks"]["completed_edit_event"]
+    assert not report["reasons"]
+    observed = report["observations"]
+    assert observed["last_assistant_message_match"] is True
+    if mode == "progress-reply":
+        assert observed["completed_assistant_messages"] == 2
+        assert observed["accumulated_response_match"] is False
+    if tool:
+        assert observed["observed_edit_events"][tool] == 1
+        assert observed["terminal_tool_statuses"][tool] == {status: 1}
+        assert observed["rejected_edit_events"][tool] == (0 if status == "unknown" else 1)
+    else:
+        assert not any(observed["observed_edit_events"].values())
+    cap = codex_capability.inspect(cfg)
+    invocation = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "api-key"))
+    env, _ = attestations.shared_evidence(cfg, snapshot, A, invocation, time.time())
+    requirements = TaskRequirements(Requirement("worker", "explicit"),
+                                    tools=(Requirement("command_execution", "explicit"),))
+    decision = evaluate_eligibility(A, requirements, snapshot, env)
+    assert decision.status == "ineligible"
+    assert next(c.status for c in decision.constraints if c.name == "tool:command_execution") == "unknown"
+
+
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("symlink-proof", "proof_unreadable"), ("hardlink-proof", "proof_unreadable"),
+    ("special-proof", "proof_unreadable"), ("swapped-workspace", "proof_workspace_changed"),
+])
+async def test_unsafe_proof_is_rejected(rules, mode, reason):
+    cfg, snapshot, binary = rules
+    scenario(binary, mode=mode)
+    with pytest.raises(RoutingUnavailable, match=f"codex_verification_{reason}"):
+        await enroll(cfg, snapshot, A)
+
+
+async def test_preexisting_proof_blocks_invocation(rules, monkeypatch):
+    cfg, snapshot, binary = rules
+    state_dir = codex_rules._state_dir
+
+    def seeded(path):
+        (path / codex_rules.PROOF_NAME).touch()
+        return state_dir(path)
+
+    monkeypatch.setattr(codex_rules, "_state_dir", seeded)
+    report = codex_rules.verification_diagnostics()
+    with pytest.raises(RoutingUnavailable, match="codex_verification_proof_preexisting"):
+        await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True,
+                                         authentication="api-key", diagnostics=report)
+    assert report["checks"]["proof_absent_before"] is False
+    assert report["checks"]["cli_completed"] is None
+    assert not calls(binary)
+
+
+async def test_legacy_shared_receipt_keeps_its_method_and_claims(rules):
+    cfg, snapshot, _ = rules
+    receipt, = await enroll(cfg, snapshot, A)
+    capability = codex_capability.inspect(cfg)
+    invocation = codex_rules.Invocation(capability, codex_account.resolve(cfg, capability, "api-key"))
+    request = receipt["verified_request"]
+    del request["provenance"]["edit"], request["provenance"]["reply"]
+    with attestations._storage(cfg) as (directory, fd, seal):
+        binding = attestations._shared_binding(cfg, A, invocation, attestations._projection(snapshot, A),
+                                               seal, method=codex_rules.LEGACY_METHOD)
+        legacy = attestations._publish(directory, fd, seal, attestations._shared_name(A, "api-key"),
+                                       binding, snapshot, .01, time.time(), request)
+    check = attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())
+    assert check["status"] == "attestation_request_verified"
+    assert not check["strict_eligibility_evidence"]
+    assert check["receipt"] == legacy
+    assert legacy["method"] == codex_rules.LEGACY_METHOD
+    assert "edit" not in legacy["verified_request"]["provenance"]
