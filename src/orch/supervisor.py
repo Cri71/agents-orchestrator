@@ -1154,7 +1154,11 @@ class Supervisor:
         return encode(self._routing_decision(role, slot, task, read_only))
 
     def _rules_decision(self, role, slot, task, *, pool=None):
-        from .live_routing import RoutingUnavailable, invocation
+        from .live_routing import (
+            InvocationContextChanged,
+            RoutingUnavailable,
+            invocation,
+        )
 
         try:
             if self._shadow.snapshot is None:
@@ -1171,10 +1175,11 @@ class Supervisor:
                         raise RoutingUnavailable(capability.reason)
                     self._rules_codex = Invocation(capability, resolve(self.cfg, capability, self.cfg.codex_auth))
                 scope = self._rules_codex
-                if not scope.current(self.cfg):
-                    raise RoutingUnavailable("codex_invocation_context_changed")
+                scope.require_current(self.cfg)
             else:
                 scope = invocation(self.cfg)
+        except InvocationContextChanged as exc:
+            return {**self._shadow.unavailable({}), "reason": str(exc), "context_changes": list(exc.changes)}, None
         except RoutingUnavailable as exc:
             return {**self._shadow.unavailable({}), "reason": str(exc)}, None
         return self._routing_decision(role, slot, task, False, rule_slots=pool, invocation=scope), scope
@@ -1272,6 +1277,7 @@ class Supervisor:
         res = AgentResult(status="cancelled", error="cancelled")
         call_started = False
         request_config = None
+        context_changes = []
         equivalent = None
         try:
             backend = make_backend(profile.backend, self.cfg)
@@ -1289,6 +1295,7 @@ class Supervisor:
                         != original_context["attestations"][profile.spec]
                         or check["context"]["review_attestations"] != original_context["review_attestations"]):
                     res.status, res.error = "failed", "live_context_changed"
+                    context_changes = check.get("context_changes", [])
                     return res
                 if not self._rules_codex:
                     backend = scope.executor(self.cfg)
@@ -1308,6 +1315,7 @@ class Supervisor:
                     except RoutingUnavailable as exc:
                         call_started = False
                         res.status, res.error = "failed", str(exc)
+                        context_changes = list(getattr(exc, "changes", ()))
                     except (ValueError, TypeError, OSError, RecursionError):
                         res.status, res.error = "failed", "codex_execution_stream_invalid"
                     if res.facts.process_started is False:
@@ -1315,11 +1323,11 @@ class Supervisor:
                     if res.ok:
                         try:
                             configured, _ = backend.configured(res, profile)
-                            if not scope.current(self.cfg):
-                                raise RoutingUnavailable("codex_invocation_context_changed")
+                            scope.require_current(self.cfg)
                             request_config = configured
                         except RoutingUnavailable as exc:
                             res.status, res.error = "failed", str(exc)
+                            context_changes = list(getattr(exc, "changes", ()))
                     elif usage_limit_error(res):
                         res.error = "usage limit reached"
                     elif call_started and not (res.error or "").startswith("codex_"):
@@ -1376,6 +1384,8 @@ class Supervisor:
                     "api_equivalent_usd": equivalent, "billed_usd": None, "subscription_quota": None,
                     "status": res.status,
                 }
+                if context_changes:
+                    facts["codex_request"]["context_changes"] = context_changes
                 # Keep estimated USD exclusively in routing admission/accounting.
                 res.cost_usd = None
                 cost_source = None

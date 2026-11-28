@@ -13,7 +13,12 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from . import codex_capability as codex
-from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, _executable_identity
+from .live_routing import (
+    SANDBOX_TEMP_ROOTS,
+    InvocationContextChanged,
+    RoutingUnavailable,
+    _executable_identity,
+)
 from .registry import Invalid, _safe_state_path
 
 BWRAP = Path("/usr/bin/bwrap")
@@ -51,14 +56,24 @@ class Account:
         return [str(BWRAP), "--die-with-parent", "--bind", "/", "/", "--dev", "/dev",
                 "--ro-bind", str(self.source), str(target), *arguments]
 
-    def current(self, cfg) -> bool:
+    def context_changes(self, cfg) -> tuple[str, ...]:
         if self.mode == "api-key":
-            return codex.configured_key() == self.key
+            return () if codex.configured_key() == self.key else ("credential_state",)
         try:
             path, stamp, launcher = _subscription_source(cfg)
-            return (path, stamp, launcher) == (self.source, self.stamp, self.launcher)
         except RoutingUnavailable:
-            return False
+            try:
+                _launcher_identity()
+            except (OSError, ValueError):
+                return ("sandbox_launcher",)
+            return ("credential_state",)
+        return tuple(name for name, changed in (
+            ("credential_state", (path, stamp) != (self.source, self.stamp)),
+            ("sandbox_launcher", launcher != self.launcher),
+        ) if changed)
+
+    def current(self, cfg) -> bool:
+        return not self.context_changes(cfg)
 
 
 def _subscription_source(cfg) -> tuple[Path, tuple, tuple]:
@@ -108,8 +123,8 @@ def _account_scope(data: dict) -> str:
 
 
 def resolve(cfg, capability: codex.Capability, mode: str) -> Account:
-    if not codex.current(cfg, capability):
-        raise RoutingUnavailable("codex_invocation_context_changed")
+    if changes := codex.context_changes(cfg, capability):
+        raise InvocationContextChanged(changes)
     if mode == "api-key":
         if key := codex.configured_key():
             return Account(mode, key, key)
@@ -126,6 +141,6 @@ def resolve(cfg, capability: codex.Capability, mode: str) -> Account:
             binding = _account_scope(response)
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
             raise RoutingUnavailable("codex_subscription_account_probe_failed") from None
-    if not account.current(cfg) or not codex.current(cfg, capability):
-        raise RoutingUnavailable("codex_invocation_context_changed")
+    if changes := account.context_changes(cfg) or codex.context_changes(cfg, capability):
+        raise InvocationContextChanged(changes)
     return Account(mode, binding, source=source, stamp=stamp, launcher=launcher)

@@ -189,14 +189,28 @@ def inspect(cfg) -> Capability:
     return Capability(True, path, identity, observed_version, flags, modes, reason or "supported")
 
 
+def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
+    """Check the original binding and report only the mismatched component class."""
+    if cfg.permissions != "edit":
+        return ("permission_scope",)
+    if cfg.codex_args or cfg.allowed_tools:
+        return ("invocation_configuration",)
+    if _scope_problem(cfg):
+        return ("managed_configuration",)
+    if capability.reason != "supported":
+        return ("cli_version",) if capability.reason == "codex_verification_version_unsupported" else (
+            "invocation_configuration",)
+    try:
+        if _binary(cfg) == (capability.path, capability.executable):
+            return ()
+    except RoutingUnavailable:
+        pass
+    return ("executable_identity",)
+
+
 def current(cfg, capability: Capability) -> bool:
     """Recheck the captured launcher before using a receipt or making a call."""
-    if capability.reason != "supported" or _scope_problem(cfg):
-        return False
-    try:
-        return _binary(cfg) == (capability.path, capability.executable)
-    except RoutingUnavailable:
-        return False
+    return not context_changes(cfg, capability)
 
 
 def command_arguments(cfg, profile) -> list[str]:
