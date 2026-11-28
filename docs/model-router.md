@@ -711,6 +711,30 @@ For API-key authentication, configure `CODEX_API_KEY`, verify with
 Subscription mode refuses the presence of either API-key environment variable
 and never falls back. A Phase 6A read-only receipt cannot cover a shared edit.
 
+
+Shared-edit verification prints a `codex_shared_edit_verification` JSON record
+on stderr after the disposable workspace is cleaned up. Redirect stderr to a
+protected log to retain it. `checks` distinguishes an observed failure
+(`false`) from a check without evidence (`null`). `reasons` lists failures
+found in the invocation. Receipt JSON remains on stdout after successful
+publication. The diagnostic JSON carries no attestation authority and omits
+raw messages, tool output, proof contents, account identifiers, and credentials.
+
+The shared-edit verifier uses a fresh private workspace and an unpredictable
+challenge. It confirms the proof file is absent before the call. After successful
+completion it checks the original workspace and reads the exact nonce plus one
+LF from an owner-controlled regular file without following links. It requires
+the exact last completed assistant message from the validated root session.
+Earlier progress messages are allowed. The accumulated response match and
+allowlisted tool-event counts and terminal statuses are diagnostic only.
+Incomplete replies and mismatched root, model, effort, permission, or usage
+evidence prevent verification.
+
+New receipts use the `codex-exec-shared-edit-v2` evidence method. Existing
+`v1` shared-edit receipts retain their original method, scope, compatibility,
+and expiry. Neither method grants eligibility for a specific tool action or
+establishes provider-served identity for strict calibration.
+
 #### Account binding and budget
 
 Subscription routing uses the installed app-server's documented `account/read`

@@ -816,9 +816,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
     if args.routing_cmd == "capabilities":
         return _cmd_codex_capabilities(args)
     if args.routing_cmd == "verify":
-        from . import registry
+        from . import codex_rules, registry
         from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, verify
 
+        diagnostics = None
         try:
             profiles = parse_spec(args.agent)
             if len(profiles) != 1:
@@ -826,6 +827,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
             profile, = profiles
             scope = args.scope or ("shared-edit" if args.auth == "subscription" else "disposable-read-only")
             if profile.backend == "codex":
+                if scope == "shared-edit":
+                    diagnostics = codex_rules.verification_diagnostics()
                 print(json.dumps({"profile": profile.spec, "requested_model": profile.model,
                                   "requested_effort": profile.effort, "authentication": args.auth,
                                   "verification_scope": scope, "expected_invocations": 1,
@@ -840,9 +843,12 @@ def cmd_routing(args: argparse.Namespace) -> int:
             if profile.backend == "codex":
                 from . import attestations
 
-                verifier = attestations.verify_shared if scope == "shared-edit" else attestations.verify
-                outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd,
-                                               confirm=True, authentication=args.auth))
+                options = {"confirm": True, "authentication": args.auth}
+                verifier = attestations.verify
+                if diagnostics is not None:
+                    verifier = attestations.verify_shared
+                    options["diagnostics"] = diagnostics
+                outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd, **options))
             else:
                 if args.auth or args.scope:
                     raise ValueError("--auth and --scope are only supported for Codex verification")
@@ -851,8 +857,16 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 ref = asyncio.run(verify(cfg, snapshot, profile, args.estimate_usd))
                 outcome = {"attestation": ref, "profile": profile.spec}
         except (RoutingUnavailable, OSError, ValueError) as exc:
+            if diagnostics is not None:
+                if not diagnostics["reasons"]:
+                    reason = str(exc) if isinstance(exc, RoutingUnavailable) else "codex_verification_not_committed"
+                    diagnostics["reasons"].append(reason)
+                print(json.dumps(diagnostics), file=sys.stderr)
             print(f"orch routing: {exc}", file=sys.stderr)
             return 2
+        if diagnostics is not None:
+            diagnostics["result"] = "verified"
+            print(json.dumps(diagnostics), file=sys.stderr)
         print(json.dumps(outcome))
         return 0
     try:
