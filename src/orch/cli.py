@@ -286,6 +286,11 @@ def build_parser() -> argparse.ArgumentParser:
     show_artifact.add_argument("path", type=Path)
     show_artifact.add_argument("--json", action="store_true")
 
+    from . import requested_cli
+
+    requested_cli.options(model_commands.add_parser(
+        "requested-profile", help="collect and analyse separately labelled operational request evidence"))
+
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
     routing_show = routing_commands.add_parser("show")
@@ -443,6 +448,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
+    if args.models_cmd == "requested-profile":
+        from . import requested_cli
+
+        return requested_cli.run(args)
     if args.models_cmd in ("stats", "evidence"):
         return cmd_model_evidence(args)
     if args.models_cmd in ("calibrate", "backtest", "calibration"):
@@ -861,6 +870,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 if not diagnostics["reasons"]:
                     reason = str(exc) if isinstance(exc, RoutingUnavailable) else "codex_verification_not_committed"
                     diagnostics["reasons"].append(reason)
+                if changes := getattr(exc, "changes", ()):
+                    diagnostics["context_changes"] = list(changes)
                 print(json.dumps(diagnostics), file=sys.stderr)
             print(f"orch routing: {exc}", file=sys.stderr)
             return 2
@@ -901,6 +912,7 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
             capability = codex_capability.inspect(cfg)
             invocation = None
             auth_status = None
+            context_changes = ()
             if args.auth is not None:
                 from .codex_account import resolve
                 from .codex_rules import Invocation, project_check
@@ -911,6 +923,7 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                     auth_status = "account_binding_available"
                 except RoutingUnavailable as exc:
                     auth_status = str(exc)
+                    context_changes = getattr(exc, "changes", ())
             model_fields = ("identity", "api_alias_target", "codex_cli_listed", "codex_cli_efforts")
             published = [{"model": model["model_id"], "version": model["version"],
                           **{field: model["published"].get(field) for field in model_fields}}
@@ -926,6 +939,8 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
             if args.auth:
                 report.update(authentication=args.auth, account_binding=auth_status,
                               subscription_quota=None)
+                if context_changes:
+                    report["context_changes"] = list(context_changes)
     except (OSError, ValueError, RoutingUnavailable, KeyError, TypeError, RecursionError) as exc:
         if args.attestation:
             print("orch routing: attestation_unverifiable", file=sys.stderr)

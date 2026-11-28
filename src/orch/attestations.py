@@ -339,8 +339,7 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
 def shared_compatibility(cfg, snapshot, profile, invocation, now):
     """The scoped receipt proves a successful local request and an exercised edit."""
     try:
-        if not invocation.current(cfg):
-            return {"status": "codex_invocation_context_changed"}
+        invocation.require_current(cfg)
         projection = _projection(snapshot, profile)
         _check_date(projection, now)
         with _storage(cfg) as (_, fd, seal):
@@ -352,7 +351,25 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
                 raise ValueError("expected shared-edit attestation")
             binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method)
             reason = _applicable(data, binding, now, _boot_clock())
-        return {"status": reason, "receipt": _public(data, ref), "strict_eligibility_evidence": False}
+        result = {"status": reason, "receipt": _public(data, ref), "strict_eligibility_evidence": False}
+        if reason in ("attestation_account_changed", "attestation_invocation_changed",
+                      "attestation_registry_binding_changed"):
+            old, new = data["binding"]["invocation"], binding["invocation"]
+            buckets = {
+                "account_or_workspace_binding": ("credential_scope", "authentication"),
+                "workspace_scope": ("operator_workspace", "workspace"),
+                "credential_state": ("login_source",),
+                "executable_identity": ("executable",),
+                "cli_version": ("cli_version",),
+                "permission_scope": ("sandbox", "approval", "sandbox_policy"),
+                "invocation_configuration": ("arguments",),
+            }
+            result["context_changes"] = (["registry_facts"] if reason == "attestation_registry_binding_changed" else
+                                         [name for name, keys in buckets.items()
+                                          if any(old[k] != new[k] for k in keys)])
+        return result
+    except live_routing.InvocationContextChanged as exc:
+        return {"status": str(exc), "context_changes": list(exc.changes)}
     except live_routing.RoutingUnavailable as exc:
         return {"status": str(exc)}
     except FileNotFoundError:

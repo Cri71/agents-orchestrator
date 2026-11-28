@@ -18,7 +18,7 @@ from .admission import CostEvidence, estimate_token_cost
 from .agents import CodexBackend, run_agent, usage_limit_error
 from .codex_account import LOGIN, Account
 from .execution_facts import count, mapping
-from .live_routing import RoutingUnavailable
+from .live_routing import InvocationContextChanged, RoutingUnavailable
 from .registry import Invalid, _state_dir, _state_file
 
 LEGACY_METHOD = "codex-exec-shared-edit-v1"
@@ -48,8 +48,15 @@ class Invocation:
     def version(self):
         return self.capability.version
 
+    def context_changes(self, cfg) -> tuple[str, ...]:
+        return codex.context_changes(cfg, self.capability) or self.account.context_changes(cfg)
+
     def current(self, cfg):
-        return codex.current(cfg, self.capability) and self.account.current(cfg)
+        return not self.context_changes(cfg)
+
+    def require_current(self, cfg):
+        if changes := self.context_changes(cfg):
+            raise InvocationContextChanged(changes)
 
 
 def project_check(cwd: Path):
@@ -107,8 +114,9 @@ class Backend(CodexBackend):
         self.auth_failed = False
 
     def command(self, prompt, profile, read_only=False):
-        if read_only or not self.invocation.current(self.cfg):
-            raise RoutingUnavailable("codex_invocation_context_changed")
+        if read_only:
+            raise InvocationContextChanged(("permission_scope",))
+        self.invocation.require_current(self.cfg)
         project_check(self.cwd)
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
@@ -267,9 +275,7 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             reasons.append("codex_verification_stream_invalid")
         if reasons:
             raise RoutingUnavailable(reasons[0])
-    if not invocation.current(cfg):
-        reasons.append("codex_invocation_context_changed")
-        raise RoutingUnavailable(reasons[0])
+    invocation.require_current(cfg)
     return {"configured": configured, "observed": {"model": None, "version": None, "effort": None},
             "verified_capabilities": ["text_input", "text_output", "workspace_edit"],
             "completed": True, "usage": {name: usage[name] for name in ("input_tokens", "output_tokens")},

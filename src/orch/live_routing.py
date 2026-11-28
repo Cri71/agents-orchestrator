@@ -31,6 +31,14 @@ class RoutingUnavailable(RuntimeError):
     """A safe abstention with a stable reason code."""
 
 
+class InvocationContextChanged(RoutingUnavailable):
+    """A failed context check with category codes, without binding values."""
+
+    def __init__(self, changes: tuple[str, ...]):
+        super().__init__("codex_invocation_context_changed")
+        self.changes = changes
+
+
 def _hash(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 

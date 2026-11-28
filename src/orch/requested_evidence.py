@@ -1,0 +1,440 @@
+"""Portable, independently labelled evidence for operational Codex requests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from . import registry
+from .calibration import canonical, digest
+from .execution_facts import KEY, count, identifier, mapping, money
+
+KIND = "orch_requested_profile_evidence_v1"
+SHA = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+VERDICTS = {"functional_pass", "functional_failure", "integrity_failure", "unknown"}
+STATES = {"completed", "task_failure", "infrastructure_failure", "authentication_failure",
+          "admission_abstention", "cancelled", "unknown"}
+ROLES = {"planner", "worker", "reviewer"}
+USAGE = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+SCOPES = ("implementation", "registry", "protocol", "environment", "workspace", "permission", "topology", "auth")
+CONTEXT_CODES = {"account_or_workspace_binding", "credential_state", "executable_identity",
+                 "cli_version", "invocation_configuration", "permission_scope",
+                 "workspace_scope", "sandbox_launcher", "registry_facts", "managed_configuration"}
+
+
+def read(path: Path) -> dict:
+    limit = 32 * 1024 * 1024
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, "unsupported requested-profile input")
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit, "requested-profile input is too large")
+    value = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant)
+    require(isinstance(value, dict), "expected a JSON object")
+    return value
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def fields(obj, keys, message):
+    require(isinstance(obj, dict) and set(obj) == set(keys.split()), message)
+
+
+def is_hash(value, pattern=SHA):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def number(value):
+    return type(value) in (int, float) and 0 <= value <= 10**12 and math.isfinite(value)
+
+
+def profile(value):
+    if value is None:
+        return None
+    fields(value, "model effort", "invalid requested configuration")
+    require(all(identifier(v) is not None for v in value.values()), "invalid requested model or effort")
+    return value
+
+
+def validate_label(label, observation, started, finished):
+    fields(label, "observation verdict protocol artifact evidence observed_at available_at functional_tests integrity", "invalid independent label")
+    require(label["observation"] == observation and label["verdict"] in VERDICTS, "invalid independent verdict attribution")
+    tested, integrity, verdict = label["functional_tests"], label["integrity"], label["verdict"]
+    require((tested is None or type(tested) is bool) and (integrity is None or type(integrity) is bool),
+            "invalid independent test or integrity state")
+    if verdict in ("functional_pass", "functional_failure"):
+        require(tested is True and integrity is not False, "functional verdict requires executed tests")
+    if verdict == "integrity_failure":
+        require(tested is not True and integrity is False, "integrity label contradicts test evidence")
+    require(all(is_hash(label[k]) for k in ("protocol", "artifact", "evidence")),
+            "independent label requires protocol, evaluated artifact and evidence hashes")
+    available = label["available_at"]
+    require(all(number(t) for t in (started, finished, label["observed_at"], available))
+            and started <= finished <= label["observed_at"] <= available, "invalid independent label chronology")
+
+
+def validate_attempt(a):
+    fields(a, "id backend role requested confirmed cli_version status started wall_ms timing usage cost_usd "
+           "envelope_error accepted reviewer_score reason context_changes", "invalid attempt fields")
+    require(identifier(a["id"]) is not None and a["backend"] == "codex" and a["role"] in ROLES,
+            "invalid request attempt identity")
+    require(identifier(a["status"]) is not None and (a["reason"] is None or identifier(a["reason"]) is not None)
+            and isinstance(a["context_changes"], list) and all(x in CONTEXT_CODES for x in a["context_changes"])
+            and (a["cli_version"] is None or identifier(a["cli_version"]) is not None), "invalid request metadata")
+    profile(a["requested"])
+    profile(a["confirmed"])
+    require(a["started"] is None or type(a["started"]) is bool, "invalid process state")
+    require(a["confirmed"] is None or (
+        a["confirmed"] == a["requested"] and a["status"] == "ok" and a["started"] is True and a["cli_version"]),
+        "contradictory locally confirmed request")
+    require(a["timing"] in ("measured", "censored", "unknown")
+            and (a["wall_ms"] is None or count(a["wall_ms"]) is not None)
+            and (a["timing"] != "measured" or a["wall_ms"] is not None), "invalid attempt timing")
+    if a["usage"] is not None:
+        u = a["usage"]
+        fields(u, "status " + " ".join(USAGE), "invalid usage fields")
+        require(u["status"] in ("complete", "partial", "missing", "ambiguous")
+                and all(u[k] is None or count(u[k]) is not None for k in USAGE), "invalid token usage")
+        if u["status"] == "complete":
+            i, o, c, w, r = (u[k] for k in USAGE)
+            require(None not in (i, o, c) and c + (w or 0) <= i and (r or 0) <= o,
+                    "contradictory token usage")
+    require(a["cost_usd"] is None or (money(a["cost_usd"]) is not None and a["confirmed"] is not None
+                                      and a["usage"] is not None and a["usage"]["status"] == "complete"),
+            "invalid or unsupported API-equivalent cost")
+    if a["envelope_error"] is not None:
+        fields(a["envelope_error"], "input output", "invalid planning envelope error")
+        require(all(type(x) is int for x in a["envelope_error"].values()), "invalid planning envelope error")
+    require(a["accepted"] is None or type(a["accepted"]) is bool, "invalid attempt acceptance")
+    require(a["reviewer_score"] is None or number(a["reviewer_score"]) and a["reviewer_score"] <= 1,
+            "invalid reviewer score")
+
+
+def identity(row):
+    return digest([row["provenance"], row["source"], row["unit"]])
+
+
+def validate_row(row):
+    fields(row, "id provenance source unit original_id family case edition evidence strategy scope task "
+           "started_at finished_at available_at execution wall_ms timing label attempts retries abstentions",
+           "invalid requested-profile observation")
+    require(row["provenance"] in ("controlled", "observational") and is_hash(row["source"])
+            and identifier(row["unit"]) and isinstance(row["original_id"], str)
+            and all(identifier(part) for part in row["original_id"].split("/"))
+            and is_hash(row["evidence"]) and row["id"] == identity(row), "invalid observation provenance")
+    require(all(row[k] is None or is_hash(row[k]) for k in ("family", "case", "edition")), "invalid case identity")
+    require(row["provenance"] != "controlled" or all(row[k] for k in ("family", "case", "edition", "strategy")),
+            "controlled rows require case family, case edition and strategy")
+    require(row["strategy"] is None or identifier(row["strategy"]) is not None, "invalid strategy")
+    scope = row["scope"]
+    fields(scope, " ".join(SCOPES), "invalid request scope")
+    require(is_hash(scope["implementation"], COMMIT)
+            and all(is_hash(scope[k]) for k in ("registry", "protocol", "environment"))
+            and all(identifier(scope[k]) for k in ("workspace", "permission", "topology"))
+            and scope["auth"] in ("subscription", "api-key"), "invalid request scope")
+    fields(row["task"], "type size difficulty", "invalid task dimensions")
+    require(all(v is None or identifier(v) is not None for v in row["task"].values()), "invalid task dimension")
+    start, end, available = (row[k] for k in ("started_at", "finished_at", "available_at"))
+    require(all(number(t) for t in (start, available)) and start <= available
+            and (end is None or number(end) and start <= end <= available)
+            and row["execution"] in STATES, "invalid observation chronology or state")
+    require(row["timing"] in ("measured", "censored", "unknown")
+            and (row["wall_ms"] is None or count(row["wall_ms"]) is not None)
+            and (row["timing"] != "measured" or end is not None and row["wall_ms"] is not None),
+            "invalid wall timing")
+    require(all(row[k] is None or count(row[k]) is not None for k in ("retries", "abstentions")),
+            "invalid retry or abstention count")
+    if row["label"] is not None:
+        validate_label(row["label"], row["id"], start, end)
+    require(isinstance(row["attempts"], list), "attempts must be an array")
+    for a in row["attempts"]:
+        validate_attempt(a)
+    require(len({a["id"] for a in row["attempts"]}) == len(row["attempts"]), "duplicate request attempt")
+    return row
+
+
+def artifact(rows):
+    by_id, source_units = {}, {}
+    for row in rows:
+        validate_row(row)
+        original = (row["provenance"], row["source"], row["original_id"])
+        require(source_units.setdefault(original, row["id"]) == row["id"], "duplicate source run identity")
+        old = by_id.get(row["id"])
+        if old is not None:
+            # The same immutable observation can acquire one independent verdict.
+            keys = set(row) - {"label", "available_at"}
+            require(all(old[k] == row[k] for k in keys), "conflicting duplicate observation")
+            require(old["label"] is None or row["label"] is None or old["label"] == row["label"],
+                    "contradictory independent labels")
+            row = {**old, "label": old["label"] or row["label"],
+                   "available_at": min(old["available_at"], row["available_at"])}
+        by_id[row["id"]] = row
+    data = {"kind": KIND, "rows": sorted(by_id.values(), key=lambda r: r["id"])}
+    return {**data, "sha256": digest(data)}
+
+
+def load(path):
+    doc = read(path)
+    fields(doc, "kind rows sha256", "invalid requested-profile artifact")
+    require(doc["kind"] == KIND and isinstance(doc["rows"], list) and artifact(doc["rows"]) == doc,
+            "requested-profile artifact digest or rows are invalid")
+    return doc
+
+
+def save(path, data):
+    payload = canonical(data) + b"\n"
+    with NamedTemporaryFile(dir=path.parent, prefix=".orch-requested-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                require(read(path) == data, "destination already contains different evidence")
+        finally:
+            temporary.unlink()
+
+
+def attempt(source, process, usage, *, id_, evidence, envelope=None, accepted=None):
+    status = source["status"]
+    started, wall = process.get("started"), process.get("wall_ms")
+    timing = ("censored" if status in ("timeout", "stalled", "cancelled", "running") else
+              "measured" if started is True and wall is not None else "unknown")
+    require(not any(mapping(source.get("provider_observed")).values()), "provider identity is outside this contract")
+    return {
+        "id": str(id_), "backend": "codex", "role": source["role"],
+        "requested": profile(source.get("requested")),
+        "confirmed": profile(source.get("locally_confirmed")) if evidence == "request_verified" else None,
+        "cli_version": source.get("cli_version"), "status": status, "started": started, "wall_ms": wall,
+        "timing": timing, "usage": ({"status": usage.get("status"), **{k: usage.get(k) for k in USAGE}}
+                                    if usage else None),
+        "cost_usd": source.get("api_equivalent_usd"), "envelope_error": envelope,
+        "accepted": accepted, "reviewer_score": source.get("reviewer_score"),
+        "reason": source.get("retry_reason"), "context_changes": source.get("context_changes", []),
+    }
+
+
+def execution(status, abstentions, attempts, *, success, cli_exit=None):
+    if status == "cancelled" or cli_exit == 130:
+        return "cancelled"
+    reasons = [a["reason"] or "" for a in attempts] + [status]
+    if any("authentication" in r  or "subscription_login" in r for r in reasons):
+        return "authentication_failure"
+    if abstentions:
+        return "admission_abstention"
+    if cli_exit not in (None, 0) or any(r.startswith(("codex_", "live_context_changed")) for r in reasons):
+        return "infrastructure_failure"
+    if status in success:
+        return "completed"
+    return "task_failure" if status == "failed" else "unknown"
+
+
+def pilot_verdict(acceptance):
+    if acceptance is None:
+        return None
+    status, passed = acceptance["status"], acceptance["passed"]
+    known = {"passed": ("functional_pass", True, True, 0),
+             "tests_failed": ("functional_failure", False, True, 1),
+             "deliverable_integrity_failed": ("integrity_failure", False, False, None)}
+    if status not in known:
+        require(status in ("inconclusive", "checker_unavailable") and passed is None, "contradictory acceptance")
+        return "unknown"
+    verdict, expected, integrity, exit_code = known[status]
+    require(passed is expected and acceptance["integrity"] is integrity
+            and acceptance["exit_code"] == exit_code, "contradictory acceptance verdict")
+    tests = acceptance["tests"]
+    require(isinstance(tests, dict) and (status != "passed" or tests and all(v == "ok" for v in tests.values()))
+            and (status != "tests_failed" or any(v in ("FAIL", "ERROR") for v in tests.values()))
+            and (status != "deliverable_integrity_failed" or not tests), "contradictory independent test results")
+    return verdict
+
+
+def ingest_pilot(doc, plan, snapshot, available):
+    """Adapt the Phase 7A controlled report without creating historical Store rows."""
+    plan_digest = digest_document(plan)
+    require(doc["evidence_kind"] == "controlled_phase7a_pilot" and doc["plan_sha256"] == plan_digest
+            and doc["order_seed"] == plan["order_seed"] and snapshot.content_hash == plan["registry_hash"],
+            "controlled report, frozen plan and Registry do not match")
+    schedule = plan["scheduled_order"]
+    require(isinstance(doc["cells"], list) and len(schedule) == len(doc["cells"]),
+            "controlled report must retain every scheduled cell")
+    protocols = {k: plan[k] for k in ("protocol", "rules", "rules_planner", "rules_reviewer", "arms",
+                                       "input_envelope_tokens", "output_envelope_tokens", "timeout_seconds",
+                                       "stall_timeout_seconds", "acceptance_sha256")}
+    listed = {(m["model_id"], effort) for m in snapshot.as_dict()["models"]
+              if m["provider"] == "openai" and m.get("published", {}).get("codex_cli_listed")
+              for effort in m["published"].get("codex_cli_efforts") or ()}
+    rows = []
+    require(len({tuple(s) for s in schedule}) == len(schedule), "duplicate pilot assignment")
+    for index, (cell, scheduled) in enumerate(zip(doc["cells"], schedule), 1):
+        task, arm = scheduled
+        require([cell["task"], cell["arm"]] == [task, arm] and cell["position"] == index,
+                "controlled cell does not match its scheduled position")
+        require(cell["task_spec_sha256"] == plan["goal_hashes"][task]
+                and cell["initial_commit"] == plan["seed_commit"]
+                and cell["implementation_commit"] == plan["implementation_commit"]
+                and cell["acceptance_sha256"] == plan["acceptance_sha256"]
+                and cell["registry_hash"] == snapshot.content_hash, "controlled cell scope differs from plan")
+        attempts = [attempt(a, mapping(a.get("process")), a.get("usage"), id_=a.get("id", i),
+                            evidence=a.get("evidence_level"), envelope=a.get("planning_envelope_error_tokens"))
+                    for i, a in enumerate(cell.get("attempts", []), 1)]
+        for a in attempts:
+            req, role = a["requested"], a["role"]
+            possible = plan["arms"][arm] if role == "worker" else [] if arm == "D" else [plan[f"rules_{role}"]]
+            require(req is not None and (req["model"], req["effort"]) in listed
+                    and f"codex:{req['model']}:{req['effort']}" in possible
+                    and (not a["confirmed"] or a["cli_version"] == plan["expected_codex_cli_version"]),
+                    "controlled request differs from frozen profiles")
+        require(sum(a["started"] is True for a in attempts) == cell["invocations"],
+                "controlled invocation count does not match attempts")
+        totals = cell.get("tokens", {})
+        if totals.get("complete"):
+            launched = [a for a in attempts if a["started"]]
+            require(all(a["usage"] is not None and a["usage"]["status"] == "complete" for a in launched)
+                    and all(totals[k] == sum(a["usage"][u] for a in launched) for k, u in (
+                        ("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_tokens")))
+                    and totals["total"] == totals["input"] + totals["output"], "controlled usage totals disagree")
+        if cell.get("cost_complete"):
+            costs = [money(a["cost_usd"]) for a in attempts if a["started"]]
+            require(None not in costs and sum(costs) == money(cell["api_equivalent_usd"]),
+                    "controlled cost total disagrees")
+        if cell["status"] == "unstarted":
+            require(not attempts and not cell.get("acceptance"), "unstarted cell has execution evidence")
+            continue
+        spec = cell["task_spec_sha256"]
+        started = cell.get("started_at", cell.get("started"))
+        wall = cell.get("wall_ms")
+        require(number(started), "started cell needs an evidence timestamp")
+        require(wall is None or count(wall) is not None, "invalid controlled wall duration")
+        finished = started + wall / 1000 if wall is not None else None
+        ev = cell.get("acceptance")
+        verdict = pilot_verdict(ev)
+        patch = mapping(cell.get("diff")).get("patch_sha256")
+        label = None if verdict is None else {
+            "verdict": verdict, "protocol": plan["acceptance_sha256"],
+            "artifact": digest([patch, cell.get("diff")]), "evidence": digest(ev),
+            "observed_at": finished + ev.get("wall_ms", 0) / 1000, "available_at": available,
+            "functional_tests": None if verdict == "unknown" else verdict != "integrity_failure",
+            "integrity": ev["integrity"],
+        }
+        require(cell["topology"] == ("solo" if arm == "D" else "fanout"), "controlled topology differs from plan")
+        for key, expected in (("authentication", plan["auth"]), ("workspace", plan["workspace"]),
+                              ("permission_profile", plan["permission_profile"])):
+            require(cell.get(key) in (expected, None) and (not attempts or cell.get(key) == expected),
+                    "controlled invocation scope differs from plan")
+        tags = cell.get("tasks") or []
+        row = {
+            "provenance": "controlled", "source": plan_digest, "unit": str(index),
+            "original_id": cell.get("run_identity") or f"position-{index}",
+            "family": digest(cell["case_family"]), "case": spec,
+            "edition": digest([spec, plan["seed_commit"]]), "evidence": digest(cell), "strategy": arm,
+            "scope": {"implementation": plan["implementation_commit"], "registry": snapshot.content_hash,
+                      "protocol": digest(protocols), "environment": digest([plan_digest, plan["codex_binary_sha256"]]),
+                      "workspace": plan["workspace"], "permission": plan["permission_profile"],
+                      "topology": cell["topology"], "auth": plan["auth"]},
+            "task": {k: tags[0].get(k) if len(tags) == 1 else None for k in ("type", "size", "difficulty")},
+            "started_at": started, "finished_at": finished, "available_at": available,
+            "execution": execution(cell["status"], cell.get("abstentions"), attempts, success=("ok", "done"),
+                                   cli_exit=cell.get("cli_exit")),
+            "wall_ms": wall, "timing": ("censored" if cell.get("cancelled") else
+                                       "measured" if wall is not None else "unknown"),
+            "label": label, "attempts": attempts, "abstentions": cell.get("abstentions"),
+            "retries": ((cell["worker_retries"] + cell["planner_retries"])
+                        if cell.get("worker_retries") is not None and cell.get("planner_retries") is not None else None),
+        }
+        row["id"] = identity(row)
+        if label is not None:
+            label["observation"] = row["id"]
+        rows.append(row)
+    return artifact(rows)
+
+
+def digest_document(plan):
+    # The Phase 7A manifest was sealed as sorted, indented JSON with a newline.
+    payload = (json.dumps(plan, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def capture(store, run_id, source, implementation, environment, available):
+    """Read one real run with its pinned Registry and Codex request facts."""
+    from .store import SCHEMA_VERSION
+
+    require(store.schema_version() == SCHEMA_VERSION, "capture requires the current Store schema")
+    store.conn.execute("BEGIN")
+    try:
+        run = store.run(run_id)
+        require(run is not None and run["finished_at"] is not None, "capture requires a finalized run")
+        cfg = mapping(json.loads(run["config_json"] or "{}"))
+        require(run["bench_id"] is None, "controlled observations require the benchmark adapter")
+        require(cfg.get("router") == "rules" and cfg.get("codex_auth") in ("subscription", "api-key"),
+                "capture requires a Codex Rules run")
+        require(run["orch_commit"] in (None, implementation), "run implementation differs from supplied identity")
+        snapshot = store.conn.execute("SELECT content_hash,payload_json FROM model_registry_snapshots WHERE id=?",
+                                      (run["registry_snapshot_id"],)).fetchone()
+        require(snapshot is not None, "run has no pinned Registry")
+        require(registry.parse(json.loads(snapshot["payload_json"])).content_hash == snapshot["content_hash"],
+                "invalid pinned Registry")
+        tasks = store.tasks(run_id)
+        accepted = {row["accepted_attempt_id"] for row in tasks if row["accepted_attempt_id"] is not None}
+        attempts = []
+        for row in store.attempts(run_id):
+            require(row["backend"] == "codex", "mixed backends require a separate evidence scope")
+            facts = mapping(mapping(json.loads(row["result_json"] or "{}")).get(KEY))
+            request = mapping(facts.get("codex_request"))
+            usage = mapping(facts.get("usage"))
+            envelope = None
+            if usage.get("status") == "complete" and all(
+                    count(cfg.get(f"codex_{k}_tokens")) is not None for k in ("input", "output")):
+                envelope = {k: usage[f"{k}_tokens"] - cfg[f"codex_{k}_tokens"] for k in ("input", "output")}
+            attempts.append(attempt({**request, "role": row["role"], "status": row["status"],
+                                     "requested": {"model": row["model"], "effort": row["effort"]},
+                                     "cli_version": mapping(facts.get("context")).get("cli_version_probe"),
+                                     "retry_reason": identifier(row["retry_reason"]),
+                                     "reviewer_score": row["reviewer_score"]},
+                                    mapping(facts.get("process")), usage, id_=row["id"],
+                                    evidence=request.get("evidence_level"), envelope=envelope,
+                                    accepted=(row["id"] in accepted) if row["role"] == "worker" else None))
+        abstentions = len(store.routing_abstentions(run_id))
+    finally:
+        store.conn.rollback()
+    protocol = digest({"prompts": run["prompts_hash"], "prior": run["predictions"], "run_configuration": {
+        k: v for k, v in cfg.items()
+        if k not in ("cwd", "db_path", "registry_path", "bench_id") and not k.startswith("_")
+    }})
+    row = {
+        "provenance": "observational", "source": source, "unit": str(run_id), "original_id": str(run_id),
+        "family": None, "case": None, "edition": None, "strategy": None,
+        "scope": {"implementation": implementation, "registry": snapshot["content_hash"], "protocol": protocol,
+                  "environment": environment, "workspace": run["workspace"], "permission": run["permission_profile"],
+                  "topology": run["topology"] or cfg.get("topology"), "auth": cfg["codex_auth"]},
+        "task": {k: tasks[0][k] if len(tasks) == 1 else None for k in ("type", "size", "difficulty")},
+        "started_at": run["created_at"], "finished_at": run["finished_at"], "available_at": available,
+        "execution": execution(run["status"], abstentions, attempts, success=("done",)),
+        "wall_ms": round((run["finished_at"] - run["created_at"]) * 1000),
+        "timing": "censored" if run["status"] == "cancelled" else "measured", "label": None, "attempts": attempts,
+        "retries": sum(max(0, task["attempts"] - 1) for task in tasks)
+        + max(0, sum(a["role"] == "planner" for a in attempts) - 1),
+        "abstentions": abstentions,
+    }
+    return artifact([{**row, "id": identity(row), "evidence": digest({k: v for k, v in row.items() if k != "available_at"})}])
+
+
+def attach(doc, observation, label):
+    rows = doc["rows"]
+    require(any(r["id"] == observation for r in rows), "independent label does not reference an observation")
+    for row in rows:
+        if row["id"] == observation:
+            require(row["label"] is None or row["label"] == label, "contradictory independent labels")
+    return artifact([{**r, "label": label} if r["id"] == observation else r for r in rows])

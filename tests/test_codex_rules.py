@@ -207,10 +207,19 @@ async def test_subscription_resolves_account_and_dispatches(rules, store, saved_
     assert supervisor.phase == "done", list(supervisor.logs)
     assert {call["auth"] for call in calls(binary)} == {"subscription"}
     assert all(attempt["cost_usd"] is None for attempt in store.attempts(run_id))
+    from orch import requested_evidence
+
+    captured = requested_evidence.capture(store, run_id, "a" * 64,
+                                          store.run(run_id)["orch_commit"] or "b" * 40, "c" * 64, time.time())
+    row, = captured["rows"]
+    assert row["provenance"] == "observational" and row["label"] is None
+    assert all(a["confirmed"] == a["requested"] for a in row["attempts"])
+    assert any(a["accepted"] for a in row["attempts"] if a["role"] == "worker")
+    assert "private-" not in json.dumps(captured)
     invocation = supervisor._rules_codex
     saved_login.write_text("replaced")
     check = attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())
-    assert check["status"] == "codex_invocation_context_changed"
+    assert check == {"status": "codex_invocation_context_changed", "context_changes": ["credential_state"]}
 
 
 @pytest.mark.parametrize("mode,workspace,user,reason", [
@@ -259,8 +268,10 @@ async def test_changed_subscription_binding_invalidates_receipt(rules, saved_log
     scenario(binary, account=response)
     capability = codex_capability.inspect(cfg)
     invocation = codex_rules.Invocation(capability, codex_account.resolve(cfg, capability, "subscription"))
-    assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == (
-        "attestation_account_changed")
+    check = attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())
+    assert check["status"] == "attestation_account_changed"
+    assert check["context_changes"] == ["account_or_workspace_binding"]
+    assert "new-binding" not in json.dumps(check)
 
 
 async def test_price_only_refresh_reprices_without_reverification(rules):
@@ -383,6 +394,7 @@ async def test_subscription_change_after_claim_blocks_before_subprocess(rules, s
     worker, = [row for row in store.attempts(run_id) if row["role"] == "worker"]
     decision = store.routing_decision(worker["routing_decision_id"])
     assert decision["dispatch_failure"] == "live_context_changed"
+    assert decision["actual"]["codex_request"]["context_changes"] == ["credential_state"]
     assert decision["reservation"]["state"] == "released"
     assert supervisor.unknown_cost_attempts == 0
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
@@ -408,6 +420,7 @@ async def test_subscription_change_during_worker_leaves_spend_uncertain(rules, s
     worker, = [row for row in store.attempts(run_id) if row["role"] == "worker"]
     decision = store.routing_decision(worker["routing_decision_id"])
     assert decision["dispatch_failure"] == "codex_invocation_context_changed"
+    assert decision["actual"]["codex_request"]["context_changes"] == ["credential_state"]
     assert decision["actual"]["codex_request"]["locally_confirmed"] is None
     assert decision["reservation"]["api_equivalent_usd"] is None
     assert decision["reservation"]["state"] == "released_cost_unknown"
