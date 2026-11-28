@@ -35,7 +35,7 @@ def labels(row, as_of):
 
 
 def compatible_profile(row, role="worker"):
-    attempts = [a for a in row["attempts"] if a["role"] == role]
+    attempts = [a for a in row["attempts"] if a["role"] == role and a["started"] is not False]
     if row["unresolved_invocations"] or not attempts or any(a["confirmed"] is None for a in attempts):
         return None
     a = attempts[0]

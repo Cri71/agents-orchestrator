@@ -24,6 +24,7 @@ STATES = {"completed", "task_failure", "infrastructure_failure", "authentication
 ROLES = {"planner", "worker", "reviewer"}
 USAGE = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
 SCOPES = ("implementation", "registry", "protocol", "environment", "workspace", "permission", "topology", "auth")
+INTERRUPTED_PROCESS_STATES = {"timeout", "stalled", "cancelled", "running"}
 CONTEXT_CODES = {"account_or_workspace_binding", "credential_state", "executable_identity",
                  "cli_version", "invocation_configuration", "permission_scope",
                  "workspace_scope", "sandbox_launcher", "registry_facts", "managed_configuration"}
@@ -87,7 +88,8 @@ def validate_label(label, row):
 
 
 def validate_attempt(a):
-    fields(a, "id backend role requested confirmed cli_version status started wall_ms timing usage cost_usd "
+    fields(a, "id backend role requested confirmed cli_version status invocation_status process_status started "
+           "wall_ms timing usage cost_usd "
            "envelope_error accepted reviewer_score reason context_changes", "invalid attempt fields")
     require(identifier(a["id"]) is not None and a["backend"] == "codex" and a["role"] in ROLES,
             "invalid request attempt identity")
@@ -97,13 +99,17 @@ def validate_attempt(a):
     profile(a["requested"])
     profile(a["confirmed"])
     require(a["started"] is None or type(a["started"]) is bool, "invalid process state")
+    require(all(a[k] is None or identifier(a[k]) for k in ("invocation_status", "process_status")),
+            "invalid invocation outcome")
+    require(a["invocation_status"] != "ok" or a["started"] is True and a["process_status"] == "ok",
+            "successful invocation lacks successful subprocess evidence")
     require(a["confirmed"] is None or (
-        a["confirmed"] == a["requested"] and a["status"] == "ok" and a["started"] is True and a["cli_version"]),
-        "contradictory locally confirmed request")
+        a["confirmed"] == a["requested"] and a["invocation_status"] == "ok" and a["cli_version"]
+        and not a["context_changes"] and not context_failure(a["reason"])), "contradictory locally confirmed request")
     require(a["timing"] in ("measured", "censored", "unknown")
             and (a["wall_ms"] is None or count(a["wall_ms"]) is not None)
             and (a["timing"] != "measured" or a["wall_ms"] is not None and a["started"] is True
-                 and a["status"] not in ("timeout", "stalled", "cancelled", "running")), "invalid attempt timing")
+                 and (a["process_status"] or a["status"]) not in INTERRUPTED_PROCESS_STATES), "invalid attempt timing")
     if a["usage"] is not None:
         u = a["usage"]
         fields(u, "status " + " ".join(USAGE), "invalid usage fields")
@@ -111,7 +117,8 @@ def validate_attempt(a):
                 and all(u[k] is None or count(u[k]) is not None for k in USAGE), "invalid token usage")
         if u["status"] == "complete":
             i, o, c, w, r = (u[k] for k in USAGE)
-            require(a["started"] is True and None not in (i, o, c) and c + (w or 0) <= i and (r or 0) <= o,
+            require(a["started"] is True and a["process_status"] == "ok" and None not in (i, o, c)
+                    and c + (w or 0) <= i and (r or 0) <= o,
                     "contradictory token usage")
     require(a["cost_usd"] is None or (money(a["cost_usd"]) is not None and a["confirmed"] is not None
                                       and a["usage"] is not None and a["usage"]["status"] == "complete"),
@@ -218,19 +225,22 @@ def save(path, data):
             temporary.unlink()
 
 
-def attempt(source, process, usage, *, id_, evidence, envelope=None, accepted=None):
+def attempt(source, process, usage, *, id_, evidence, invocation_status, envelope=None, accepted=None):
     status = source["status"]
-    started, wall = process.get("started"), process.get("wall_ms")
-    timing = ("censored" if status in ("timeout", "stalled", "cancelled", "running") else
+    started, wall, subprocess_status = (process.get(k) for k in ("started", "wall_ms", "status"))
+    timing = ("censored" if (subprocess_status or status) in INTERRUPTED_PROCESS_STATES else
               "measured" if started is True and wall is not None else "unknown")
     provider = source.get("provider_observed")
     require(provider is None or isinstance(provider, dict) and set(provider) <= {"model", "version", "effort"}
             and all(v is None for v in provider.values()), "provider identity is outside this contract")
+    confirmed = profile(source.get("locally_confirmed"))
+    require(confirmed is None or evidence == "request_verified", "local confirmation lacks request evidence")
     return {
         "id": str(id_), "backend": "codex", "role": source["role"],
         "requested": profile(source.get("requested")),
-        "confirmed": profile(source.get("locally_confirmed")) if evidence == "request_verified" else None,
+        "confirmed": confirmed,
         "cli_version": source.get("cli_version"), "status": status, "started": started, "wall_ms": wall,
+        "invocation_status": invocation_status, "process_status": subprocess_status,
         "timing": timing, "usage": ({"status": usage.get("status"), **{k: usage.get(k) for k in USAGE}}
                                     if usage else None),
         "cost_usd": source.get("api_equivalent_usd"), "envelope_error": envelope,
@@ -239,19 +249,49 @@ def attempt(source, process, usage, *, id_, evidence, envelope=None, accepted=No
     }
 
 
-def execution(status, abstentions, attempts, *, success, cli_exit=None):
+def context_failure(reason):
+    return (reason or "").startswith(("codex_", "live_context_changed"))
+
+
+def terminal_success(a):
+    return a["status"] == "ok" and a["confirmed"] is not None and a["reason"] is None
+
+
+def execution(status, abstentions, terminal_attempts, *, success, completed, cli_exit=None):
+    reasons = [status]
+    for a in terminal_attempts:
+        reasons.extend((a["status"], a["reason"] or ""))
     if status == "cancelled" or cli_exit == 130:
         return "cancelled"
-    reasons = [a["reason"] or "" for a in attempts] + [status]
     if any("authentication" in r or "subscription_login" in r for r in reasons):
         return "authentication_failure"
     if abstentions:
         return "admission_abstention"
-    if cli_exit not in (None, 0) or any(r.startswith(("codex_", "live_context_changed")) for r in reasons):
+    if cli_exit not in (None, 0) or any(context_failure(r) or r == "required_review_failed" for r in reasons):
+        return "infrastructure_failure"
+    if "cancelled" in reasons:
+        return "cancelled"
+    if any(a["role"] == "reviewer" and not terminal_success(a) for a in terminal_attempts):
         return "infrastructure_failure"
     if status in success:
-        return "completed"
+        return "completed" if completed and all(terminal_success(a) for a in terminal_attempts) else (
+            "infrastructure_failure")
     return "task_failure" if status == "failed" else "unknown"
+
+
+def controlled_execution(cell, arm, attempts):
+    # Phase 7A records a single Worker task. Its legacy export retained
+    # final attempt and subprocess states, without acceptance links.
+    terminal = {a["role"]: a for a in attempts}
+    workers = cell.get("tasks") or []
+    reviewer = mapping(cell.get("review"))
+    complete = (cell["launch_attempts"] == cell["invocations"] and "worker" in terminal and (arm == "D" or (
+        len(workers) == 1 and workers[0]["status"] == "done" and "reviewer" in terminal
+        and reviewer.get("mandatory_failure") is not True)))
+    return execution("cancelled" if cell.get("cancelled") else cell["status"],
+                     cell.get("abstentions"), [a for role, a in terminal.items()
+                                              if role != "planner" or "worker" not in terminal],
+                     success=("ok", "done"), completed=complete, cli_exit=cell.get("cli_exit"))
 
 
 def pilot_verdict(acceptance):
@@ -303,7 +343,10 @@ def ingest_pilot(doc, plan, snapshot, available):
                 and cell["acceptance_sha256"] == plan["acceptance_sha256"]
                 and cell["registry_hash"] == snapshot.content_hash, "controlled cell scope differs from plan")
         attempts = [attempt(a, mapping(a.get("process")), a.get("usage"), id_=a.get("id", i),
-                            evidence=a.get("evidence_level"), envelope=a.get("planning_envelope_error_tokens"))
+                            evidence=a.get("evidence_level"), envelope=a.get("planning_envelope_error_tokens"),
+                            # The legacy export can establish an unchanged successful attempt.
+                            # A later failed check requires a separately recorded invocation outcome.
+                            invocation_status=a.get("invocation_status", "ok" if a["status"] == "ok" else None))
                     for i, a in enumerate(cell.get("attempts", []), 1)]
         for a in attempts:
             req, role = a["requested"], a["role"]
@@ -360,6 +403,7 @@ def ingest_pilot(doc, plan, snapshot, available):
             require(cell.get(key) in (expected, None) and (not attempts or cell.get(key) == expected),
                     "controlled invocation scope differs from plan")
         tags = cell.get("tasks") or []
+        outcome = controlled_execution(cell, arm, attempts)
         row = {
             "provenance": "controlled", "source": plan_digest, "unit": str(index),
             "original_id": cell.get("run_identity") or f"position-{index}",
@@ -371,9 +415,8 @@ def ingest_pilot(doc, plan, snapshot, available):
                       "topology": cell["topology"], "auth": plan["auth"]},
             "task": {k: tags[0].get(k) if len(tags) == 1 else None for k in ("type", "size", "difficulty")},
             "started_at": started, "finished_at": finished, "available_at": cell_available,
-            "execution": execution(cell["status"], cell.get("abstentions"), attempts, success=("ok", "done"),
-                                   cli_exit=cell.get("cli_exit")),
-            "wall_ms": wall, "timing": ("censored" if cell.get("cancelled") else
+            "execution": outcome,
+            "wall_ms": wall, "timing": ("censored" if outcome == "cancelled" else
                                        "measured" if wall is not None else "unknown"),
             "label": label, "artifact": delivered, "evaluator": plan["acceptance_sha256"] if delivered else None,
             "attempts": attempts, "unresolved_invocations": launches - started_calls,
@@ -415,7 +458,7 @@ def capture(store, run_id, source, implementation, environment, available, *, de
                 "invalid pinned Registry")
         tasks = store.tasks(run_id)
         accepted = {row["accepted_attempt_id"] for row in tasks if row["accepted_attempt_id"] is not None}
-        attempts = []
+        attempts, workers, special = [], {}, {}
         for row in store.attempts(run_id):
             require(row["backend"] == "codex", "mixed backends require a separate evidence scope")
             facts = mapping(mapping(json.loads(row["result_json"] or "{}")).get(KEY))
@@ -429,21 +472,40 @@ def capture(store, run_id, source, implementation, environment, available, *, de
             if usage.get("status") == "complete" and all(
                     count(cfg.get(f"codex_{k}_tokens")) is not None for k in ("input", "output")):
                 envelope = {k: usage[f"{k}_tokens"] - cfg[f"codex_{k}_tokens"] for k in ("input", "output")}
-            attempts.append(attempt({**request, "role": row["role"], "status": row["status"],
+            normalized = attempt({**request, "role": row["role"], "status": row["status"],
                                      "requested": requested,
                                      "cli_version": mapping(facts.get("context")).get("cli_version_probe"),
                                      "retry_reason": identifier(row["retry_reason"]),
                                      "reviewer_score": row["reviewer_score"]},
                                     mapping(facts.get("process")), usage, id_=row["id"],
                                     evidence=request.get("evidence_level"), envelope=envelope,
-                                    accepted=(row["id"] in accepted) if row["role"] == "worker" else None))
+                                    invocation_status=request.get("status"),
+                                    accepted=(row["id"] in accepted) if row["role"] == "worker" else None)
+            attempts.append(normalized)
+            if row["role"] == "worker":
+                workers[row["task_id"]] = normalized
+            else:
+                special[row["role"]] = normalized
         abstentions = len(store.routing_abstentions(run_id))
     finally:
         store.conn.rollback()
+    # Store attempts are in ID order. Only the latest attempt of each
+    # task can explain unresolved execution failure.
+    terminal = list(workers.values())
+    if "reviewer" in special:
+        terminal.append(special["reviewer"])
+    elif not terminal and "planner" in special:
+        terminal.append(special["planner"])
+    completed = (cfg.get("_execution_boundary_complete") is True and bool(tasks)
+                 and not run["budget_stop"] and workers.keys() == {t["id"] for t in tasks}
+                 and all(t["status"] == "done" and workers[t["id"]]["id"] == str(t["accepted_attempt_id"])
+                         for t in tasks)
+                 and (not cfg.get("review") or ("reviewer" in special and cfg.get("_review_finished_at") is not None)))
     protocol = digest({"prompts": run["prompts_hash"], "prior": run["predictions"], "run_configuration": {
         k: v for k, v in cfg.items()
         if k not in ("cwd", "db_path", "registry_path", "bench_id") and not k.startswith("_")
     }})
+    outcome = execution(run["status"], abstentions, terminal, success=("done",), completed=completed)
     row = {
         "provenance": "observational", "source": source, "unit": str(run_id), "original_id": str(run_id),
         "family": None, "case": None, "edition": None, "strategy": None,
@@ -452,9 +514,9 @@ def capture(store, run_id, source, implementation, environment, available, *, de
                   "topology": run["topology"] or cfg.get("topology"), "auth": cfg["codex_auth"]},
         "task": {k: tasks[0][k] if len(tasks) == 1 else None for k in ("type", "size", "difficulty")},
         "started_at": run["created_at"], "finished_at": run["finished_at"], "available_at": available,
-        "execution": execution(run["status"], abstentions, attempts, success=("done",)),
+        "execution": outcome,
         "wall_ms": round((run["finished_at"] - run["created_at"]) * 1000),
-        "timing": "censored" if run["status"] == "cancelled" else "measured", "label": None, "attempts": attempts,
+        "timing": "censored" if outcome == "cancelled" else "measured", "label": None, "attempts": attempts,
         "retries": sum(max(0, task["attempts"] - 1) for task in tasks)
         + max(0, sum(a["role"] == "planner" for a in attempts) - 1),
         "abstentions": abstentions, "unresolved_invocations": 0, "artifact": deliverable, "evaluator": evaluator,

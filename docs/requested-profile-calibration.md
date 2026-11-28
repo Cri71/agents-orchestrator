@@ -42,13 +42,21 @@ claims. Observations contain:
 | Provenance | Controlled or observational, stable source namespace, source-native unit and original run ID, digest of original evidence |
 | Controlled case | Family and case fingerprints, frozen seed and case edition, assigned strategy |
 | Comparable scope | Implementation, full Registry digest, protocol and environment hashes, topology, permission profile, workspace mode and authentication mode |
-| Attempts | Role, backend, requested and locally confirmed configuration, CLI version, process state, token coverage, API-equivalent cost, envelope delta, internal acceptance and reviewer score when available |
+| Attempts | Role, backend, requested and locally confirmed configuration, CLI version, subprocess and audited invocation outcomes, final attempt outcome, token coverage, API-equivalent cost, envelope delta, internal acceptance and reviewer score when available |
 | Time and state | Start, finish, evidence availability, measured or censored duration, retry and abstention counts, execution outcome |
 | Independent label | Addressed observation ID, evaluator protocol hash, evaluated artifact fingerprint, evidence hash, observation and evidence-availability timestamps, functional test and integrity states, verdict |
 
 Execution state may be completed, task failure, infrastructure failure,
 authentication failure, admission abstention, cancelled, or unknown. It is
-separate from the independent verdict. Independent verdicts distinguish
+separate from the independent verdict. Codex persists its subprocess outcome
+and audited request outcome before per-attempt checks. A failed required
+check can change the final attempt outcome while preserving the successful
+request confirmation, measurements and estimate. A recovered run uses the
+latest Worker attempt for each task and its accepted-attempt link, with the
+required Reviewer and recorded execution boundary. Historical failures
+retain their attempt diagnostics and resources. Cancellation, an unresolved
+terminal error, a missing required review, or contradictory completion
+evidence prevent operational success. Independent verdicts distinguish
 functional pass, functional failure, integrity failure and unknown. An
 integrity failure with no functional test run gives an unknown functional
 label and a failed delivery label. An independently passing output can

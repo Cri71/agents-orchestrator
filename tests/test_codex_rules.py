@@ -133,8 +133,14 @@ async def test_failed_evidence_preserves_budget_and_review(rules, store, mode, r
     await enroll(cfg, snapshot, A, B)
     scenario(binary, mode=mode, tasks=1)
     supervisor = Supervisor(cfg, store)
-    await supervisor.run("fixture plan request")
+    run_id = await supervisor.run("fixture plan request")
     assert supervisor.phase == "failed", list(supervisor.logs)
+    if mode == "review-failure":
+        failed, = capture_request(store, run_id)["rows"]
+        assert failed["execution"] == "infrastructure_failure"
+        store.update_run(run_id, status="done")
+        stale, = capture_request(store, run_id)["rows"]
+        assert stale["execution"] == "infrastructure_failure"
     logs = " ".join(supervisor.logs)
     assert reason in logs and "private-fixture-error" not in logs
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
@@ -172,6 +178,8 @@ async def test_cancellation_reconciles_slot_and_claim(rules, store):
         with pytest.raises(asyncio.CancelledError):
             await execution
     assert supervisor.phase == "cancelled"
+    cancelled, = capture_request(store, supervisor.run_id)["rows"]
+    assert cancelled["execution"] == "cancelled" and cancelled["timing"] == "censored"
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
 
 
@@ -425,6 +433,9 @@ async def test_subscription_change_during_worker_leaves_spend_uncertain(rules, s
     assert decision["reservation"]["api_equivalent_usd"] is None
     assert decision["reservation"]["state"] == "released_cost_unknown"
     assert supervisor.unknown_cost_attempts == 1
+    store.update_run(run_id, status="done")
+    stale, = capture_request(store, run_id)["rows"]
+    assert stale["execution"] == "infrastructure_failure"
 
 
 @pytest.mark.parametrize("required", [A, B])
@@ -624,3 +635,135 @@ async def test_legacy_shared_receipt_keeps_its_method_and_claims(rules):
     assert check["receipt"] == legacy
     assert legacy["method"] == codex_rules.LEGACY_METHOD
     assert "edit" not in legacy["verified_request"]["provenance"]
+
+
+def capture_request(store, run_id):
+    from orch import requested_evidence
+
+    run = store.run(run_id)
+    return requested_evidence.capture(store, run_id, "a" * 64, run["orch_commit"] or "b" * 40, "c" * 64,
+                                      time.time(), deliverable="d" * 64, evaluator="e" * 64)
+
+
+async def test_requested_evidence_keeps_failed_check_and_its_invocation(rules, store, tmp_path):
+    from orch import requested_calibration, requested_evidence
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    cfg = replace(cfg, checks=["false"], require_checks=True)
+    run_id = await Supervisor(cfg, store).run("fixture plan request")
+    row, = capture_request(store, run_id)["rows"]
+    worker, = [a for a in row["attempts"] if a["role"] == "worker"]
+    assert row["execution"] == "task_failure"
+    assert worker["status"] == worker["reason"] == "check_failed"
+    assert worker["invocation_status"] == worker["process_status"] == "ok"
+    assert worker["confirmed"] == worker["requested"]
+    assert worker["usage"]["status"] == "complete" and worker["usage"]["input_tokens"] == 25
+    assert worker["timing"] == "measured" and worker["wall_ms"] is not None
+    assert worker["cost_usd"] > 0 and worker["accepted"] is False
+    assert requested_calibration.labels(row, time.time()) == (None, None, False)
+    artifact = requested_evidence.artifact([row, row])
+    path = tmp_path / "failed-check.json"
+    requested_evidence.save(path, artifact)
+    assert requested_evidence.load(path)["rows"] == [row]
+
+    for altered in (
+        {**worker, "invocation_status": None}, {**worker, "invocation_status": "failed"},
+        {**worker, "process_status": "failed"}, {**worker, "started": False},
+        {**worker, "confirmed": {**worker["confirmed"], "model": "other"}},
+        {**worker, "confirmed": {**worker["confirmed"], "effort": "xhigh"}},
+    ):
+        with pytest.raises(ValueError):
+            requested_evidence.validate_attempt(altered)
+
+    exact = evidence.report(store, observations=True, _calibration=True)
+    observed_worker, = [a for a in exact["observations"] if a.dimensions["role"] == "worker"]
+    assert observed_worker.dimensions["observed_model"] is None
+    assert "missing_observed_model" in observed_worker.reasons
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+async def test_requested_evidence_uses_terminal_worker_after_dispatch_retry(rules, store, monkeypatch, retry_succeeds):
+    from orch import requested_calibration, requested_evidence
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    original = codex_rules.Backend.command
+    workers = 0
+
+    def dispatch(backend, prompt, profile, read_only=False):
+        nonlocal workers
+        if "Your task (t" in prompt:
+            workers += 1
+            if workers == 1 or not retry_succeeds:
+                # An infrastructure failure before dispatch does not incur unknown spend.
+                raise RoutingUnavailable("codex_execution_failed")
+        return original(backend, prompt, profile, read_only)
+
+    monkeypatch.setattr(codex_rules.Backend, "command", dispatch)
+    run_id = await Supervisor(replace(cfg, max_attempts=2), store).run("fixture plan request")
+    artifact = capture_request(store, run_id)
+    row, = artifact["rows"]
+    failed, last = [a for a in row["attempts"] if a["role"] == "worker"]
+    assert row["retries"] == 1
+    assert failed["reason"] == "live_context_changed" and failed["started"] is False
+    assert failed["confirmed"] is None and failed["invocation_status"] == "failed"
+
+    if not retry_succeeds:
+        assert last["reason"] == "live_context_changed"
+        assert row["execution"] == "infrastructure_failure"
+        assert requested_calibration.labels(row, time.time()) == (None, None, False)
+        return
+
+    assert store.run(run_id)["status"] == "done"
+    assert last["accepted"] is True and last["confirmed"] == last["requested"]
+    assert row["execution"] == "completed"
+    assert requested_calibration.compatible_profile(row) is not None
+    assert requested_calibration.labels(row, time.time()) == (None, None, None)
+    now = time.time()
+    label = {"observation": row["id"], "verdict": "functional_pass", "protocol": row["evaluator"],
+             "artifact": row["artifact"], "evidence": "f" * 64, "observed_at": now, "available_at": now,
+             "integrity": True, "functional_tests": True}
+    labelled = requested_evidence.attach(artifact, row["id"], label)
+    report = requested_calibration.report(labelled, cutoff=now + 1)
+    cohort, = [c for c in report["cohorts"] if c["key"]["group"] == "requested_profile"]
+    assert cohort["operational_success"]["positive"] == cohort["retries"]["positive"] == 1
+    assert cohort["execution_failures"]["positive"] == 0
+
+    # A stale accepted link must not hide the terminal attempt.
+    task, = store.tasks(run_id)
+    store.update_task(task["id"], accepted_attempt_id=int(failed["id"]))
+    contradictory, = capture_request(store, run_id)["rows"]
+    assert contradictory["execution"] == "infrastructure_failure"
+
+
+async def test_requested_evidence_prices_both_attempts_after_check_recovery(rules, store):
+    from decimal import Decimal
+
+    from orch import requested_calibration, requested_evidence
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    cfg = replace(cfg, max_attempts=2, checks=["test -e check-marker || { touch check-marker; exit 1; }"],
+                  require_checks=True)
+    run_id = await Supervisor(cfg, store).run("fixture plan request")
+    artifact = capture_request(store, run_id)
+    row, = artifact["rows"]
+    workers = [a for a in row["attempts"] if a["role"] == "worker"]
+    assert [a["status"] for a in workers] == ["check_failed", "ok"]
+    assert row["execution"] == "completed" and row["retries"] == 1
+    assert all(a["invocation_status"] == "ok" and a["cost_usd"] > 0 for a in workers)
+    now = time.time()
+    labelled = requested_evidence.attach(artifact, row["id"], {
+        "observation": row["id"], "verdict": "functional_pass", "protocol": row["evaluator"],
+        "artifact": row["artifact"], "evidence": "f" * 64, "observed_at": now, "available_at": now,
+        "integrity": True, "functional_tests": True})
+    report = requested_calibration.report(labelled, cutoff=now + 1)
+    cohort, = [c for c in report["cohorts"] if c["key"]["group"] == "requested_profile"]
+    spent = sum(Decimal(str(a["cost_usd"])) for a in row["attempts"])
+    assert Decimal(cohort["cost_per_verified_success"]["estimate"]) == spent
+    assert cohort["resources"]["input_tokens"]["p50"]["estimate"] == 100
+    assert cohort["operational_success"]["positive"] == cohort["retries"]["positive"] == 1

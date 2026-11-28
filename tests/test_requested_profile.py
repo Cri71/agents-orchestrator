@@ -19,6 +19,7 @@ def invocation(effort="low", *, confirmed=True, status="ok", complete=True):
     return {"id": "1", "backend": "codex", "role": "worker", "requested": profile,
             "confirmed": profile if confirmed else None, "cli_version": "0.172.0", "status": status,
             "started": True, "wall_ms": 50, "timing": "measured",
+            "process_status": "ok", "invocation_status": "ok" if confirmed else "failed",
             "usage": {"status": "complete" if complete else "partial", "input_tokens": 100,
                       "output_tokens": 10, "cache_read_tokens": 30, "cache_write_tokens": 4,
                       "reasoning_tokens": None},
@@ -207,7 +208,7 @@ def test_frozen_pilot_ingestion_preserves_direct_without_fabricated_store_attemp
             "attempts": [{"role": "worker", "status": "codex_invocation_context_changed",
                           "requested": {"model": model, "effort": "low"}, "locally_confirmed": None,
                           "cli_version": "0.172.0", "evidence_level": None,
-                          "process": {"started": True, "wall_ms": 9900}, "usage": invocation()["usage"]}]}
+                          "process": {"started": True, "status": "ok", "wall_ms": 9900}, "usage": invocation()["usage"]}]}
     doc = {"evidence_kind": "controlled_phase7a_pilot", "plan_sha256": evidence.digest_document(plan),
            "order_seed": plan["order_seed"], "cells": [cell]}
     original = evidence.ingest_pilot(doc, plan, snapshot, 1100)
@@ -307,7 +308,7 @@ def test_complete_failed_run_resources_and_missing_launches():
 
 @pytest.mark.parametrize("change", [
     lambda row: row["attempts"][0].update(started=False),
-    lambda row: row["attempts"][0].update(status="timeout", confirmed=None, cost_usd=None),
+    lambda row: row["attempts"][0].update(status="timeout", process_status="timeout", confirmed=None, cost_usd=None),
     lambda row: row["attempts"][0].update(provider_model="false-provider-claim"),
     lambda row: row["attempts"][0].update(context_changes=["Bearer private-header"]),
     lambda row: row["attempts"][0]["usage"].update(cache_read_tokens=101),
