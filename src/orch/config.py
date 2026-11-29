@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .cold_start import ColdStartPolicy
+    from .topology_advisor import TopologyPolicy
 
 from .modes import DEFAULT_MODE, MODES
 from .profiles import BACKENDS, AgentProfile
@@ -122,6 +123,9 @@ class Config:
     adaptive_policy: str | None = None
     adaptive_fallback: str = "abstain"
     cold_start: ColdStartPolicy | None = None
+    topology_advice: TopologyPolicy | None = None
+    topology_explicit: bool = False
+    agents_explicit: bool = False
 
     @property
     def adaptive_shadow(self) -> bool:

@@ -66,7 +66,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
     p.add_argument("--no-review", action="store_true", help="skip the final review pass")
     p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
-    p.add_argument("--topology", choices=TOPOLOGIES, default="fanout",
+    p.add_argument("--topology-advice", metavar="default|FILE", help="record advisory topology observations")
+    p.add_argument("--topology", choices=TOPOLOGIES,
                    help="fanout: the planner splits the goal across agents (default). solo: one "
                         "agent, the first profile, does the whole goal. auto: plan, then merge "
                         "coupled tasks and fall back to solo when splitting would not pay")
@@ -318,6 +319,9 @@ def build_parser() -> argparse.ArgumentParser:
     from .cold_start_cli import add_arguments as add_cold_start_arguments
 
     add_cold_start_arguments(routing_commands.add_parser("cold-start", help="replay experimental task-aware advice"))
+    from .topology_cli import add_arguments as add_topology_arguments
+
+    add_topology_arguments(routing_commands.add_parser("topology", help="inspect read-only topology advice"))
     routing_show.add_argument("decision_id", type=int)
     routing_show.add_argument("--json", action="store_true", help="print decision JSON (default)")
     for name, help_text in (("validate", "screen calibration and optionally reproduce it from a snapshot"),
@@ -720,6 +724,14 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
                 cold_start = load_policy(args.cold_start)
             except (OSError, ValueError, TypeError, RecursionError):
                 raise ValueError("invalid cold-start policy configuration") from None
+        advisor = None
+        if args.topology_advice:
+            from .topology_cli import load_policy
+
+            try:
+                advisor = load_policy(args.topology_advice)
+            except (OSError, ValueError, TypeError, RecursionError):
+                raise ValueError("invalid topology advice configuration") from None
         if args.strict_billing:
             raise ValueError("billing_bound_unsupported: current CLIs cannot guarantee a strict billing cap")
         profiles = [p for spec in args.agent for p in parse_spec(spec)]
@@ -742,7 +754,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             permissions=args.permissions,
             allowed_tools=args.allow_tool,
             db_path=_db_path(store),
-            topology=args.topology,
+            topology=args.topology or "fanout",
+            topology_advice=advisor,
+            topology_explicit=args.topology is not None,
+            agents_explicit=args.agents is not None,
             checks=args.check,
             workspace=args.workspace,
             keep_worktrees=args.keep_worktrees,
@@ -833,6 +848,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "topology":
+        from .topology_cli import run
+
+        return run(args)
     if args.routing_cmd == "cold-start":
         from .cold_start_cli import run
 

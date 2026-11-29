@@ -14,29 +14,35 @@ def project(source, reviewed_digest, bindings, record, task, baseline):
     if not is_hash(reviewed_digest):
         return HistoricalProjection("review_required")
     try:
-        frozen = source.snapshot()
-        require(type(frozen) is CalibrationSnapshot, "invalid calibration snapshot")
-        return _ReviewedArtifact(frozen, reviewed_digest, bindings).lookup(record, task, baseline)
+        data, review = reviewed_source(source, reviewed_digest)
+        return _ReviewedArtifact(data, review, reviewed_digest, bindings).lookup(record, task, baseline)
     except Exception:  # noqa: BLE001
         # A failed optional source supplies no measurements or provider detail.
         return HistoricalProjection("invalid_or_unreviewed_snapshot")
 
 
-class _ReviewedArtifact:
-    def __init__(self, frozen, reviewed_digest, bindings):
-        data, cutoff, until = deepcopy(frozen.artifact), frozen.cutoff, frozen.until
-        fields(data, "kind rows sha256", "invalid requested-profile artifact")
-        require(isinstance(data["rows"], list) and artifact(data["rows"]) == data,
-                "invalid requested-profile artifact or digest")
-        require(number(until), "projection requires a closed holdout")
+def reviewed_source(source, reviewed_digest):
+    """Validate the existing portable evidence and recompute its digest-bound report."""
+    frozen = source.snapshot()
+    require(type(frozen) is CalibrationSnapshot, "invalid calibration snapshot")
+    data, cutoff, until = deepcopy(frozen.artifact), frozen.cutoff, frozen.until
+    fields(data, "kind rows sha256", "invalid requested-profile artifact")
+    require(isinstance(data["rows"], list) and artifact(data["rows"]) == data,
+            "invalid requested-profile artifact or digest")
+    require(number(until), "projection requires a closed holdout")
+    result = report(data, cutoff=cutoff, until=until)
+    require(digest(result) == reviewed_digest, "reviewed requested-profile report digest is required")
+    return data, result
 
+
+class _ReviewedArtifact:
+    def __init__(self, data, report_data, reviewed_digest, bindings):
+        cutoff, until = report_data["cutoff"], report_data["holdout_end"]
         fields(bindings, "implementation protocol environment evaluator", "invalid routing calibration bindings")
         require(is_hash(bindings["implementation"], COMMIT)
                 and all(is_hash(bindings[key]) for key in ("protocol", "environment", "evaluator")),
                 "invalid routing calibration binding identity")
-        report_data = report(data, cutoff=cutoff, until=until)
-        self.reference = digest(report_data)
-        require(self.reference == reviewed_digest, "reviewed requested-profile report digest is required")
+        self.reference = reviewed_digest
         self.until = until
         self.review = {k: report_data[k] for k in ("cutoff", "holdout_end", "evidence_sha256",
                                                   "freshness_seconds", "policy")}
