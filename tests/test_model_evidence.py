@@ -82,7 +82,7 @@ async def test_supervisor_persists_evidence_without_replacing_worker_output(cfg,
     assert json.loads(worker["result_json"])["summary"] == "did t1"
     result = report(store, EvidenceFilters(run_id=run, role="worker"), observations=True)
     obs = result["observations"][0]
-    assert result["schema_version"] == 4
+    assert result["schema_version"] == 5
     assert obs["requested_and_observed"]["observed_model"] is None
     assert obs["requested_and_observed"]["cli_version"] == "9.8.7"
     assert obs["usage"]["status"] == "complete"
@@ -246,7 +246,7 @@ def test_legacy_schema_v4_values_are_not_backfilled_and_cli_is_read_only(tmp_pat
     with sqlite3.connect(db) as conn:
         conn.execute("PRAGMA user_version=3")
     assert main(argv) == 2
-    assert "requires schema 4; found 3" in capsys.readouterr().err
+    assert "requires schema 4 or 5; found 3" in capsys.readouterr().err
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (3,)
 

@@ -41,7 +41,7 @@ from .evidence import EvidenceFilters, calibration_evidence
 from .execution_facts import identifier, money
 from .profiles import AgentProfile
 from .router import apply_adaptive, recommend, replay_ranking
-from .store import SCHEMA_VERSION
+from .store import EXECUTION_SCHEMA_VERSIONS
 
 
 def source_check(artifact, store) -> tuple[dict, list]:
@@ -214,8 +214,8 @@ def _recommendations(record, frozen, meta, protocol, fixed, fallback):
 
 def evaluate(store, path: Path, registry, *, protocol: str, until: float, fixed: AgentProfile,
              data_kind: str, fallback: str = "abstain", source=None) -> dict:
-    if store.schema_version() != SCHEMA_VERSION:
-        raise ValueError(f"routing evaluation requires Schema v{SCHEMA_VERSION}")
+    if store.schema_version() not in EXECUTION_SCHEMA_VERSIONS:
+        raise ValueError("routing evaluation requires Schema v4 or v5")
     artifact = load(path, max_bytes=MAX_ARTIFACT_BYTES)
     frozen = _freeze_validated(artifact, registry)
     meta = metadata(frozen)

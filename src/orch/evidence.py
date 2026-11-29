@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from .evidence_cost import CostSummary, cost_evidence
 from .execution_facts import TOKEN_KEYS, VERSION, count, identifier, mapping
-from .store import SCHEMA_VERSION
+from .store import EXECUTION_SCHEMA_VERSIONS
 
 if TYPE_CHECKING:
     from .store import Store
@@ -733,8 +733,8 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
         conn.execute("BEGIN")
     try:
         version = store.schema_version()
-        if version != SCHEMA_VERSION:
-            raise ValueError(f"execution evidence requires schema {SCHEMA_VERSION}; found {version}")
+        if version not in EXECUTION_SCHEMA_VERSIONS:
+            raise ValueError(f"execution evidence requires schema {EXECUTION_SCHEMA_VERSIONS[0]} or {EXECUTION_SCHEMA_VERSIONS[-1]}; found {version}")
         data = store.evidence_rows(params, calibration=_calibration, include_run_ids=_include_run_ids)
     finally:
         if own_transaction:
@@ -823,7 +823,8 @@ def report(store: Store, filters: EvidenceFilters = EvidenceFilters(), *, level:
                 groups[dimensions].append(obs)
             matched.append(obs)
     if _calibration:
-        return {"schema_version": version, "runs": runs_by_id,
+        # The calibration envelope versions the unchanged execution projection.
+        return {"schema_version": EXECUTION_SCHEMA_VERSIONS[0], "runs": runs_by_id,
                 "observations": matched, "predictions": frozen_predictions,
                 **({"run_dimensions": run_dimensions} if _include_run_ids else {}),
                 **({"verification_events": verification_events} if _selected_runs is not None else {}),

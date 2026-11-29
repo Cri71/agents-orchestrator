@@ -208,8 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
     models = sub.add_parser("models", help="inspect model registry and execution evidence")
     model_commands = models.add_subparsers(dest="models_cmd", required=True)
     from .evidence_cli import options as evidence_options
+    from .evidence_db_cli import options as evidence_db_options
 
     evidence_options(model_commands.add_parser("archive", help="collect and reconcile portable evidence"))
+    evidence_db_options(model_commands.add_parser("evidence-db", help="inspect and import persistent evidence offline"))
     listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
     listing.add_argument("--registry", type=Path, help="registry JSON (default: active or bundled snapshot)")
     listing.add_argument("--json", action="store_true", help="print the complete snapshot as JSON")
@@ -270,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (("calibrate", "estimate model performance before a historical cutoff"),
                             ("backtest", "evaluate frozen estimates on a later holdout")):
         analysis = model_commands.add_parser(name, help=help_text)
-        analysis.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="read-only Schema v4 file")
+        analysis.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="read-only Schema v4 or v5 file")
         analysis.add_argument("--cutoff", required=True, metavar="YYYY-MM-DD")
         analysis.add_argument("--since", metavar="YYYY-MM-DD", help="inclusive training start")
         if name == "backtest":
@@ -338,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
         offline.add_argument("--source-db", type=Path, help="explicit archived calibration source")
         if name == "evaluate":
             offline.add_argument("--db", type=Path, default=argparse.SUPPRESS,
-                                 help="explicit Schema v4 evaluation database (read-only)")
+                                 help="explicit Schema v4 or v5 evaluation database (read-only)")
             offline.add_argument("--adaptive-protocol", required=True)
             offline.add_argument("--fixed", required=True, metavar="BACKEND:MODEL:EFFORT")
             offline.add_argument("--until", required=True, metavar="YYYY-MM-DD")
@@ -430,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # a database from a newer orch can still be read, not written
         store = Store(args.db or default_db_path(),
-                      read_only_if_newer=args.cmd in READ_ONLY_COMMANDS)
+                      read_only_if_newer=args.cmd in READ_ONLY_COMMANDS, migrate_evidence=False)
     except SchemaTooNew as e:
         print(f"orch: {e}", file=sys.stderr)
         return 2
@@ -468,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     if args.models_cmd == "archive":
         from .evidence_cli import run
+
+        return run(args)
+    if args.models_cmd == "evidence-db":
+        from .evidence_db_cli import run
 
         return run(args)
     if args.models_cmd == "requested-profile":
@@ -612,7 +618,7 @@ def cmd_model_evidence(args: argparse.Namespace) -> int:
 
     try:
         if args.db is None:
-            raise ValueError("--db is required and must point to an existing schema-v4 database")
+            raise ValueError("--db is required and must point to an existing Schema v4 or v5 database")
         if args.observations and not args.json:
             raise ValueError("--observations requires --json")
         filters = EvidenceFilters(**{f.name: getattr(args, f.name) for f in fields(EvidenceFilters)})
@@ -685,7 +691,7 @@ def cmd_calibration(args: argparse.Namespace) -> int:
             artifact = load(args.path)
         else:
             if args.db is None:
-                raise ValueError("--db is required and must point to an existing schema-v4 database")
+                raise ValueError("--db is required and must point to an existing Schema v4 or v5 database")
             filters = EvidenceFilters(backend=args.backend, model=args.model, task_type=args.task_type,
                                       role=args.role, since=epoch(args.since) if args.since else None)
             policy = Policy(**{f.name: value for f in fields(Policy)

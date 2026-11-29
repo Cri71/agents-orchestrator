@@ -201,12 +201,15 @@ def artifact(rows):
     return {**data, "sha256": digest(data)}
 
 
-def load(path):
-    doc = read(path)
+def validate_artifact(doc):
     fields(doc, "kind rows sha256", "invalid requested-profile artifact")
     require(doc["kind"] == KIND and isinstance(doc["rows"], list) and artifact(doc["rows"]) == doc,
             "requested-profile artifact digest or rows are invalid")
     return doc
+
+
+def load(path):
+    return validate_artifact(read(path))
 
 
 def save(path, data):
@@ -439,9 +442,9 @@ def digest_document(plan):
 
 def capture(store, run_id, source, implementation, environment, available, *, deliverable=None, evaluator=None):
     """Read one real run with its pinned Registry and Codex request facts."""
-    from .store import SCHEMA_VERSION
+    from .store import EXECUTION_SCHEMA_VERSIONS
 
-    require(store.schema_version() == SCHEMA_VERSION, "capture requires the current Store schema")
+    require(store.schema_version() in EXECUTION_SCHEMA_VERSIONS, "capture requires the current Store schema")
     owns_snapshot = not store.conn.in_transaction
     if owns_snapshot:
         store.conn.execute("BEGIN")

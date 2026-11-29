@@ -1,0 +1,332 @@
+"""Offline ingestion and inspection of persistent Phase 7E evidence."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from itertools import chain, groupby
+from pathlib import Path
+
+from . import evidence_collection as collection
+from . import requested_evidence as requested
+from .calibration import canonical, digest
+from .evidence_archive import Archive
+from .store import SCHEMA_VERSION, Store, connect_existing
+
+FILTERS = ("id", "source", "local_run_id", "provenance", "backend", "model", "effort", "task_category",
+           "topology", "outcome")
+
+
+class ImportProblem(ValueError):
+    def __init__(self, status, reason, identity=None):
+        super().__init__(reason)
+        self.status = status
+        self.identity = identity
+
+
+def require_schema(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    requested.require(version == SCHEMA_VERSION, f"persistent evidence requires Schema v{SCHEMA_VERSION}; found {version}")
+    return version
+
+
+def archive_records(archive):
+    names = archive.names()
+    pending_labels = {name for name in names if name.startswith("label-")}
+    for doc in collection.observations(archive, names=names):
+        yield doc, archive.manifest["sha256"]
+        name = f"label-{doc['id']}.json"
+        if not doc["checkpoint"] and name in pending_labels:
+            pending_labels.remove(name)
+            label = archive.read(name)
+            collection.validate_label(doc, label)
+            yield label, archive.manifest["sha256"]
+    if pending_labels:
+        raise ImportProblem("missing_observation", "archive contains a label without its finalized observation")
+
+
+def records(path):
+    if path.is_dir():
+        with Archive(path) as archive:
+            yield from archive_records(archive)
+        return
+    doc = requested.read(path)
+    kind = doc.get("kind")
+    if kind in (collection.KIND, collection.LABEL):
+        yield doc, None
+    elif kind == requested.KIND:
+        for row in requested.validate_artifact(doc)["rows"]:
+            if row["provenance"] != "controlled":
+                raise ImportProblem("unsupported", "standalone requested-profile rows need a controlled source binding")
+            observation = collection.controlled_document(row)
+            yield observation, doc["sha256"]
+            if row["label"] is not None:
+                result = {k: v for k, v in row["label"].items() if k != "observation"}
+                yield collection.label_document(observation, result), doc["sha256"]
+    else:
+        raise ImportProblem("unsupported", "unsupported evidence artifact kind or version")
+
+
+def _load_observation(row):
+    doc = collection.validate(json.loads(row["payload_json"]))
+    if (doc["id"], doc["sha256"], doc["source"], doc["uid"], doc["provenance"], doc["available_at"]) != (
+            row["id"], row["sha256"], row["source"], row["uid"], row["provenance"], row["available_at"]):
+        raise ValueError("stored observation identity mismatch")
+    return doc
+
+
+def _load_label(row, doc):
+    label = collection.validate_label(doc, json.loads(row["payload_json"]))
+    if (label["sha256"], label["result"]["verdict"], label["result"]["available_at"]) != (
+            row["sha256"], row["verdict"], row["available_at"]):
+        raise ValueError("stored acceptance identity mismatch")
+    return label
+
+
+def _one(values):
+    values = set(values)
+    return values.pop() if len(values) == 1 else None
+
+
+def _dimensions(doc):
+    record, row = doc["record"], doc["requested"]
+    base = row or record
+    profiles = [({**a["requested"], "backend": a["backend"]} if row and a["requested"] else
+                 {} if row else a["requested"]) for a in base["attempts"] if a["role"] == "worker"]
+    category = row["task"]["type"] if row else _one(t["features"]["category"] for t in record["tasks"])
+    return (*(_one(p.get(k) for p in profiles) for k in ("backend", "model", "effort")), category,
+            row["scope"]["topology"] if row else record["topology"], row["execution"] if row else record["status"])
+
+
+def _native_link(store, doc):
+    record = doc["record"]
+    if store is None or record is None:
+        return None
+    run_id = record["run_id"]
+    run = store.run(run_id)
+    if run is None:
+        return None
+    cfg = json.loads(run["config_json"] or "{}")
+    marker = cfg.get("_evidence_collection")
+    if not isinstance(marker, dict) or marker.get("source") != doc["source"]:
+        return None
+    # A restored clone can reuse a numeric run ID for a different execution.
+    if marker.get("uid") != doc["uid"]:
+        return None
+    projected = collection.project_run(store, run_id, doc["source"], doc["provenance"], doc["available_at"])
+    if projected is None or not collection._same_observation(doc, projected):
+        raise ImportProblem("conflicting", "native marker matches but execution facts differ", doc["id"])
+    return run_id
+
+
+def _insert_observation(conn, doc, origin, received, native):
+    id_ = doc["id"]
+    old = conn.execute("SELECT * FROM evidence_observations WHERE id=?", (id_,)).fetchone()
+    if old is not None:
+        if _load_observation(old) != doc or old["sha256"] != doc["sha256"]:
+            raise ImportProblem("conflicting", "observation identity already has different sealed content", id_)
+        if native is not None and old["local_run_id"] != native:
+            raise ImportProblem("conflicting", "observation was imported with a different local binding", id_)
+        return False
+
+    source_unit = (doc["requested"]["original_id"] if doc["provenance"] == "controlled"
+                   else collection._source_run(doc["record"], doc["uid"]))
+    try:
+        conn.execute("""INSERT INTO evidence_observations (
+            id, source, uid, provenance, source_unit, local_run_id, sha256, available_at, received_at,
+            origin_sha256, backend, model, effort, task_category, topology, outcome, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (id_, doc["source"], doc["uid"], doc["provenance"], source_unit, native, doc["sha256"],
+                      doc["available_at"], received, origin, *_dimensions(doc), canonical(doc).decode()))
+    except sqlite3.IntegrityError as exc:
+        if str(exc).startswith("UNIQUE constraint failed"):
+            raise ImportProblem("conflicting", "source unit or local run already bound", id_) from exc
+        raise
+    return True
+
+
+def _compatible_label(left, right):
+    a, b = left["result"], right["result"]
+    return a["artifact"] == b["artifact"] and (
+        left["provenance"] != right["provenance"]
+        or all(a[key] == b[key] for key in ("verdict", "integrity", "functional_tests"))
+    )
+
+
+def _insert_label(conn, label, origin, received):
+    id_ = label.get("observation")
+    requested.require(requested.is_hash(id_), "invalid acceptance observation identity")
+    row = conn.execute("SELECT * FROM evidence_observations WHERE id=?", (id_,)).fetchone()
+    if row is None:
+        raise ImportProblem("missing_observation", "label references an unavailable finalized observation", id_)
+    doc = _load_observation(row)
+    collection.validate_label(doc, label)
+    result = label["result"]
+    for old in conn.execute("SELECT * FROM evidence_acceptance WHERE observation_id=?", (id_,)):
+        previous = _load_label(old, doc)
+        if previous["sha256"] == label["sha256"]:
+            return False
+        if not _compatible_label(previous, label):
+            raise ImportProblem("conflicting", "incompatible acceptance evaluation for observation", id_)
+    conn.execute("""INSERT INTO evidence_acceptance (
+        observation_id, sha256, verdict, available_at, received_at, origin_sha256, payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                 (id_, label["sha256"], result["verdict"], result["available_at"], received, origin,
+                  canonical(label).decode()))
+    return True
+
+
+def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=False):
+    """Validate and apply a whole input atomically, or preview on a private SQLite copy."""
+    result = {"status": "validated" if dry_run else "committed", "dry_run": dry_run,
+              "database": str(path.resolve()), "input": str(source.resolve()), "schema_version": None,
+              "observations": {"new": 0, "duplicate": 0}, "labels": {"new": 0, "duplicate": 0},
+              "provisional": 0, "sources": [], "problem": None}
+    received = time.time()
+    namespaces = set()
+    id_ = None
+    try:
+        connection = sqlite3.connect(":memory:") if dry_run else connect_existing(path, read_only=False)
+        with closing(connection) as conn, closing(Store(path, read_only=True)) as reader:
+            conn.row_factory = sqlite3.Row
+            if dry_run:
+                reader.conn.execute("BEGIN")
+                result["schema_version"] = reader.schema_version()
+                if result["schema_version"] != SCHEMA_VERSION:
+                    raise ImportProblem("unsupported", f"target must use Schema v{SCHEMA_VERSION}")
+                reader.conn.backup(conn)
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                result["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+                if result["schema_version"] != SCHEMA_VERSION:
+                    raise ImportProblem("unsupported", f"target must use Schema v{SCHEMA_VERSION}")
+                if link_native and not dry_run:
+                    reader.conn.execute("BEGIN")
+                try:
+                    for doc, origin in records(source):
+                        id_ = doc.get("id") or doc.get("observation")
+                        if doc["kind"] == collection.KIND:
+                            collection.validate(doc)
+                            namespaces.add(doc["source"])
+                            if doc["checkpoint"] or (doc["record"] or doc["requested"])["finished_at"] is None:
+                                result["provisional"] += 1
+                                continue
+                            native = _native_link(reader, doc) if link_native else None
+                            new = _insert_observation(conn, doc, origin, received, native)
+                            group = "observations"
+                        else:
+                            new = _insert_label(conn, doc, origin, received)
+                            namespace = conn.execute("SELECT source FROM evidence_observations WHERE id=?",
+                                                     (doc["observation"],)).fetchone()[0]
+                            namespaces.add(namespace)
+                            group = "labels"
+                        result[group]["new" if new else "duplicate"] += 1
+                finally:
+                    # A read transaction on a rollback-journal Store blocks the write commit.
+                    reader.conn.rollback()
+    except ImportProblem as exc:
+        result["problem"] = {"status": exc.status, "reason": str(exc), "identity": exc.identity}
+    except (ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError):
+        result["problem"] = {"status": "rejected", "reason": "evidence or database validation failed",
+                             "identity": id_ if requested.is_hash(id_) else None}
+    except (OSError, sqlite3.Error) as exc:
+        result["problem"] = {"status": "failed", "reason": type(exc).__name__, "identity": None}
+    result["sources"] = sorted(namespaces)
+    if result["problem"]:
+        result["status"] = "rolled_back"
+    result["committed"] = {group: result[group]["new"] if result["status"] == "committed" else 0
+                           for group in ("observations", "labels")}
+    return result
+
+
+def query(conn, *, filters=None, since=None, until=None, verdict=None, limit=100):
+    """Return bounded metadata in evidence-availability order, retaining SQL NULLs."""
+    require_schema(conn)
+    filters = filters or {}
+    requested.require(set(filters) <= set(FILTERS), "unsupported evidence filter")
+    requested.require(type(limit) is int and 1 <= limit <= 10_000, "limit must be between 1 and 10000")
+    requested.require(all(t is None or requested.number(t) for t in (since, until))
+                      and (since is None or until is None or since < until), "invalid availability window")
+    requested.require(verdict is None or verdict in collection.FORMAL | collection.MANUAL | {"unlabelled"},
+                      "unsupported acceptance filter")
+    conditions = [f"o.{k}=?" for k in filters]
+    params = list(filters.values())
+    for op, bound in ((">=", since), ("<", until)):
+        if bound is not None:
+            conditions.append(f"o.available_at {op} ?")
+            params.append(bound)
+    if verdict == "unlabelled":
+        conditions.append("NOT EXISTS (SELECT 1 FROM evidence_acceptance a WHERE a.observation_id=o.id)")
+    elif verdict is not None:
+        conditions.append("EXISTS (SELECT 1 FROM evidence_acceptance a WHERE a.observation_id=o.id AND a.verdict=?)")
+        params.append(verdict)
+    where = " AND ".join(conditions) or "1"
+    return [dict(row) for row in conn.execute(f"""SELECT
+        o.id, o.source, o.uid, o.provenance, o.local_run_id, o.sha256, o.available_at, o.received_at,
+        o.origin_sha256, o.backend, o.model, o.effort, o.task_category, o.topology, o.outcome,
+        (SELECT COUNT(*) FROM evidence_acceptance a WHERE a.observation_id=o.id) AS label_count
+        FROM evidence_observations o WHERE {where} ORDER BY o.available_at, o.id LIMIT ?""", (*params, limit))]
+
+
+def labels(conn, observation_id):
+    require_schema(conn)
+    row = conn.execute("SELECT * FROM evidence_observations WHERE id=?", (observation_id,)).fetchone()
+    requested.require(row is not None, "observation unavailable")
+    doc = _load_observation(row)
+    return [_load_label(r, doc) for r in conn.execute(
+        """SELECT * FROM evidence_acceptance WHERE observation_id=?
+           ORDER BY available_at, sha256""", (observation_id,))]
+
+
+def pairs(conn, *, as_of=None):
+    """Revalidate payloads before using them as report inputs."""
+    require_schema(conn)
+    rows = conn.execute("""SELECT o.*, a.payload_json AS label_json, a.sha256 AS label_sha256,
+        a.verdict, a.available_at AS label_available_at
+        FROM evidence_observations o LEFT JOIN evidence_acceptance a ON a.observation_id=o.id
+        ORDER BY o.id, a.available_at, a.sha256""")
+    for _, group in groupby(rows, lambda r: r["id"]):
+        first = next(group)
+        doc = _load_observation(first)
+        best, evaluations = None, {}
+        for row in chain((first,), group):
+            if row["label_json"] is None:
+                continue
+            label = _load_label({"payload_json": row["label_json"], "sha256": row["label_sha256"],
+                                 "verdict": row["verdict"], "available_at": row["label_available_at"]}, doc)
+            for previous in evaluations.values():
+                requested.require(_compatible_label(previous, label), "stored acceptance evaluations conflict")
+            evaluations.setdefault(label["provenance"], label)
+            if as_of is not None and label["result"]["available_at"] >= as_of:
+                continue
+            if best is None or best["provenance"] == "manual_operator" and (
+                    label["provenance"] == "independent_attestation"):
+                best = label
+        yield doc, best
+
+
+def parity(conn, archive, *, cutoff, until):
+    """Compare exact portable input and the existing quality/readiness reports."""
+    from .evidence_cli import readiness_report
+
+    archived = {doc["id"]: (doc, collection.accepted_label(archive, doc))
+                for doc in collection.observations(archive) if not doc["checkpoint"]}
+    stored = {doc["id"]: (doc, label) for doc, label in pairs(conn)}
+    left, right = collection.prepared(archive), collection.prepare_pairs(stored.values())
+    quality_left = collection.quality(archive, cutoff)
+    quality_right = collection.quality_pairs(stored.values(), cutoff)
+    # Checkpoints are deliberately outside finalized storage.
+    checkpoint_count = quality_left["totals"].pop("checkpoints", 0)
+    results = {
+        "sealed_observations_and_labels": canonical(archived) == canonical(stored),
+        "canonical_calibration_input": canonical(left) == canonical(right),
+        "quality": canonical(quality_left) == canonical(quality_right),
+        "readiness": canonical(readiness_report(left, cutoff, until)) == canonical(readiness_report(right, cutoff, until)),
+    }
+    return {"equal": all(results.values()), "comparisons": results, "archive_checkpoints_excluded": checkpoint_count,
+            "archive_count": len(archived), "database_count": len(stored), "archive_sha256": left["sha256"],
+            "database_sha256": right["sha256"], "quality_sha256": digest(quality_right),
+            "archive_only": sorted(archived.keys() - stored.keys()), "database_only": sorted(stored.keys() - archived.keys())}

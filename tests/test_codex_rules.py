@@ -805,9 +805,11 @@ async def test_disposable_rules_capture_has_requested_projection(rules, store, t
     (None, "done", "completed"),
     ("review-failure", "failed", "infrastructure_failure"),
 ])
-async def test_collection_equivalent_rules_dispatch_across_independent_stores(rules, tmp_path, mode, final, projected):
+async def test_collection_equivalent_rules_dispatch_across_independent_stores(rules, tmp_path, mode, final, projected,
+                                                                           monkeypatch):
     from contextlib import closing
 
+    from orch import store as store_module
     from orch.evidence_archive import Archive
     from orch.evidence_collection import observations, prepared
     from orch.store import Store
@@ -823,7 +825,13 @@ async def test_collection_equivalent_rules_dispatch_across_independent_stores(ru
     for n, archive_path in enumerate((None, path, path)):
         db = tmp_path / f"fresh-{n}.db"
         offset = len(calls(binary))
-        with closing(Store(db)) as store:
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, "SCHEMA_VERSION", 4)
+            Store(db).close()
+        if n == 2:
+            Store(db, existing_only=True).close()
+        with closing(Store(db, migrate_evidence=False)) as store:
+            assert store.schema_version() == (5 if n == 2 else 4)
             sup = Supervisor(replace(cfg, db_path=db, evidence_archive=archive_path), store)
             rid = await sup.run("same fixture plan request")
             assert rid == 1 and sup.phase == final

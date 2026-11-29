@@ -115,7 +115,7 @@ def test_existing_cli_execution_does_not_consult_registry(cfg, monkeypatch):
     assert code == 0
     store = Store(cfg.db_path)
     try:
-        assert store.schema_version() == SCHEMA_VERSION == 4
+        assert store.schema_version() == SCHEMA_VERSION == 5
         attempts = store.attempts(store.runs(1)[0]["id"])
         assert [(a["role"], a["backend"], a["model"], a["effort"]) for a in attempts] == [
             ("planner", "codex", "planner-test", "medium"),

@@ -14,8 +14,10 @@ from .calibration import digest
 from .evidence_archive import sealed, verify
 from .execution_facts import KEY, TOKEN_KEYS, count, identifier, mapping, money
 from .planner import DIFFICULTIES, SIZES, TASK_TYPES
-from .store import SCHEMA_VERSION
+from .store import EXECUTION_SCHEMA_VERSIONS
 
+# The v1 portable execution projection still uses the v4 execution fields.
+RECORD_SCHEMA = 4
 KIND = "orch_execution_observation_v1"
 LABEL = "orch_execution_acceptance_v1"
 FORMAL = requested.VERDICTS
@@ -170,7 +172,7 @@ def validate(doc):
     if doc["record"] is not None:
         record = doc["record"]
         requested.require(doc["provenance"] != "controlled" and _record_projection(record) == record
-                          and record["schema"] == SCHEMA_VERSION and record["run_id"] is not None
+                          and record["schema"] == RECORD_SCHEMA and record["run_id"] is not None
                           and record["started_at"] is not None and record["started_at"] <= doc["available_at"]
                           and (record["finished_at"] is None) == doc["checkpoint"]
                           and (doc["checkpoint"] or record["status"] in TERMINAL
@@ -299,81 +301,89 @@ def overlap(attempts):
     return peak
 
 
+def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
+    """Project a registered run inside the caller's consistent read snapshot."""
+    requested.require(store.schema_version() in EXECUTION_SCHEMA_VERSIONS, "unsupported Store schema")
+    run = store.run(run_id)
+    requested.require(run is not None, "unknown run")
+    cfg = mapping(json.loads(run["config_json"] or "{}"))
+    source = cfg.get("_evidence_collection")
+    requested.require(isinstance(source, dict) and source.get("source") == source_id
+                      and source.get("mode") == mode and requested.is_hash(source.get("uid")),
+                      "run not registered for this archive")
+    requested.require(run["bench_id"] is None, "controlled runs require their benchmark adapter")
+    checkpoint = run["finished_at"] is None
+    if checkpoint and not checkpoints:
+        return None
+    uid, mode, source_id = source["uid"], source["mode"], source["source"]
+    id_ = digest([mode, source_id, uid])
+    available = max(now, run["created_at"], run["finished_at"] or 0)
+    tasks = store.tasks(run_id)
+    ids = {t["key"]: t["id"] for t in tasks}
+    accepted = {t["accepted_attempt_id"] for t in tasks}
+    registry = store.conn.execute("SELECT content_hash FROM model_registry_snapshots WHERE id=?",
+                                  (run["registry_snapshot_id"],)).fetchone()
+    attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in store.attempts(run_id)]
+    topology = mapping(cfg.get("topology_advice"))
+    def stage(name):
+        entry = mapping(topology.get(name))
+        return _advice(entry.get("advice"), entry.get("sha256"))
+
+    # Keep no paths or commands. A hash of the compatibility inputs binds scope without exposing them.
+    protocol = digest([run["prompts_hash"], cfg.get("profiles"), cfg.get("planner"), cfg.get("reviewer"),
+                       cfg.get("checks"), cfg.get("resolved"), cfg.get("workspace"), cfg.get("topology")])
+    record = project({
+        **dict(run), "run_id": run_id, "schema": RECORD_SCHEMA, "started_at": run["created_at"],
+        "implementation": run["orch_commit"],
+        "registry": registry[0] if registry else None, "router": cfg.get("router", "off"),
+        "scheduler": cfg.get("scheduler"), "configured_topology": cfg.get("topology"),
+        "permission": run["permission_profile"], "auth": cfg.get("codex_auth"),
+        "protocol": protocol, "runtime": digest([run["cli_versions"], cfg.get("codex_auth"),
+                                                 run["workspace"], run["permission_profile"]]),
+        "worker_limit": cfg.get("agents"), "review": cfg.get("review"),
+        "required_checks": mapping(cfg.get("resolved")).get("require_checks"), "check_count": len(cfg.get("checks") or ()),
+        "budget_stopped": bool(run["budget_stop"]), "attempt_overlap": overlap(attempts),
+        "wall_ms": round((run["finished_at"] - run["created_at"]) * 1000) if not checkpoint else None,
+        "timing": "censored" if checkpoint or run["status"] == "cancelled" else "measured",
+        "pre_plan": stage("pre_plan"), "post_plan": stage("post_plan"),
+        "tasks": [{"id": t["id"], "dependencies": [ids.get(d) for d in json.loads(t["depends_on"] or "[]")],
+                   "status": t["status"], "retries": max(0, t["attempts"] - 1),
+                   "features": {**dict(t), "category": t["type"], "provenance": t["tags_source"],
+                                "files": len(paths) if (paths := json.loads(t["files"] or "[]")) else None}}
+                  for t in tasks],
+        "attempts": attempts,
+        "routing": [_routing(r) for r in store.conn.execute(
+            "SELECT id,task_id,role,decision_json FROM routing_decisions WHERE run_id=? ORDER BY sequence_no",
+            (run_id,))],
+        "checks": [{"attempt": c["attempt_id"], "wall_ms": c["wall_ms"], "kind": c["kind"],
+                    "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
+    }, RECORD)
+    converted = None
+    if (not checkpoint and mode == "observational" and record["implementation"]
+            and record["router"] == "rules" and record["auth"] and record["registry"]
+            and all(a["requested"]["backend"] == "codex" for a in record["attempts"])):
+        try:
+            row, = requested.capture(store, run_id, source_id, record["implementation"], record["runtime"],
+                                     available)["rows"]
+            normalized = {**row, "unit": uid, "original_id": _source_run(record, uid)}
+            converted = {**normalized, "id": requested.identity(normalized)}
+            # A portable row with unsupported or sensitive attribution stays out of calibration.
+            validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
+        except (ValueError, KeyError, TypeError, OverflowError):
+            converted = None
+    return validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
+
+
 def capture(store, run_id, archive, *, now=None, checkpoints=False):
-    requested.require(store.schema_version() == SCHEMA_VERSION, "unsupported Store schema")
-    now = time.time() if now is None else now
     store.conn.execute("BEGIN")
     try:
-        run = store.run(run_id)
-        requested.require(run is not None, "unknown run")
-        cfg = mapping(json.loads(run["config_json"] or "{}"))
-        source = cfg.get("_evidence_collection")
-        requested.require(isinstance(source, dict) and source.get("source") == archive.manifest["source"]
-                          and source.get("mode") == archive.manifest["mode"] and requested.is_hash(source.get("uid")),
-                          "run not registered for this archive")
-        requested.require(run["bench_id"] is None, "controlled runs require their benchmark adapter")
-        checkpoint = run["finished_at"] is None
-        if checkpoint and not checkpoints:
-            return "pending", None
-        uid, mode, source_id = source["uid"], source["mode"], source["source"]
-        id_ = digest([mode, source_id, uid])
-        available = max(now, run["created_at"], run["finished_at"] or 0)
-        tasks = store.tasks(run_id)
-        ids = {t["key"]: t["id"] for t in tasks}
-        accepted = {t["accepted_attempt_id"] for t in tasks}
-        registry = store.conn.execute("SELECT content_hash FROM model_registry_snapshots WHERE id=?",
-                                      (run["registry_snapshot_id"],)).fetchone()
-        attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in store.attempts(run_id)]
-        topology = mapping(cfg.get("topology_advice"))
-        def stage(name):
-            entry = mapping(topology.get(name))
-            return _advice(entry.get("advice"), entry.get("sha256"))
-
-        # Keep no paths or commands. A hash of the compatibility inputs binds scope without exposing them.
-        protocol = digest([run["prompts_hash"], cfg.get("profiles"), cfg.get("planner"), cfg.get("reviewer"),
-                           cfg.get("checks"), cfg.get("resolved"), cfg.get("workspace"), cfg.get("topology")])
-        record = project({
-            **dict(run), "run_id": run_id, "schema": SCHEMA_VERSION, "started_at": run["created_at"],
-            "implementation": run["orch_commit"],
-            "registry": registry[0] if registry else None, "router": cfg.get("router", "off"),
-            "scheduler": cfg.get("scheduler"), "configured_topology": cfg.get("topology"),
-            "permission": run["permission_profile"], "auth": cfg.get("codex_auth"),
-            "protocol": protocol, "runtime": digest([run["cli_versions"], cfg.get("codex_auth"),
-                                                     run["workspace"], run["permission_profile"]]),
-            "worker_limit": cfg.get("agents"), "review": cfg.get("review"),
-            "required_checks": mapping(cfg.get("resolved")).get("require_checks"), "check_count": len(cfg.get("checks") or ()),
-            "budget_stopped": bool(run["budget_stop"]), "attempt_overlap": overlap(attempts),
-            "wall_ms": round((run["finished_at"] - run["created_at"]) * 1000) if not checkpoint else None,
-            "timing": "censored" if checkpoint or run["status"] == "cancelled" else "measured",
-            "pre_plan": stage("pre_plan"), "post_plan": stage("post_plan"),
-            "tasks": [{"id": t["id"], "dependencies": [ids.get(d) for d in json.loads(t["depends_on"] or "[]")],
-                       "status": t["status"], "retries": max(0, t["attempts"] - 1),
-                       "features": {**dict(t), "category": t["type"], "provenance": t["tags_source"],
-                                    "files": len(paths) if (paths := json.loads(t["files"] or "[]")) else None}}
-                      for t in tasks],
-            "attempts": attempts,
-            "routing": [_routing(r) for r in store.conn.execute(
-                "SELECT id,task_id,role,decision_json FROM routing_decisions WHERE run_id=? ORDER BY sequence_no",
-                (run_id,))],
-            "checks": [{"attempt": c["attempt_id"], "wall_ms": c["wall_ms"], "kind": c["kind"],
-                        "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
-        }, RECORD)
-        converted = None
-        if (not checkpoint and mode == "observational" and record["implementation"]
-                and record["router"] == "rules" and record["auth"] and record["registry"]
-                and all(a["requested"]["backend"] == "codex" for a in record["attempts"])):
-            try:
-                row, = requested.capture(store, run_id, source_id, record["implementation"], record["runtime"],
-                                         available)["rows"]
-                normalized = {**row, "unit": uid, "original_id": _source_run(record, uid)}
-                converted = {**normalized, "id": requested.identity(normalized)}
-                # A portable row with unsupported or sensitive attribution stays out of calibration.
-                validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
-            except (ValueError, KeyError, TypeError, OverflowError):
-                converted = None
+        doc = project_run(store, run_id, archive.manifest["source"], archive.manifest["mode"],
+                          time.time() if now is None else now, checkpoints=checkpoints)
     finally:
         store.conn.rollback()
-    doc = validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
+    if doc is None:
+        return "pending", None
+    checkpoint, id_, record = (doc[k] for k in ("checkpoint", "id", "record"))
     if checkpoint:
         name = f"checkpoint-{id_}-{digest(record)}.json"
     else:
@@ -389,14 +399,16 @@ def _document(mode, source, uid, id_, available, checkpoint, record, requested_r
                    "requested": requested_row})
 
 
+def controlled_document(row):
+    requested.require(row["provenance"] == "controlled", "controlled import requires controlled observations")
+    return validate(_document("controlled", row["source"], row["unit"], row["id"], row["available_at"],
+                              False, None, {**row, "label": None}))
+
+
 def controlled(archive, artifact):
     requested.require(archive.manifest["mode"] == "observational", "synthetic archive cannot import controlled rows")
     with archive.import_lock():
-        docs = []
-        for row in artifact["rows"]:
-            requested.require(row["provenance"] == "controlled", "controlled import requires controlled observations")
-            docs.append(validate(_document("controlled", row["source"], row["unit"], row["id"], row["available_at"],
-                                           False, None, {**row, "label": None})))
+        docs = [controlled_document(row) for row in artifact["rows"]]
         requested.artifact([_row_with_label(d, accepted_label(archive, d))
                             for d in observations(archive) if d["provenance"] == "controlled"]
                            + artifact["rows"])
@@ -453,13 +465,17 @@ def attach(archive, id_, verdict, artifact, evaluator, proof, observed_at, avail
               "integrity": False if verdict == "integrity_failure" else True if integrity_confirmed else None}
     if imported is not None:
         result = {k: v for k, v in imported.items() if k != "observation"}
-    label = sealed({"kind": LABEL, "observation": id_, "original": doc["sha256"], "result": result,
-                    "provenance": "manual_operator" if verdict in MANUAL else "independent_attestation"})
-    validate_label(doc, label)
+    label = label_document(doc, result)
     archive.publish(f"label-{id_}.json", label, equivalent=lambda a, b: (
         {**a, "sha256": None, "result": {**a["result"], "available_at": 0}}
         == {**b, "sha256": None, "result": {**b["result"], "available_at": 0}}))
     return archive.read(f"label-{id_}.json")
+
+
+def label_document(doc, result):
+    label = sealed({"kind": LABEL, "observation": doc["id"], "original": doc["sha256"], "result": result,
+                    "provenance": "manual_operator" if result["verdict"] in MANUAL else "independent_attestation"})
+    return validate_label(doc, label)
 
 
 def validate_label(doc, label):
@@ -499,9 +515,9 @@ def accepted_label(archive, doc):
         return None
 
 
-def observations(archive):
+def observations(archive, *, names=None):
     controlled_units = {}
-    for name in archive.names():
+    for name in archive.names() if names is None else names:
         if name.startswith(("run-", "controlled-", "checkpoint-")):
             doc = validate(archive.read(name))
             if doc["checkpoint"]:
@@ -522,11 +538,21 @@ def observations(archive):
 
 def prepared(archive):
     requested.require(archive.manifest["mode"] != "synthetic", "synthetic evidence is not calibration input")
-    return requested.artifact(_row_with_label(doc, accepted_label(archive, doc))
-                              for doc in observations(archive) if doc["requested"])
+    return prepare_pairs((doc, accepted_label(archive, doc))
+                         for doc in observations(archive) if doc["requested"])
+
+
+def prepare_pairs(pairs):
+    return requested.artifact(_row_with_label(doc, label) for doc, label in pairs
+                              if doc["provenance"] != "synthetic" and doc["requested"] and not doc["checkpoint"])
 
 
 def quality(archive, as_of):
+    return quality_pairs(((doc, accepted_label(archive, doc) if not doc["checkpoint"] else None)
+                          for doc in observations(archive)), as_of)
+
+
+def quality_pairs(pairs, as_of):
     from .requested_calibration import _resources, compatible_profile
 
     dims = {k: Counter() for k in ("provenance", "source", "backend", "model", "effort", "task_category",
@@ -538,7 +564,7 @@ def quality(archive, as_of):
     resource_states = {k: Counter(dict.fromkeys(("complete", "partial", "missing"), 0))
                        for k in ("tokens", "api_equivalent_cost")}
     families, seen = set(), set()
-    for doc in observations(archive):
+    for doc, label in pairs:
         if doc["checkpoint"]:
             totals["checkpoints"] += 1
             continue
@@ -550,7 +576,6 @@ def quality(archive, as_of):
             continue
         seen.add(doc["id"])
         row, record = doc["requested"], doc["record"]
-        label = accepted_label(archive, doc)
         result = label["result"] if label and label["result"]["available_at"] < as_of else {}
         verdict = result.get("verdict")
         dims["provenance"][doc["provenance"]] += 1
