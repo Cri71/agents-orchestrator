@@ -767,3 +767,35 @@ async def test_requested_evidence_prices_both_attempts_after_check_recovery(rule
     assert Decimal(cohort["cost_per_verified_success"]["estimate"]) == spent
     assert cohort["resources"]["input_tokens"]["p50"]["estimate"] == 100
     assert cohort["operational_success"]["positive"] == cohort["retries"]["positive"] == 1
+
+
+async def test_disposable_rules_capture_has_requested_projection(rules, store, tmp_path):
+    # This disposable archive exercises the observational adapter with fake subprocesses.
+    # It is never merged with archived or operational evidence.
+    from orch.evidence_archive import Archive
+    from orch.evidence_collection import attach, observations, prepared
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A)
+    path = tmp_path / "archive"
+    with Archive(path, initialize="observational"):
+        pass
+    scenario(binary, tasks=2)
+    cfg = replace(cfg, profiles=[A], codex_request_profiles=(A,), agents=2, evidence_archive=path)
+    sup = Supervisor(cfg, store)
+    run_id = await sup.run("fixture plan request")
+    assert sup.phase == "done", list(sup.logs)
+    with Archive(path) as archive:
+        original, = observations(archive)
+        assert original["record"]["run_id"] == run_id
+        assert original["requested"]
+        assert len([a for a in original["requested"]["attempts"] if a["role"] == "worker"]) == 2
+        assert len({a["agent"] for a in store.attempts(run_id) if a["role"] == "worker"}) == 2
+        assert all(a["confirmed"] == a["requested"] for a in original["requested"]["attempts"])
+        assert original["requested"]["label"] is None
+        now = time.time()
+        attach(archive, original["id"], "functional_pass", "a"*64, "b"*64, "c"*64, now, now, integrity_confirmed=True)
+        projected, = prepared(archive)["rows"]
+        assert projected["label"]["verdict"] == "functional_pass"
+        assert projected["provenance"] == "observational"
+        assert all(a["provider_confirmed"] is None for a in original["record"]["attempts"])

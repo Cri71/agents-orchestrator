@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import datetime as dt
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -66,6 +67,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
     p.add_argument("--no-review", action="store_true", help="skip the final review pass")
     p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
+    p.add_argument("--evidence-archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE"),
+                   help="opt in to evidence capture using an initialized private archive")
     p.add_argument("--topology-advice", metavar="default|FILE", help="record advisory topology observations")
     p.add_argument("--topology", choices=TOPOLOGIES,
                    help="fanout: the planner splits the goal across agents (default). solo: one "
@@ -204,6 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     models = sub.add_parser("models", help="inspect model registry and execution evidence")
     model_commands = models.add_subparsers(dest="models_cmd", required=True)
+    from .evidence_cli import options as evidence_options
+
+    evidence_options(model_commands.add_parser("archive", help="collect and reconcile portable evidence"))
     listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
     listing.add_argument("--registry", type=Path, help="registry JSON (default: active or bundled snapshot)")
     listing.add_argument("--json", action="store_true", help="print the complete snapshot as JSON")
@@ -460,6 +466,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
+    if args.models_cmd == "archive":
+        from .evidence_cli import run
+
+        return run(args)
     if args.models_cmd == "requested-profile":
         from . import requested_cli
 
@@ -756,6 +766,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             db_path=_db_path(store),
             topology=args.topology or "fanout",
             topology_advice=advisor,
+            evidence_archive=args.evidence_archive,
             topology_explicit=args.topology is not None,
             agents_explicit=args.agents is not None,
             checks=args.check,

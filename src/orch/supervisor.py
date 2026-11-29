@@ -150,7 +150,8 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
-                                 "cold_start", "topology_advice", "topology_explicit", "agents_explicit")}
+                                 "cold_start", "topology_advice", "topology_explicit", "agents_explicit",
+                                 "evidence_archive")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
                 del cfg_dict[key]
@@ -162,6 +163,8 @@ class Supervisor:
         cfg_dict["_execution_boundary_complete"] = None
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
+        if self.cfg.evidence_archive is not None:
+            self._collect_evidence(cfg_dict, register=True)
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -293,7 +296,27 @@ class Supervisor:
                                    self.pred_critical_path_ms)
             except Exception as exc:  # noqa: BLE001 - metrics must never fail a run
                 self.log(f"could not compute run metrics: {exc}")
+            if self.cfg.evidence_archive is not None and "_evidence_collection" in cfg_dict:
+                self._collect_evidence(cfg_dict)
         return self.run_id
+
+    def _collect_evidence(self, config, *, register=False):
+        from .evidence_archive import Archive
+        from .evidence_collection import capture, marker
+
+        try:
+            if register:
+                checkout = repo_root(self.cfg.cwd) or self.cfg.cwd.resolve()
+                if self.cfg.evidence_archive.resolve().is_relative_to(checkout.resolve()):
+                    raise ValueError("evidence archive must be outside the checkout")
+            with Archive(self.cfg.evidence_archive) as archive:
+                if register:
+                    config["_evidence_collection"] = marker(archive)
+                else:
+                    status, identity = capture(self.store, self.run_id, archive)
+                    self.log(f"evidence export {status}: {identity}")
+        except Exception as exc:  # noqa: BLE001 - evidence never changes the execution verdict
+            self.log(f"evidence export failed ({type(exc).__name__}); check archive and reconcile")
 
     def _observe_topology(self, config, workspace, stage, plan=None):
         from .router import _digest
