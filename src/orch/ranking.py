@@ -159,6 +159,7 @@ def _capability_fit(candidate: RankingCandidate, optional_names: set[str]) -> Di
 
 def rank_candidates(
     candidates: tuple[RankingCandidate, ...], policy: RankingPolicy, registry_hash: str | None,
+    *, cold_start_preferred: AgentProfile | None = None,
 ) -> RankingResult:
     """Rank only affirmative evaluations bound to the supplied immutable registry hash.
 
@@ -214,10 +215,14 @@ def rank_candidates(
     def sort_key(key):
         values = (evidence[key][name].value * (-1 if name in ("capability_fit", "reliability") else 1)
                   for name in compared)
-        return (preferences.get(admitted[key].profile, len(preferences) + 1), *values, key)
+        profile = admitted[key].profile
+        prior = (profile != cold_start_preferred,) if cold_start_preferred is not None else ()
+        return (preferences.get(profile, len(preferences) + 1), *values, *prior, key)
 
     keys = sorted(admitted, key=sort_key)
-    factors = ("policy_preference", *compared, "canonical_identity")
+    factors = ("policy_preference", *compared,
+               *(("cold_start_effort_preference",) if cold_start_preferred is not None else ()),
+               "canonical_identity")
 
     def deciding_factor(i):
         if len(keys) == 1:

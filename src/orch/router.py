@@ -64,7 +64,8 @@ def _rank_legacy(candidates: list[dict], policy: dict) -> tuple[list[dict], str]
     )), "mode_prediction_rank"
 
 
-def replay_ranking(candidates: list[dict], policy: dict) -> RankingResult:
+def replay_ranking(candidates: list[dict], policy: dict, *,
+                   cold_start_preferred: AgentProfile | None = None) -> RankingResult:
     """Adapt the stored evaluation records, so replay needs no live inputs."""
     inputs = []
     for c in candidates:
@@ -86,7 +87,8 @@ def replay_ranking(candidates: list[dict], policy: dict) -> RankingResult:
     config = policy["ranking_policy"]
     ranking_policy = RankingPolicy(config["name"],
                                    tuple(AgentProfile(**p) for p in config["preferred_profiles"]))
-    return rank_candidates(tuple(inputs), ranking_policy, policy["ranking_registry_hash"])
+    return rank_candidates(tuple(inputs), ranking_policy, policy["ranking_registry_hash"],
+                           cold_start_preferred=cold_start_preferred)
 
 
 def _selection(ranking: RankingResult, candidates: list[dict]) -> tuple[dict | None, str]:
@@ -116,6 +118,7 @@ def recommend(candidates: list[dict], policy: dict) -> tuple[dict | None, str]:
 class ShadowRouter:
     def __init__(self, snapshot: Registry | None, cfg: Config):
         self.mode = cfg.router if cfg.router == "rules" else "shadow"
+        self.cold_start = cfg.cold_start if cfg.router == "shadow" and not cfg.adaptive_shadow else None
         self.snapshot = snapshot
         self.snapshot_hash = snapshot.content_hash if snapshot else None
         self.models = snapshot.as_dict()["models"] if snapshot else []
@@ -250,6 +253,18 @@ class ShadowRouter:
         record = self._record(context, candidates, recommendation, reason,
                               self.prediction_artifact if predictor is not None else None,
                               budget_policy=budget_policy, ranking=asdict(ranking))
+        if self.cold_start is not None and context.get("subrole") == "worker":
+            from .cold_start import VERSION as COLD_START_VERSION
+            from .cold_start import advise, task_features
+
+            try:
+                advice = advise(record, self.snapshot, self.cold_start, task_features(context, task), baseline=ranking)
+                checksum = _digest(advice)
+            except Exception:  # noqa: BLE001
+                # Advisory extraction and encoding cannot replace an existing decision.
+                advice = {"version": COLD_START_VERSION, "status": "observer_error", "dispatch_changed": False}
+                checksum = _digest(advice)
+            record.update(cold_start=advice, cold_start_sha256=checksum)
         if adaptive_policy is not None:
             apply_adaptive(record, self.frozen, adaptive_policy, ranking)
         return record

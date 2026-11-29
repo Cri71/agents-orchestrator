@@ -223,16 +223,19 @@ async def test_off_and_shadow_execute_identically(cfg, tmp_path, monkeypatch, sc
     registry_path = tmp_path / "catalog.json"
     snapshot = catalog()
     registry_path.write_text(snapshot.payload)
+    from orch.cold_start import DEFAULT
+
     outcomes = []
-    for mode in ("off", "shadow"):
+    for mode in ("off", "shadow", "cold-start"):
         started.clear()
         second_settled.clear()
         root = tmp_path / mode
         root.mkdir()
         monkeypatch.setenv("FAKE_STATE_DIR", str(root))
         db = Store(root / "db.sqlite")
-        sup = supervisor.Supervisor(replace(cfg, cwd=root, router=mode,
-                                            registry_path=registry_path if mode == "shadow" else None),
+        sup = supervisor.Supervisor(replace(cfg, cwd=root, router="off" if mode == "off" else "shadow",
+                                            cold_start=DEFAULT if mode == "cold-start" else None,
+                                            registry_path=registry_path if mode != "off" else None),
                                     db)
         try:
             run = await asyncio.wait_for(sup.run("synthetic"), 10)
@@ -243,6 +246,7 @@ async def test_off_and_shadow_execute_identically(cfg, tmp_path, monkeypatch, sc
                 [{k: a[k] for k in ("task_key", "role", "agent", "backend", "model", "effort",
                                     "status", "retry_reason", "model_resolved")} for a in attempts],
                 [(t["key"], t["status"], t["output"]) for t in db.tasks(run)],
+                (sup.spent, sup.unknown_cost_attempts, sup.budget_stop),
             ))
             assert any(a["retry_reason"] == "failed" for a in attempts)
             assert any("--effort" in argv and "medium" in argv for argv in started)
@@ -265,6 +269,9 @@ async def test_off_and_shadow_execute_identically(cfg, tmp_path, monkeypatch, sc
                 assert d["candidates"][0]["budget_admission"]["status"] == (
                     "admitted" if scoped else "insufficient_evidence")
                 assert d["router_version"] == 3
+                assert ("cold_start" in d) == (mode == "cold-start" and d["role"] == "worker")
+                if "cold_start" in d:
+                    assert d["cold_start"]["dispatch_changed"] is False
                 assert d["ranking"]["registry_hash"] == snapshot.content_hash
                 assert all(c["budget_admission"]["status"] == "admitted"
                            and c["eligibility"] == "eligible"
@@ -273,7 +280,7 @@ async def test_off_and_shadow_execute_identically(cfg, tmp_path, monkeypatch, sc
                 assert recommend(d["candidates"], d["policy"]) == (d["recommendation"], d["reason"])
         finally:
             db.close()
-    assert outcomes[0] == outcomes[1]
+    assert outcomes[0] == outcomes[1] == outcomes[2]
 
 
 async def test_retirement_changes_only_new_recommendations(cfg, store):

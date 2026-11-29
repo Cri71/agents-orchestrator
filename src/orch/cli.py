@@ -39,6 +39,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
                    help="registry snapshot for shadow or rules routing (default: active or bundled)")
     p.add_argument("--ranking-policy", choices=RANKING_POLICIES,
                    help="ranking policy for shadow or rules routing (default: balanced)")
+    p.add_argument("--cold-start", metavar="default|FILE", help="record experimental cold-start advice in shadow")
     p.add_argument("--calibration", type=Path, help="freeze an explicit Phase 4B artifact for adaptive shadow")
     p.add_argument("--adaptive-protocol", help="declared comparable benchmark protocol SHA-256")
     p.add_argument("--adaptive-policy", choices=RANKING_POLICIES, help="adaptive objective (default: balanced)")
@@ -314,6 +315,9 @@ def build_parser() -> argparse.ArgumentParser:
                                help="conservative operator estimate for each invocation")
     verify_access.add_argument("--confirm-model-call", action="store_true",
                                help="authorise one verification invocation that may incur charges")
+    from .cold_start_cli import add_arguments as add_cold_start_arguments
+
+    add_cold_start_arguments(routing_commands.add_parser("cold-start", help="replay experimental task-aware advice"))
     routing_show.add_argument("decision_id", type=int)
     routing_show.add_argument("--json", action="store_true", help="print decision JSON (default)")
     for name, help_text in (("validate", "screen calibration and optionally reproduce it from a snapshot"),
@@ -408,6 +412,10 @@ def main(argv: list[str] | None = None) -> int:
         args.calibration or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"
     ):
         print("orch run: adaptive evidence options require --router shadow", file=sys.stderr)
+        return 2
+    if args.cmd == "run" and args.cold_start and (args.router != "shadow" or args.calibration
+            or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"):
+        print("orch run: --cold-start requires non-adaptive --router shadow", file=sys.stderr)
         return 2
     try:
         # a database from a newer orch can still be read, not written
@@ -704,6 +712,14 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     if prompt == "-":
         prompt = sys.stdin.read().strip()
     try:
+        cold_start = None
+        if args.cold_start:
+            from .cold_start import load_policy
+
+            try:
+                cold_start = load_policy(args.cold_start)
+            except (OSError, ValueError, TypeError, RecursionError):
+                raise ValueError("invalid cold-start policy configuration") from None
         if args.strict_billing:
             raise ValueError("billing_bound_unsupported: current CLIs cannot guarantee a strict billing cap")
         profiles = [p for spec in args.agent for p in parse_spec(spec)]
@@ -746,6 +762,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             codex_output_tokens=args.codex_output_tokens,
             registry_path=args.registry,
             ranking_policy=args.ranking_policy,
+            cold_start=cold_start,
             calibration_path=args.calibration,
             adaptive_protocol=args.adaptive_protocol,
             adaptive_policy=args.adaptive_policy,
@@ -816,6 +833,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "cold-start":
+        from .cold_start_cli import run
+
+        return run(args)
     if args.routing_cmd in ("prospective", "promote", "revoke") or (
         args.routing_cmd == "promotion-status" and args.promotion
     ):
