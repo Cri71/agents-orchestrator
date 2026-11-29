@@ -6,6 +6,10 @@ import shlex
 from math import isfinite
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .cold_start import ColdStartPolicy
 
 from .modes import DEFAULT_MODE, MODES
 from .profiles import BACKENDS, AgentProfile
@@ -117,6 +121,7 @@ class Config:
     adaptive_protocol: str | None = None
     adaptive_policy: str | None = None
     adaptive_fallback: str = "abstain"
+    cold_start: ColdStartPolicy | None = None
 
     @property
     def adaptive_shadow(self) -> bool:
@@ -124,6 +129,8 @@ class Config:
                 or self.adaptive_policy is not None or self.adaptive_fallback != "abstain")
 
     def __post_init__(self) -> None:
+        if self.cold_start is not None and (self.router != "shadow" or self.adaptive_shadow):
+            raise ValueError("cold-start advice requires --router shadow without adaptive options")
         if self.router == "adaptive":
             raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         if self.adaptive_shadow:

@@ -149,7 +149,8 @@ class Supervisor:
         self.goal = goal
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
-                    if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback")}
+                    if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
+                                 "cold_start")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
                 del cfg_dict[key]
