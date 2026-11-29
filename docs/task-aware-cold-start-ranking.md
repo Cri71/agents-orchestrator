@@ -116,8 +116,20 @@ orch routing cold-start --decision "$decision_json" --registry "$registry" --hin
 A hint file can contain
 `{"file_count":1,"difficulty":"easy","reversibility":"reversible","verification":"independent"}`.
 `consequence` permits `low` or `high`. Specify difficulty only after reviewing the
-frozen task. Without overrides, replay returns the saved shadow explanation.
-`--policy` and `--hints` explicitly request a counterfactual.
+frozen task. Hints are applied to saved facts where available. They can fill
+unknown facts, including `file_count`, `dependency_count` and `dependency_depth`.
+Matching hints keep the original provenance. A matching operator difficulty
+hint can corroborate a difficulty value without replacing its original source.
+Disagreements keep the recorded fact and add a conflict. Omitted fields,
+explicit nulls and the string `"unknown"` all leave facts intact. Supplied
+values are retained in the counterfactual's `hints` field.
+
+Without overrides, replay returns the saved shadow explanation and its
+`cold_start_sha256`. `--policy` and `--hints` explicitly request a counterfactual.
+Its `cold_start_sha256` covers the generated advice and any supplied hints.
+The original advice and digest are returned separately in `recorded_advice`
+and `recorded_advice_sha256`. Legacy advice without a stored digest reports
+that digest as null. Replay is read-only.
 A custom policy file can contain
 `{"version":1,"preferences":{"balanced":{"simple":"low","complex":"high"}}}`.
 An empty preference map disables all effort priors. Omitting `--cold-start`

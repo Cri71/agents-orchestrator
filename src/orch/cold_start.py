@@ -30,19 +30,20 @@ class Fact:
 
 @dataclass(frozen=True)
 class TaskHints:
-    file_count: int | None = None
+    file_count: int | Literal["unknown"] | None = None
     reversibility: str | None = None
     consequence: str | None = None
     verification: str | None = None
     difficulty: str | None = None
+    dependency_count: int | Literal["unknown"] | None = None
+    dependency_depth: int | Literal["unknown"] | None = None
 
     def __post_init__(self):
-        if (self.file_count is not None and (type(self.file_count) is not int or self.file_count < 0)
-                or self.reversibility not in (None, *REVERSIBILITY)
-                or self.consequence not in (None, *CONSEQUENCE)
-                or self.verification not in (None, *VERIFICATION)
-                or self.difficulty not in (None, *DIFFICULTIES)):
-            raise ValueError("invalid cold-start task hints")
+        for name, value in vars(self).items():
+            if value == "unknown":
+                object.__setattr__(self, name, None)
+            elif value is not None and not _valid_hint(name, value):
+                raise ValueError("invalid cold-start task hints")
 
 
 @dataclass(frozen=True)
@@ -65,17 +66,47 @@ class TaskFeatures:
     verification: Fact
     conflicts: tuple[str, ...]
     version: int = VERSION
+    difficulty_corroborated_by: Literal["operator"] | None = None
 
 
 def _number(value):
     return type(value) is int and value >= 0
 
 
+HINT_ENUMS = {"reversibility": REVERSIBILITY, "consequence": CONSEQUENCE,
+              "verification": VERIFICATION, "difficulty": DIFFICULTIES}
+
+
+def _valid_hint(name, value):
+    return value in HINT_ENUMS[name] if name in HINT_ENUMS else _number(value)
+
+
+def apply_hints(features: TaskFeatures, hints: TaskHints) -> TaskFeatures:
+    """Fill unknown facts and flag disagreements without overwriting observations."""
+    updates = {}
+    conflicts = list(features.conflicts)
+    for name, value in vars(hints).items():
+        if value is None:
+            continue
+        recorded = getattr(features, name)
+        if recorded.value is None:
+            updates[name] = Fact(value, "operator")
+        elif recorded.value != value:
+            conflicts.append(name)
+        elif name == "difficulty" and recorded.source not in ("operator", "explicit"):
+            updates["difficulty_corroborated_by"] = "operator"
+    return replace(features, **updates, conflicts=tuple(dict.fromkeys(conflicts)))
+
+
+def _independent_difficulty(task: TaskFeatures) -> bool:
+    return task.difficulty.source in ("explicit", "operator") or task.difficulty_corroborated_by == "operator"
+
+
 def _fact(value, source):
     return Fact(value, source) if value is not None else Fact()
 
 
-def task_features(context, task=None, hints=TaskHints()):
+def task_features(context, task=None, hints: TaskHints | None = None):
     """Summarise metadata only. Task prompts, file paths and dependency IDs stay out."""
     tags = context.get("task") or {}
     requirements = context.get("requirements", {})
@@ -110,32 +141,22 @@ def task_features(context, task=None, hints=TaskHints()):
     category = tag("type", (*TASK_TYPES, "other"), "task_type")
     size = tag("size", SIZES)
     difficulty = tag("difficulty", DIFFICULTIES)
-    if hints.difficulty is not None:
-        if difficulty.value is not None and hints.difficulty != difficulty.value:
-            conflicts.append("difficulty")
-        if difficulty.source != "explicit":
-            difficulty = Fact(hints.difficulty, "operator")
     dependencies = task.depends_on if task is not None else tags.get("depends_on")
     depth = task.depth if task is not None else tags.get("depth")
     files = len(set(task.files)) if task is not None and task.files else None
-    if hints.file_count is not None and files is not None and hints.file_count != files:
-        conflicts.append("file_count")
     permission = requirement("permission", lambda x: x in ("edit-sandbox", "edit-asymmetric", "commands"))
     workspace = requirement("workspace", lambda x: x in ("shared", "worktree"))
-    reversal = _fact(hints.reversibility, "operator")
-    if reversal.value is None and workspace.value == "worktree" and permission.value == "edit-sandbox":
-        reversal = Fact("reversible", "inferred")
+    reversal = Fact("reversible", "inferred") if (workspace.value, permission.value) == ("worktree", "edit-sandbox") else Fact()
     quality = requirement("quality_floor", lambda x: type(x) in (int, float))
-    return TaskFeatures(
-        category, size, difficulty, _fact(hints.file_count, "operator") if hints.file_count is not None
-        else _fact(files, "planner"),
+    features = TaskFeatures(
+        category, size, difficulty, _fact(files, "planner"),
         _fact(len(dependencies), "task_metadata") if isinstance(dependencies, (tuple, list)) else Fact(),
         _fact(depth, "inferred") if _number(depth) else Fact(), requirement("context_tokens", _number),
         requirement("output_tokens", _number), names("capabilities"), names("tools"),
         permission, workspace, _fact("declared" if quality.value is not None else None, quality.source),
-        reversal, _fact(hints.consequence, "operator"),
-        _fact(hints.verification, "operator"), tuple(dict.fromkeys(conflicts)),
+        reversal, Fact(), Fact(), tuple(dict.fromkeys(conflicts)),
     )
+    return apply_hints(features, hints) if hints is not None else features
 
 
 @dataclass(frozen=True)
@@ -163,7 +184,7 @@ def assess(task: TaskFeatures) -> Assessment:
                    *(("declared_hard",) if difficult else ()), *structure)
         complexity = "complex"
     elif category in ("fix", "test", "docs") and task.size.value in ("xs", "s") and task.difficulty.value == "easy":
-        if (task.difficulty.source not in ("explicit", "operator") or task.dependency_count.value is None
+        if (not _independent_difficulty(task) or task.dependency_count.value is None
                 or task.dependency_depth.value is None or task.file_count.value is None):
             return Assessment(category, "unknown", "incomplete", missing, ("unconfirmed_small_change",))
         if task.dependency_count.value == 0 and task.dependency_depth.value == 1 and task.file_count.value == 1:
@@ -250,7 +271,7 @@ def _preferred(snapshot, baseline, assessment, task, policy, requirements):
     effort = policy.preference(baseline.policy.name, assessment.complexity)
     if effort is None:
         return None, "no_operator_preference"
-    if effort == "low" and task.difficulty.source not in ("explicit", "operator"):
+    if effort == "low" and not _independent_difficulty(task):
         return None, "uncorroborated_difficulty"
     if effort == "low" and (task.reversibility.value != "reversible" or task.consequence.value == "high"):
         return None, "reversibility_or_consequence_guard"
@@ -308,9 +329,13 @@ def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = N
     experimental = (replay_ranking(candidates, record["policy"], cold_start_preferred=preferred)
                     if preferred is not None else measured)
     config = asdict(policy)
+    features = asdict(task)
+    # Version 2 snapshots can omit the independent corroboration of an existing difficulty.
+    if task.difficulty_corroborated_by is None:
+        del features["difficulty_corroborated_by"]
     return {
         "version": VERSION, "policy": config, "policy_sha256": _digest(config),
-        "features": asdict(task), "assessment": asdict(assessment),
+        "features": features, "assessment": asdict(assessment),
         "pin": requirements.get("pin"), "preference": asdict(preferred) if preferred else None,
         "preference_reason": reason, "history": {"status": projection.status, "reference": projection.reference,
                                                   "identity": projection.identity,
@@ -324,14 +349,43 @@ def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = N
 
 def replay_features(data):
     """Decode the metadata-only feature snapshot retained by shadow."""
-    names = {f.name for f in fields(TaskFeatures)} - {"version", "conflicts"}
-    if set(data) != names | {"version", "conflicts"} or data["version"] not in (1, VERSION):
+    corroboration = "difficulty_corroborated_by"
+    names = tuple(f.name for f in fields(TaskFeatures) if f.name not in ("version", "conflicts", corroboration))
+    required = {*names, "version", "conflicts"}
+    if (not isinstance(data, dict) or not required <= data.keys() <= required | {corroboration}
+            or type(data["version"]) is not int or data["version"] not in (1, VERSION)):
         raise ValueError("unsupported cold-start feature snapshot")
+    if any(not isinstance(data[name], dict) or set(data[name]) != {"value", "source"} for name in names):
+        raise ValueError("invalid task feature fact")
     facts = {name: Fact(**data[name]) for name in names}
     if any(f.source not in SOURCES | {"unknown", "mixed"} for f in facts.values()):
         raise ValueError("invalid task feature provenance")
-    # Restore tuple-valued facts after a JSON round trip.
-    for name in ("capabilities", "tools"):
-        if isinstance(facts[name].value, list):
-            facts[name] = replace(facts[name], value=tuple(facts[name].value))
-    return TaskFeatures(**facts, conflicts=tuple(data["conflicts"]), version=data["version"])
+    for name, fact in facts.items():
+        value = fact.value
+        if value is None:
+            continue
+        if name in ("capabilities", "tools"):
+            valid = isinstance(value, (tuple, list)) and all(
+                isinstance(v, str) and NAME.fullmatch(v) for v in value
+            )
+            if valid:
+                facts[name] = replace(fact, value=tuple(value))
+        elif name in HINT_ENUMS or name in ("file_count", "dependency_count", "dependency_depth",
+                                            "context_tokens", "output_tokens"):
+            valid = _valid_hint(name, value)
+        else:
+            valid = value in {
+                "category": (*TASK_TYPES, "other"), "size": SIZES, "quality_floor_declared": ("declared",),
+                "workspace": ("shared", "worktree"), "permission": ("edit-sandbox", "edit-asymmetric", "commands"),
+            }[name]
+        if not valid:
+            raise ValueError("invalid task feature value")
+    conflicts = data["conflicts"]
+    if not isinstance(conflicts, (tuple, list)) or any(c not in (*names, "type") for c in conflicts):
+        raise ValueError("invalid task feature conflicts")
+    confirmed_by = data.get(corroboration)
+    if confirmed_by is not None and (data["version"] != VERSION or confirmed_by != "operator"
+                                     or facts["difficulty"].value is None):
+        raise ValueError("invalid task difficulty corroboration")
+    return TaskFeatures(**facts, conflicts=tuple(conflicts), version=data["version"],
+                        difficulty_corroborated_by=confirmed_by)

@@ -1,6 +1,7 @@
 """Cold-start recommendations respect recorded hard admission and evidence boundaries."""
 
 import json
+from contextlib import closing
 from dataclasses import asdict, replace
 
 import pytest
@@ -21,7 +22,9 @@ from orch.cold_start import (
     HistoricalProjection,
     TaskHints,
     advise,
+    apply_hints,
     assess,
+    replay_features,
     task_features,
 )
 from orch.config import Config
@@ -37,7 +40,8 @@ from orch.planner import PlannedTask
 from orch.ranking import MetricEvidence, RankingEvidence
 from orch.requested_calibration import FRESHNESS_SECONDS, report
 from orch.requested_evidence import artifact
-from orch.router import ShadowRouter
+from orch.router import ShadowRouter, _digest, encode
+from orch.store import Store
 
 LOW = replace(HIGH, effort="low")
 IDENTITY = ("openai", HIGH.model, HIGH.model)
@@ -57,7 +61,7 @@ QUOTE = {p: CostEvidence(.03, "estimate", "fixture", "price", "prediction") for 
 
 def fixture_decision(*, policy=DEFAULT, ranking="balanced", requirements=BASE, candidates=CANDIDATES,
                      budget=UNLIMITED, reserves=NO_RESERVES, quotes=QUOTE,
-                     expired=False, metrics=None, context=None):
+                     expired=False, metrics=None, context=None, task=TASK):
     snapshot = catalog()
     extras = {}
     if A in candidates:
@@ -76,7 +80,7 @@ def fixture_decision(*, policy=DEFAULT, ranking="balanced", requirements=BASE, c
                              efforts=("low", "high"), context_tokens=5, capabilities=(("image_input", False),))
     env = Environment(10, scope, "0.172.0", "edit-sandbox", "worktree", evidence=(evidence,))
     record = ShadowRouter(snapshot, cfg).observe(
-        candidates, TASK, None, context or CONTEXT, requirements=requirements,
+        candidates, task, None, context or CONTEXT, requirements=requirements,
         environments={**extras, "codex": env}, budget=budget,
         estimates=quotes, ranking_evidence=metrics, reserves=reserves,
     )
@@ -130,6 +134,7 @@ def test_cold_start_shadow_and_offline_replay(tmp_path, capsys):
     parsed = json.loads(capsys.readouterr().out)
     assert parsed.pop("recorded") == {"recommendation": asdict(HIGH), "reason": "canonical_identity"}
     assert parsed.pop("replay") == "recorded"
+    assert parsed.pop("cold_start_sha256") == record["cold_start_sha256"]
     assert parsed == json.loads(json.dumps(advice))
     assert main(["routing", "cold-start", "--decision-id", "1", "--registry", str(reg)]) == 2
     db = tmp_path / "forbidden.db"
@@ -288,7 +293,7 @@ def test_unconfirmed_or_conflicting_small_task_cannot_get_low():
     assert advice["assessment"]["reasons"] == ("unconfirmed_small_change",)
     assert advice["experimental"]["recommended"] == asdict(HIGH)
     task = task_features(record["context"], TASK, TaskHints(difficulty="hard"))
-    assert task.difficulty.source == "operator"
+    assert (task.difficulty.value, task.difficulty.source) == ("easy", "planner")
     assert assess(task).uncertainty == "conflicting"
     task = task_features(record["context"], replace(TASK, depth=None), TaskHints(difficulty="easy"))
     assert assess(task).complexity == "unknown"
@@ -341,3 +346,138 @@ def test_replay_does_not_rewrite_saved_advice(tmp_path, capsys):
     legacy = json.loads(capsys.readouterr().out)
     assert legacy["replay"] == "recorded"
     assert legacy["version"] == 1
+
+
+@pytest.mark.parametrize(("files", "hints", "complexity", "effort", "conflict"), [
+    (1, {"verification": "independent"}, "simple", "low", None),
+    (5, {"file_count": 1}, "unknown", "high", "file_count"),
+    (1, {"file_count": 1, "difficulty": "easy"}, "simple", "low", None),
+    (1, {"verification": "unknown", "file_count": None, "difficulty": None}, "simple", "low", None),
+    (1, {"dependency_count": 1}, "unknown", "high", "dependency_count"),
+    (1, {"dependency_depth": 2}, "unknown", "high", "dependency_depth"),
+])
+def test_saved_replay_hints_preserve_facts(tmp_path, capsys, files, hints, complexity, effort, conflict):
+    task = replace(TASK, files=[f"f{i}.py" for i in range(files)])
+    snapshot, record = fixture_decision(task=task)
+    reg, hints_path, db = (tmp_path / p for p in ("registry.json", "hints.json", "run.db"))
+    reg.write_text(snapshot.payload)
+    hints_path.write_text(json.dumps(hints))
+    with closing(Store(db)) as store:
+        run = store.create_run("synthetic", str(tmp_path), {})
+        decision = store.record_abstention(run, None, "worker", encode(record))
+    initial = db.read_bytes()
+    argv = ["--db", str(db), "routing", "cold-start", "--decision-id", str(decision), "--registry", str(reg)]
+    assert main(argv) == 0
+    recorded = json.loads(capsys.readouterr().out)
+    assert recorded["replay"] == "recorded"
+    assert recorded["cold_start_sha256"] == record["cold_start_sha256"]
+    for _ in range(2):
+        assert main([*argv, "--hints", str(hints_path)]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["replay"] == "counterfactual"
+        assert result.pop("recorded_advice") == json.loads(encode(record["cold_start"]))
+        assert result.pop("recorded_advice_sha256") == record["cold_start_sha256"]
+        assert result["experimental"]["recommended"]["effort"] == effort
+        assert result["assessment"]["complexity"] == complexity
+        assert result["features"]["file_count"] == {"value": files, "source": "planner"}
+        assert result["features"]["difficulty"] == {"value": "easy", "source": "explicit"}
+        assert result["features"]["conflicts"] == ([conflict] if conflict else [])
+        assert result["hints"] == hints
+        if hints.get("verification") == "independent":
+            assert result["features"]["verification"] == {"value": "independent", "source": "operator"}
+        assert result["version"] == record["cold_start"]["version"]
+        expected = advise(record, snapshot, DEFAULT, task_features(record["context"], task, TaskHints(**hints)))
+        assert result.pop("recorded") == recorded["recorded"]
+        result.pop("replay")
+        checksum = result.pop("cold_start_sha256")
+        assert checksum == _digest(result)
+        result.pop("hints")
+        assert result == json.loads(encode(expected))
+    assert db.read_bytes() == initial
+
+
+def test_hints_corroborate_and_supplement_unknowns_without_erasing_conflicts():
+    task = replace(TASK, files=[], depends_on=None, depth=None)
+    ctx = {**CONTEXT, "requirements": asdict(replace(BASE, difficulty=None))}
+    saved = task_features(ctx, task)
+    hints = TaskHints(file_count=1, dependency_count=0, dependency_depth=1, difficulty="easy")
+    merged = apply_hints(saved, hints)
+    assert merged == task_features(ctx, task, hints)
+    assert merged.difficulty == saved.difficulty
+    assert merged.difficulty_corroborated_by == "operator"
+    for name in ("file_count", "dependency_count", "dependency_depth"):
+        assert getattr(merged, name).source == "operator"
+    assert assess(merged).complexity == "simple"
+    conflict = apply_hints(merged, TaskHints(dependency_depth=2))
+    preserved = apply_hints(conflict, TaskHints(dependency_depth=1, verification="manual"))
+    assert preserved.conflicts == ("dependency_depth",)
+    assert preserved.dependency_depth == merged.dependency_depth
+    assert assess(preserved).uncertainty == "conflicting"
+
+
+@pytest.mark.parametrize(("hint_json", "malformed_snapshot"), [
+    ('{"file_count":true}', False),
+    ('{"dependency_depth":-1}', False),
+    ('{"verification":"unverified-value"}', False),
+    ('{"unknown_key":1}', False),
+    ('{"file_count":1}', True),
+    (None, True),
+])
+def test_replay_rejects_malformed_hints_and_features(tmp_path, capsys, hint_json, malformed_snapshot):
+    snapshot, record = fixture_decision()
+    reg, decision, hints = (tmp_path / p for p in ("registry.json", "decision.json", "hints.json"))
+    reg.write_text(snapshot.payload)
+    if malformed_snapshot:
+        record["cold_start"]["features"]["file_count"]["value"] = True
+        record["cold_start_sha256"] = _digest(record["cold_start"])
+    decision.write_text(encode(record))
+    argv = ["routing", "cold-start", "--decision", str(decision), "--registry", str(reg)]
+    if hint_json is not None:
+        hints.write_text(hint_json)
+        argv += ["--hints", str(hints)]
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "invalid decision" in captured.err
+
+
+def test_legacy_replay_preserves_unknown_scope_and_measured_ranking(tmp_path, capsys):
+    metrics = {p: RankingEvidence(latency_ms=(MetricEvidence(i, "recorded", "ref"),))
+               for i, p in enumerate((HIGH, LOW), start=1)}
+    snapshot, record = fixture_decision(policy=None, metrics=metrics)
+    reg, decision, hints = (tmp_path / p for p in ("registry.json", "decision.json", "hints.json"))
+    reg.write_text(snapshot.payload)
+    decision.write_text(encode(record))
+    argv = ["routing", "cold-start", "--decision", str(decision), "--registry", str(reg)]
+    assert main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["features"]["file_count"] == {"value": None, "source": "unknown"}
+    hints.write_text('{"file_count":1}')
+    assert main([*argv, "--hints", str(hints)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["assessment"]["complexity"] == "simple"
+    assert result["preference_reason"] == "comparable_performance_available"
+    assert result["experimental"]["recommended"] == asdict(HIGH)
+    assert replay_features(result["features"]).file_count.source == "operator"
+
+
+@pytest.mark.parametrize("options", [
+    {"requirements": replace(BASE, pin=Requirement(ProfilePin(effort="high"), "explicit"))},
+    {"requirements": replace(BASE, pin=Requirement(ProfilePin(model="unknown"), "explicit"))},
+    {"requirements": replace(BASE, tools=(Requirement("shell", "explicit"),))},
+    {"expired": True},
+    {"budget": BudgetState(.05, 0, 0),
+     "reserves": RequiredReserves("required", (CostEvidence(.02, "estimate", "review"),)),
+     "quotes": {**QUOTE, LOW: CostEvidence(.031, "estimate", "worker")}},
+])
+def test_replay_hint_cannot_readmit_excluded_profiles(tmp_path, capsys, options):
+    snapshot, record = fixture_decision(**options)
+    reg, decision, hints = (tmp_path / p for p in ("registry.json", "decision.json", "hints.json"))
+    reg.write_text(snapshot.payload)
+    decision.write_text(encode(record))
+    hints.write_text('{"file_count":1,"difficulty":"easy","verification":"independent"}')
+    assert main(["routing", "cold-start", "--decision", str(decision), "--registry", str(reg),
+                 "--hints", str(hints)]) == 0
+    replayed = json.loads(capsys.readouterr().out)
+    assert replayed["experimental"]["recommended"] != asdict(LOW)
+    assert replayed["experimental"]["excluded"] == replayed["recorded_advice"]["experimental"]["excluded"]
