@@ -11,7 +11,8 @@ from .profiles import AgentProfile
 from .ranking import RANKING_POLICIES, RankingEvidence, RankingResult
 from .router import _digest, replay_ranking
 
-VERSION = 1
+VERSION = 2
+POLICY_VERSION = 1
 COMPLEXITIES = ("trivial", "simple", "moderate", "complex")
 PERFORMANCE_DIMENSIONS = {"latency_ms", "reliability"}
 NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -33,12 +34,14 @@ class TaskHints:
     reversibility: str | None = None
     consequence: str | None = None
     verification: str | None = None
+    difficulty: str | None = None
 
     def __post_init__(self):
         if (self.file_count is not None and (type(self.file_count) is not int or self.file_count < 0)
                 or self.reversibility not in (None, *REVERSIBILITY)
                 or self.consequence not in (None, *CONSEQUENCE)
-                or self.verification not in (None, *VERIFICATION)):
+                or self.verification not in (None, *VERIFICATION)
+                or self.difficulty not in (None, *DIFFICULTIES)):
             raise ValueError("invalid cold-start task hints")
 
 
@@ -107,6 +110,11 @@ def task_features(context, task=None, hints=TaskHints()):
     category = tag("type", (*TASK_TYPES, "other"), "task_type")
     size = tag("size", SIZES)
     difficulty = tag("difficulty", DIFFICULTIES)
+    if hints.difficulty is not None:
+        if difficulty.value is not None and hints.difficulty != difficulty.value:
+            conflicts.append("difficulty")
+        if difficulty.source != "explicit":
+            difficulty = Fact(hints.difficulty, "operator")
     dependencies = task.depends_on if task is not None else tags.get("depends_on")
     depth = task.depth if task is not None else tags.get("depth")
     files = len(set(task.files)) if task is not None and task.files else None
@@ -126,7 +134,7 @@ def task_features(context, task=None, hints=TaskHints()):
         requirement("output_tokens", _number), names("capabilities"), names("tools"),
         permission, workspace, _fact("declared" if quality.value is not None else None, quality.source),
         reversal, _fact(hints.consequence, "operator"),
-        _fact(hints.verification, "operator"), tuple(conflicts),
+        _fact(hints.verification, "operator"), tuple(dict.fromkeys(conflicts)),
     )
 
 
@@ -152,13 +160,17 @@ def assess(task: TaskFeatures) -> Assessment:
         return Assessment(category, "unknown", "conflicting", missing, ("conflicting_task_features", *structure))
     if task.consequence.value == "high" or difficult or structure:
         reasons = (*(("high_consequence",) if task.consequence.value == "high" else ()),
-                   *(("planner_hard",) if difficult else ()), *structure)
+                   *(("declared_hard",) if difficult else ()), *structure)
         complexity = "complex"
-    elif (category in ("fix", "test", "docs") and task.size.value in ("xs", "s")
-          and task.difficulty.value == "easy" and task.dependency_count.value == 0
-          and task.file_count.value is not None and task.file_count.value <= 1):
-        complexity = "trivial" if task.size.value == "xs" else "simple"
-        reasons = ("small_easy_local_change",)
+    elif category in ("fix", "test", "docs") and task.size.value in ("xs", "s") and task.difficulty.value == "easy":
+        if (task.difficulty.source not in ("explicit", "operator") or task.dependency_count.value is None
+                or task.dependency_depth.value is None or task.file_count.value is None):
+            return Assessment(category, "unknown", "incomplete", missing, ("unconfirmed_small_change",))
+        if task.dependency_count.value == 0 and task.dependency_depth.value == 1 and task.file_count.value == 1:
+            complexity = "trivial" if task.size.value == "xs" else "simple"
+            reasons = ("corroborated_small_easy_local_change",)
+        else:
+            complexity, reasons = "moderate", ("small_change_scope_not_local",)
     elif any(value is None for value in (category, task.size.value, task.difficulty.value)):
         return Assessment(category, "unknown", "incomplete", missing, ("missing_task_classification",))
     else:
@@ -169,11 +181,11 @@ def assess(task: TaskFeatures) -> Assessment:
 @dataclass(frozen=True)
 class ColdStartPolicy:
     preferences: tuple[tuple[str, str, str], ...]
-    version: int = VERSION
+    version: int = POLICY_VERSION
 
     def __post_init__(self):
         keys = [(p, c) for p, c, _ in self.preferences]
-        if (type(self.version) is not int or self.version != VERSION or len(set(keys)) != len(keys)
+        if (type(self.version) is not int or self.version != POLICY_VERSION or len(set(keys)) != len(keys)
                 or any(p not in RANKING_POLICIES or c not in COMPLEXITIES or e not in ("low", "high")
                        for p, c, e in self.preferences)):
             raise ValueError("invalid cold-start policy")
@@ -212,10 +224,20 @@ class HistoricalProjection:
     reference: str | None = None
     identity: str | None = None
     gate_reasons: tuple[str, ...] = ()
+    review: dict | None = None
+
+
+@dataclass(frozen=True)
+class CalibrationSnapshot:
+    artifact: dict
+    cutoff: float
+    until: float
 
 
 class EvidenceLookup(Protocol):
-    def lookup(self, record: dict, task: TaskFeatures, baseline: RankingResult) -> HistoricalProjection: ...
+    """Supply a frozen evidence snapshot. Approval is an independent advisor input."""
+
+    def snapshot(self) -> CalibrationSnapshot: ...
 
 
 def _preferred(snapshot, baseline, assessment, task, policy, requirements):
@@ -228,6 +250,8 @@ def _preferred(snapshot, baseline, assessment, task, policy, requirements):
     effort = policy.preference(baseline.policy.name, assessment.complexity)
     if effort is None:
         return None, "no_operator_preference"
+    if effort == "low" and task.difficulty.source not in ("explicit", "operator"):
+        return None, "uncorroborated_difficulty"
     if effort == "low" and (task.reversibility.value != "reversible" or task.consequence.value == "high"):
         return None, "reversibility_or_consequence_guard"
     pin = requirements.get("pin") or {}
@@ -247,15 +271,25 @@ def _preferred(snapshot, baseline, assessment, task, policy, requirements):
     return next(r.profile for r in baseline.ordered if r.profile.effort == effort), "operator_effort_preference"
 
 
-def advise(record, snapshot, policy, task, *, baseline=None, lookup: EvidenceLookup | None = None):
+def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = None, lookup: EvidenceLookup | None = None,
+           reviewed_digest: str | None = None, scope_bindings: dict | None = None):
     baseline = baseline if baseline is not None else replay_ranking(record["candidates"], record["policy"])
     assessment = assess(task)
     requirements = record["context"].get("requirements", {})
-    projection = lookup.lookup(record, task, baseline) if lookup else HistoricalProjection("not_supplied")
+    projection = HistoricalProjection("not_supplied")
+    if lookup is not None:
+        from .cold_start_evidence import project
+
+        if snapshot is None or snapshot.content_hash != baseline.registry_hash:
+            projection = HistoricalProjection("incompatible_registry")
+        else:
+            projection = project(lookup, reviewed_digest, scope_bindings, record, task, baseline)
     evidence = dict(projection.evidence) if projection.status == "ready" else {}
     candidates, measured = record["candidates"], baseline
-    missing = tuple(dim for dim, state in baseline.omitted_dimensions
-                    if dim in PERFORMANCE_DIMENSIONS and state == "missing")
+    # A supplemental metric must not displace an already comparable performance criterion.
+    missing = (() if PERFORMANCE_DIMENSIONS.intersection(baseline.compared_dimensions) else
+               tuple(dim for dim, state in baseline.omitted_dimensions
+                     if dim in PERFORMANCE_DIMENSIONS and state == "missing"))
     if projection.status == "ready" and (not evidence or set(evidence) != {r.profile for r in baseline.ordered}):
         projection = replace(projection, status="incomplete_candidate_projection")
     elif evidence and missing:
@@ -281,6 +315,7 @@ def advise(record, snapshot, policy, task, *, baseline=None, lookup: EvidenceLoo
         "preference_reason": reason, "history": {"status": projection.status, "reference": projection.reference,
                                                   "identity": projection.identity,
                                                   "gate_reasons": projection.gate_reasons,
+                                                  "review": projection.review,
                                                   "projected_dimensions": projected_dimensions},
         "baseline": asdict(baseline), "historical_ranking": asdict(measured) if projected_dimensions else None,
         "experimental": asdict(experimental), "dispatch_changed": False,
@@ -290,7 +325,7 @@ def advise(record, snapshot, policy, task, *, baseline=None, lookup: EvidenceLoo
 def replay_features(data):
     """Decode the metadata-only feature snapshot retained by shadow."""
     names = {f.name for f in fields(TaskFeatures)} - {"version", "conflicts"}
-    if set(data) != names | {"version", "conflicts"} or data["version"] != VERSION:
+    if set(data) != names | {"version", "conflicts"} or data["version"] not in (1, VERSION):
         raise ValueError("unsupported cold-start feature snapshot")
     facts = {name: Fact(**data[name]) for name in names}
     if any(f.source not in SOURCES | {"unknown", "mixed"} for f in facts.values()):
@@ -299,4 +334,4 @@ def replay_features(data):
     for name in ("capabilities", "tools"):
         if isinstance(facts[name].value, list):
             facts[name] = replace(facts[name], value=tuple(facts[name].value))
-    return TaskFeatures(**facts, conflicts=tuple(data["conflicts"]))
+    return TaskFeatures(**facts, conflicts=tuple(data["conflicts"]), version=data["version"])

@@ -16,13 +16,14 @@ from orch.calibration import digest
 from orch.cli import main
 from orch.cold_start import (
     DEFAULT,
+    CalibrationSnapshot,
     ColdStartPolicy,
+    HistoricalProjection,
     TaskHints,
     advise,
     assess,
     task_features,
 )
-from orch.cold_start_evidence import ReviewedArtifact
 from orch.config import Config
 from orch.eligibility import (
     Environment,
@@ -47,7 +48,7 @@ CONTEXT = {"subrole": "worker", "workspace": "worktree", "permission_profile": "
 TASK = PlannedTask("t", "private prompt", "private title", files=["private.py"],
                    type="fix", difficulty="easy", size="s", tags_source="planner")
 ROLE = Requirement("worker", "task_metadata")
-BASE = TaskRequirements(ROLE, workspace=Requirement("worktree", "verified_environment"),
+BASE = TaskRequirements(ROLE, difficulty=Requirement("easy", "explicit"), workspace=Requirement("worktree", "verified_environment"),
                         permission=Requirement("edit-sandbox", "verified_environment"))
 UNLIMITED = BudgetState(None, 0, 0)
 NO_RESERVES = RequiredReserves()
@@ -96,7 +97,7 @@ def fixture_decision(*, policy=DEFAULT, ranking="balanced", requirements=BASE, c
 def test_metadata_assessment(type_, difficulty, size, files, depth, want):
     task = replace(TASK, type=type_, difficulty=difficulty, size=size, depth=depth,
                    files=[f"private{i}.py" for i in range(files)])
-    features = task_features(CONTEXT, task, TaskHints(verification="deterministic"))
+    features = task_features(CONTEXT, task, TaskHints(verification="deterministic", difficulty=difficulty))
     assert features.category.source == ("planner" if type_ else "unknown")
     assert features.verification.source == "operator"
     assert assess(features).complexity == want
@@ -117,6 +118,7 @@ def test_cold_start_shadow_and_offline_replay(tmp_path, capsys):
     advice = record.pop("cold_start")
     assert record["recommendation"] == old["recommendation"] == asdict(HIGH)
     assert record["ranking"] == old["ranking"]
+    assert advice == fixture_decision()[1]["cold_start"]
     assert advice["experimental"]["recommended"] == asdict(LOW)
     assert advice["experimental"]["reason"] == "cold_start_effort_preference"
     assert advice["baseline"]["reason"] == "canonical_identity"
@@ -127,6 +129,7 @@ def test_cold_start_shadow_and_offline_replay(tmp_path, capsys):
     assert main(["routing", "cold-start", "--decision", str(path), "--registry", str(reg)]) == 0
     parsed = json.loads(capsys.readouterr().out)
     assert parsed.pop("recorded") == {"recommendation": asdict(HIGH), "reason": "canonical_identity"}
+    assert parsed.pop("replay") == "recorded"
     assert parsed == json.loads(json.dumps(advice))
     assert main(["routing", "cold-start", "--decision-id", "1", "--registry", str(reg)]) == 2
     db = tmp_path / "forbidden.db"
@@ -212,26 +215,129 @@ def test_artifact_readiness_digest_scope_and_time():
     bindings["evaluator"] = rows[0]["evaluator"]
     cutoff, until = 2000, 3000
     ref = digest(report(data, cutoff=cutoff, until=until))
-    with pytest.raises(ValueError, match="reviewed"):
-        ReviewedArtifact(data, cutoff, until, bindings, "unreviewed")
-    lookup = ReviewedArtifact(data, cutoff, until, bindings, ref)
+    lookup = Source(CalibrationSnapshot(data, cutoff, until))
     context = {**record["context"], "identity_policy": "request_verified", "authentication": "subscription",
                "cli_versions": {"codex": "0.172.0"}, "topology": "fanout", "evaluated_at": until + 1}
     features = task_features(context, TASK, TaskHints(reversibility="reversible"))
     for updates, expected in [
         ({}, "ready"),
         ({"identity_policy": "provider_confirmed"}, "incompatible_identity_scope"),
+        ({"subrole": "reviewer"}, "incompatible_identity_scope"),
         ({"evaluated_at": until - 1}, "unavailable_at_decision_time"),
         ({"evaluated_at": 1500 + FRESHNESS_SECONDS}, "stale_training"),
         ({"cli_versions": {"codex": "0.173.0"}}, "incompatible_candidate_scope"),
         ({"authentication": "api-key"}, "incompatible_comparison_scope"),
     ]:
-        result = advise({**record, "context": {**context, **updates}}, snapshot, DEFAULT, features, lookup=lookup)
+        result = advise({**record, "context": {**context, **updates}}, snapshot, DEFAULT, features, lookup=lookup, reviewed_digest=ref, scope_bindings=bindings)
         assert result["history"]["status"] == expected
         assert result["history"]["projected_dimensions"] == (("latency_ms", "reliability") if expected == "ready" else ())
         assert result["experimental"]["recommended"] == asdict(HIGH if expected == "ready" else LOW)
+    mismatch = advise({**record, "context": context}, registry.load(), DEFAULT, features,
+                      lookup=lookup, reviewed_digest=ref, scope_bindings=bindings)
+    assert mismatch["history"]["status"] == "incompatible_registry"
+    assert mismatch["history"]["projected_dimensions"] == ()
+    existing = {p: RankingEvidence(reliability=(MetricEvidence(1 if p == LOW else 0, "recorded", "ref"),))
+                for p in CANDIDATES}
+    _, recorded_score = fixture_decision(metrics=existing)
+    result = advise({**recorded_score, "context": context}, snapshot, DEFAULT, features,
+                    lookup=lookup, reviewed_digest=ref, scope_bindings=bindings)
+    assert result["history"]["status"] == "ready"
+    assert result["history"]["review"]["comparison"]["matched_training"] == 24
+    assert result["history"]["projected_dimensions"] == ()
+    assert result["experimental"]["recommended"] == asdict(LOW)
+    assert result["experimental"]["reason"] == "reliability"
     sparse = artifact(rows[:2])
-    lookup = ReviewedArtifact(sparse, cutoff, until, bindings, digest(report(sparse, cutoff=cutoff, until=until)))
-    result = advise({**record, "context": context}, snapshot, DEFAULT, features, lookup=lookup)
+    lookup = Source(CalibrationSnapshot(sparse, cutoff, until))
+    ref = digest(report(sparse, cutoff=cutoff, until=until))
+    result = advise({**record, "context": context}, snapshot, DEFAULT, features, lookup=lookup, reviewed_digest=ref, scope_bindings=bindings)
     assert result["history"]["status"] == "insufficient_comparable_evidence"
     assert result["historical_ranking"] is None
+
+
+class Source:
+    def __init__(self, value):
+        self.value = value
+
+    def snapshot(self):
+        return self.value
+
+
+@pytest.mark.parametrize(("data", "approved", "reason"), [
+    (HistoricalProjection("ready", ((LOW, RankingEvidence(latency_ms=(MetricEvidence(1, "fake", "ref"),))),)),
+     "1" * 64, "invalid_or_unreviewed_snapshot"),
+    (CalibrationSnapshot({"rows": [], "sha256": "1" * 64}, 2000, 3000), "1" * 64,
+     "invalid_or_unreviewed_snapshot"),
+    (CalibrationSnapshot(artifact([]), 2000, 3000), "1" * 64, "invalid_or_unreviewed_snapshot"),
+    (CalibrationSnapshot(artifact([]), 2000, 3000), None, "review_required"),
+])
+def test_evidence_source_cannot_self_authorize(data, approved, reason):
+    snapshot, record = fixture_decision()
+    result = advise(record, snapshot, DEFAULT, task_features(record["context"], TASK),
+                    lookup=Source(data), reviewed_digest=approved, scope_bindings={
+                        "implementation": "1" * 40, "protocol": "2" * 64,
+                        "environment": "3" * 64, "evaluator": "4" * 64,
+                    })
+    assert result["history"]["status"] == reason
+    assert result["historical_ranking"] is None
+    assert result["experimental"]["recommended"] == asdict(LOW)
+
+
+def test_unconfirmed_or_conflicting_small_task_cannot_get_low():
+    _, record = fixture_decision(requirements=replace(BASE, difficulty=None))
+    advice = record["cold_start"]
+    assert advice["assessment"]["reasons"] == ("unconfirmed_small_change",)
+    assert advice["experimental"]["recommended"] == asdict(HIGH)
+    task = task_features(record["context"], TASK, TaskHints(difficulty="hard"))
+    assert task.difficulty.source == "operator"
+    assert assess(task).uncertainty == "conflicting"
+    task = task_features(record["context"], replace(TASK, depth=None), TaskHints(difficulty="easy"))
+    assert assess(task).complexity == "unknown"
+
+
+def test_advisory_failure_keeps_baseline(monkeypatch):
+    from orch import cold_start
+
+    snapshot, baseline = fixture_decision(policy=None)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("sensitive details")
+
+    monkeypatch.setattr(cold_start, "advise", broken)
+    _, decision = fixture_decision()
+    assert decision.pop("cold_start") == {"version": cold_start.VERSION, "status": "observer_error",
+                                          "dispatch_changed": False}
+    decision.pop("cold_start_sha256")
+    assert decision == baseline
+    assert baseline["registry_hash"] == snapshot.content_hash
+
+
+def test_replay_does_not_rewrite_saved_advice(tmp_path, capsys):
+    snapshot, record = fixture_decision()
+    reg, saved = tmp_path / "registry.json", tmp_path / "decision.json"
+    hints = tmp_path / "hints.json"
+    reg.write_text(snapshot.payload)
+    hints.write_text('{"difficulty":"hard"}')
+    command = ["routing", "cold-start", "--decision", str(saved), "--registry", str(reg)]
+    saved.write_text(json.dumps(record))
+    assert main([*command, "--hints", str(hints)]) == 0
+    changed = json.loads(capsys.readouterr().out)
+    assert changed["replay"] == "counterfactual"
+    assert changed["experimental"]["recommended"] == asdict(HIGH)
+    assert changed["recorded_advice"]["experimental"]["recommended"] == asdict(LOW)
+    different = registry.load().as_dict()
+    reg.write_text(registry.parse(different).payload)
+    assert main(command) == 2
+    reg.write_text(snapshot.payload)
+    record["cold_start"]["preference_reason"] = "edited"
+    saved.write_text(json.dumps(record))
+    assert main(command) == 2
+    record["cold_start"]["version"] = 1
+    saved.write_text(json.dumps(record))
+    assert main(command) == 2
+    record["cold_start"]["features"]["version"] = 1
+    record.pop("cold_start_sha256")
+    saved.write_text(json.dumps(record))
+    assert main(command) == 0
+    legacy = json.loads(capsys.readouterr().out)
+    assert legacy["replay"] == "recorded"
+    assert legacy["version"] == 1

@@ -585,3 +585,60 @@ async def test_exact_decimal_limit_leaves_mandatory_review_affordable(live, stor
     assert sup.phase == "done", list(sup.logs)
     assert sup.spent == Decimal(".4")
     assert decisions(store, run)[-1]["context"]["budget_state"]["accounted_spend"] == "0.3"
+
+
+@pytest.mark.parametrize("scheduler", ["shadow", "live"])
+async def test_cold_start_modes_preserve_pinned_execution(live, monkeypatch, scheduler):
+    from contextlib import closing
+
+    from orch.cold_start import DEFAULT
+    from orch.store import Store
+
+    cfg, _, _ = live
+    await enroll(live, profiles=(B,), estimates=(.5,))
+    cfg = replace(cfg, profiles=[B], agents=1, planner=B, reviewer=B, max_attempts=2,
+                  scheduler=scheduler, max_cost=2)
+    traces = []
+    for mode in ("off", "shadow", "cold_start", "rules"):
+        root = cfg.cwd / mode
+        root.mkdir()
+        worker_count = 0
+        commands = []
+
+        async def fake(backend, profile, prompt, *args, commands=commands, **kwargs):
+            nonlocal worker_count
+            argv = backend.command(prompt, profile)
+            commands.append((argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]))
+            if "You are the planner" in prompt:
+                plan = {"tasks": [{"id": "t1", "title": "First", "prompt": "One"},
+                                  {"id": "t2", "title": "After first", "prompt": "Two", "depends_on": ["t1"]}]}
+                return AgentResult(status="ok", text=json.dumps(plan), model_resolved=profile.model,
+                                   cost_usd=.25, wall_ms=100)
+            if "Your task (t" in prompt:
+                worker_count += 1
+                status = "failed" if worker_count == 1 else "ok"
+                return AgentResult(status=status, text="worked", model_resolved=profile.model,
+                                   cost_usd=.25, wall_ms=100)
+            return AgentResult(status="ok", text="reviewed", model_resolved=profile.model,
+                               cost_usd=.25, wall_ms=100)
+
+        monkeypatch.setattr(supervisor, "run_agent", fake)
+        with closing(Store(root / "run.db")) as store:
+            sup = supervisor.Supervisor(replace(cfg, cwd=root, router="shadow" if mode == "cold_start" else mode,
+                                                cold_start=DEFAULT if mode == "cold_start" else None,
+                                                registry_path=cfg.registry_path if mode != "off" else None), store)
+            run = await sup.run("fixture")
+            assert sup.phase == "done", list(sup.logs)
+            attempts = store.attempts(run)
+            trace = tuple(tuple(row[k] for k in ("task_key", "role", "agent", "model", "effort",
+                                                 "status", "retry_reason", "cost_usd")) for row in attempts)
+            traces.append((commands, trace, sup.spent, sup.final_output))
+            assert [row["task_key"] for row in attempts if row["role"] == "worker"] == ["t1", "t1", "t2"]
+            assert all(s.reserved == 0 for s in (*sup.slots, sup.special))
+            if mode in ("rules", "cold_start"):
+                workers = [d for d in decisions(store, run) if d["role"] == "worker"]
+                assert all(("cold_start" in d) == (mode == "cold_start") for d in workers)
+                if mode == "rules":
+                    assert all(d["reservation"]["review_estimate_usd"] == .5 for d in workers)
+                    assert all(d["reservation"]["state"] == "reconciled" for d in workers)
+    assert all(trace == traces[0] for trace in traces)

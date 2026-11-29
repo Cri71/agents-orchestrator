@@ -258,11 +258,13 @@ class ShadowRouter:
             from .cold_start import advise, task_features
 
             try:
-                record["cold_start"] = advise(record, self.snapshot, self.cold_start,
-                                              task_features(context, task), baseline=ranking)
-            except (LookupError, ValueError, TypeError, ArithmeticError):
-                record["cold_start"] = {"version": COLD_START_VERSION, "status": "observer_error",
-                                        "dispatch_changed": False}
+                advice = advise(record, self.snapshot, self.cold_start, task_features(context, task), baseline=ranking)
+                checksum = _digest(advice)
+            except Exception:  # noqa: BLE001
+                # Advisory extraction and encoding cannot replace an existing decision.
+                advice = {"version": COLD_START_VERSION, "status": "observer_error", "dispatch_changed": False}
+                checksum = _digest(advice)
+            record.update(cold_start=advice, cold_start_sha256=checksum)
         if adaptive_policy is not None:
             apply_adaptive(record, self.frozen, adaptive_policy, ranking)
         return record

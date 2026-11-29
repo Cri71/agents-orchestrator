@@ -24,10 +24,13 @@ def run(args):
     import sqlite3
     import sys
     from contextlib import closing
+    from dataclasses import replace
 
     from . import registry
     from . import requested_evidence as evidence
+    from .cold_start import VERSION as ADVICE_VERSION
     from .cold_start import (
+        CalibrationSnapshot,
         ColdStartPolicy,
         TaskHints,
         advise,
@@ -53,27 +56,46 @@ def run(args):
                          and record["context"].get("subrole") == "worker",
                          "replay needs a compatible worker routing decision and its original Registry")
         saved = record.get("cold_start", {})
+        if saved:
+            evidence.require(saved["version"] in (1, ADVICE_VERSION), "unsupported advisory version")
+            if saved["version"] == ADVICE_VERSION or "cold_start_sha256" in record:
+                evidence.require(_digest(saved) == record.get("cold_start_sha256"), "advisory digest mismatch")
         if "policy" in saved:
             evidence.require(_digest(saved["policy"]) == saved.get("policy_sha256"),
                              "cold-start policy digest mismatch")
         policy = (ColdStartPolicy(tuple(tuple(item) for item in saved["policy"]["preferences"]),
                                   saved["policy"]["version"])
                   if args.policy is None and "policy" in saved else load_policy(args.policy or "default"))
-        if not args.hints and "features" in saved:
-            features = replay_features(saved["features"])
-        else:
-            features = task_features(record["context"], hints=TaskHints(**evidence.read(args.hints))
-                                     if args.hints else TaskHints())
-        lookup = None
         options = (args.evidence, args.cutoff, args.until, args.scope, args.reviewed_report_sha256)
-        if any(x is not None for x in options):
-            from .cold_start_evidence import ReviewedArtifact
-            from .requested_cli import timestamp
+        override = args.policy or args.hints or any(x is not None for x in options)
+        if saved and not override:
+            result = {**saved, "replay": "recorded"}
+        else:
+            if not args.hints and "features" in saved:
+                features = replace(replay_features(saved["features"]), version=ADVICE_VERSION)
+            else:
+                features = task_features(record["context"], hints=TaskHints(**evidence.read(args.hints))
+                                         if args.hints else TaskHints())
+            lookup = bindings = None
+            if any(x is not None for x in options):
+                from .requested_cli import timestamp
 
-            evidence.require(all(x is not None for x in options), "all historical evidence options are required")
-            lookup = ReviewedArtifact(evidence.load(args.evidence), timestamp(args.cutoff), timestamp(args.until),
-                                      evidence.read(args.scope), args.reviewed_report_sha256)
-        result = advise(record, snapshot, policy, features, lookup=lookup)
+                evidence.require(all(x is not None for x in options), "all historical evidence options are required")
+                frozen = CalibrationSnapshot(evidence.read(args.evidence), timestamp(args.cutoff), timestamp(args.until))
+                bindings = evidence.read(args.scope)
+
+                class FileLookup:
+                    def snapshot(self):
+                        return frozen
+
+                lookup = FileLookup()
+            result = advise(record, snapshot, policy, features, lookup=lookup,
+                            reviewed_digest=args.reviewed_report_sha256, scope_bindings=bindings)
+            evidence.require(result["history"]["status"] not in ("invalid_or_unreviewed_snapshot", "review_required"),
+                             "invalid or unreviewed historical snapshot")
+            result["replay"] = "counterfactual"
+            if saved:
+                result["recorded_advice"] = saved
         result["recorded"] = {"recommendation": record["recommendation"], "reason": record["reason"]}
         print(json.dumps(result, indent=2, allow_nan=False, sort_keys=True))
     except (OSError, sqlite3.Error, ValueError, LookupError, TypeError, ArithmeticError, RecursionError):

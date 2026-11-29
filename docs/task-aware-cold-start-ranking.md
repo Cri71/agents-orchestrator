@@ -44,14 +44,14 @@ of PR #69.
 
 ## Feature and policy contracts
 
-Each feature in version 1 is a value plus source. Missing values are null.
+Each feature in advisory version 2 is a value plus source. Missing values are null.
 Sources include explicit task requirements, Planner or tagger labels, existing
 task metadata, verified scope, operator replay hints and deterministic
 inference. The existing type/size/difficulty vocabulary is retained.
 Dependency count/depth, aggregate file count, context and output limits,
 capability and tool names, permission/scope and whether a quality floor
 was declared are captured when available. Direct operator hints can supply
-file count, reversibility, consequence and verification. Hints cannot alter
+file count, independently reviewed difficulty, reversibility, consequence and verification. Hints cannot alter
 recorded requirements. Differences between explicit requirements and Planner tags
 are recorded as conflicts. The representation contains no prompts, dependency IDs
 or filenames. It does not guess algorithmic complexity, domain or task difficulty
@@ -60,7 +60,10 @@ deterministic proxy for reversibility. It says nothing about consequences
 outside that worktree.
 
 Trivial/simple requires an easy, extra-small/small fix, test or documentation
-task with up to one known file and no dependencies. Hard Planner difficulty,
+task with one known file, zero dependencies, and root depth. The easy assessment
+must be confirmed by an explicit task requirement or an operator reviewing the
+task specification. Planner tags and worktree reversibility alone leave a
+small-looking task unknown. Hard difficulty,
 large changes, five or more named files, depth at least three or declared high
 consequence yield complex. Conflicting metadata, including easy difficulty
 with strong structural complexity signals, yields unknown. Remaining tasks
@@ -77,8 +80,8 @@ have no default effort preferences. These are operator policy assumptions.
 Estimates of dollars, elapsed time and correctness require measured evidence.
 Configurable priorities are keyed by policy and complexity and accept one
 effort per pair. Conflicts and unsupported versions are configuration errors.
-A Low prior always requires known reversibility and no explicit high
-consequence. Unknown complexity always falls back to the existing ranking.
+A Low prior always requires independently supplied difficulty, known
+reversibility and no explicit high consequence. Unknown complexity always falls back to the existing ranking.
 The advisory prior only applies to an admitted Codex Low/High pair for the
 same requested model and exact Registry binding with documented CLI support
 for both settings. Mixed providers, model families or effort scales retain
@@ -93,8 +96,12 @@ decision is rerun with the prior. A single admitted candidate, an abstention,
 an effort pin or a tie that cannot be distinguished retains the existing outcome.
 The sidecar records the original and experimental order, omissions, exclusions,
 the audit reason, feature provenance, policy version and configuration digest.
-Original v3 and adaptive v4 decision records keep their formats. Offline
-cold-start replay accepts v3 Worker decisions. Existing replay handles v4.
+Advisory version 2 also records a digest of the complete advisory payload.
+Router v3 and adaptive v4 keep their formats. A plain offline read of a stored
+advisory payload returns the recorded explanation, including legacy v1 advice.
+Explicit overrides produce a labelled counterfactual alongside the recorded
+advice. A Registry mismatch or a v2 advisory digest mismatch fails closed.
+The local digest checks consistency and is not a signature for exported data.
 
 ## CLI
 
@@ -107,9 +114,10 @@ orch routing cold-start --decision "$decision_json" --registry "$registry" --hin
 ```
 
 A hint file can contain
-`{"file_count":1,"reversibility":"reversible","verification":"independent"}`.
-`consequence` permits `low` or `high`. Without a hint override, a replay of a shadow
-sidecar reuses the recorded features. `--policy` overrides its saved policy.
+`{"file_count":1,"difficulty":"easy","reversibility":"reversible","verification":"independent"}`.
+`consequence` permits `low` or `high`. Specify difficulty only after reviewing the
+frozen task. Without overrides, replay returns the saved shadow explanation.
+`--policy` and `--hints` explicitly request a counterfactual.
 A custom policy file can contain
 `{"version":1,"preferences":{"balanced":{"simple":"low","complex":"high"}}}`.
 An empty preference map disables all effort priors. Omitting `--cold-start`
@@ -153,27 +161,32 @@ CLI version, authentication, permission, workspace, topology, protocol,
 environment, implementation and evaluator. The holdout window must have ended
 by the decision time. The adapter also discards training that had become stale
 at the recorded decision time. It uses the oldest eligible completion in the exact comparison
-scope as a conservative expiry time. Phase 7B gates and artifact formats stay
-unchanged. A ready pair can fill missing latency and independent-delivery
-reliability. Previously comparable metrics retain precedence. Cost estimates
+scope as a conservative expiry time. The existing Phase 7B gates and artifact
+formats apply. A ready pair can fill missing latency and independent-delivery
+reliability when neither is already comparable. If one is comparable, the
+advisor retains the existing comparison and skips supplementation. Cost estimates
 and reserves remain separate. The lookup runs only when explicitly requested
 offline. A rejected artifact can leave room for a prior and supplies no calibrated
 values.
 
 ### Future evidence lookup
 
-`EvidenceLookup.lookup(record, task, baseline)` returns a labelled
-`HistoricalProjection` with status, review reference, gate reasons and per-profile
-metric evidence on a common compatibility basis. Routing knows the admitted pair
-and requirements and neither opens an evidence Store nor queries backing tables.
-The artifact adapter is the initial implementation. A future database-backed
-adapter can query a frozen as-of calibration snapshot by scope and admitted
-profile identity and validate its review, coverage, intervals, freshness and
-provenance before exposing metrics. It can carry latency distributions,
-success, cost and token statistics in the calibration artifact. Only the
-dimensions and gates already accepted by the advisor may influence this version.
-A different storage backend does not require another ranker, Scheduler, Predictor
-or production execution path.
+`EvidenceLookup.snapshot()` supplies the existing portable observation artifact
+and fixed cutoff and holdout end. The advisor independently obtains the reviewed
+report digest and scope bindings. It validates and normalizes the observations,
+recomputes the existing Phase 7B report and checks readiness, report digest,
+cohort identity, decision time and expiry before constructing metric evidence.
+The lookup cannot supply a ready flag or ranking scores. The advisory review
+records the versioned report kind, review and observation digests, time windows,
+expiry, exact requested profiles, matched coverage, confidence intervals and
+structured reasons. Missing dimensions and applied dimensions are explicit.
+
+A future SQLite-backed adapter can retrieve a frozen set of observations for a
+reviewed calibration and supply the same snapshot. Registry, task stratum,
+authentication, CLI and runtime scope are checked in the shared validation
+path. The ranker does not open the evidence database. The Phase 7B report
+remains the authority on coverage and uncertainty. No database-specific
+interface is needed for this phase.
 
 ## Phase 7A archived replay
 
@@ -181,7 +194,9 @@ Use the original reviewed Registry and the three Automatic Rules Worker
 decisions (#2 in `03-A-C`, `06-B-C` and `09-C-C`). The frozen tasks and
 checkers provided the file counts and independent verification requirement.
 Reversibility is an operator-provided description of the disposable seed
-reset. Each recorded Planner task had zero dependencies at depth 1. Only the
+reset. The offline Task A replay adds an independently reviewed `easy` hint
+from the frozen one-file arithmetic task. Replay without that corroboration
+retains canonical High. Each recorded Planner task had zero dependencies at depth 1. Only the
 cost dimension was comparable and it tied. Latency and reliability were both
 absent. Context/output requirements, required tools, declared quality floor and
 consequence were unknown.
@@ -192,9 +207,10 @@ consequence were unknown.
 | B, label counts | code, medium, medium; 2 files | moderate, incomplete | High | High | no applicable prior, canonical identity |
 | C, dependency ordering | fix, medium, hard; 1 file | complex, incomplete | High | High | same selection explained by Balanced complex prior |
 
-Low for A is an unexecuted recommendation from this replay. The separately
-executed Fixed Low experiment and the earlier exploratory run retain their
-own provenance. The twelve controlled outcomes remain 10 independent
+Low for A is an unexecuted recommendation from this replay. In Phase 7A,
+Fixed Low failed Task A's independent acceptance while Direct Solo Low
+passed. Those are distinct treatments. The earlier exploratory run remains
+separate. The twelve controlled outcomes remain 10 independent
 deliveries and 9 operational passes. The Phase 7B report has one matching
 training pair per eligible stratum, zero held-out families and one missing
 Worker attribution. None supplies a ready historical projection. The replay
@@ -231,7 +247,7 @@ rules using synthetic development cases before opening held-out fixtures.
 
 | Held-out policy family | Difficulty target | Independent acceptance | Policy order |
 | --- | --- | --- | --- |
-| Boundary condition in a small library | simple | Signed and unsigned boundary regressions, untouched API, allowed diff paths | canonical, advisory |
+| Small configuration precedence regression | simple | Overrides, defaults, untouched API and allowed diff paths | canonical, advisory |
 | Parser and caller regression | complex | Reproduce failure, malformed inputs, compatibility and rollback checks | advisory, canonical |
 | Numerical convergence routine | complex | Reference solutions with pinned tolerances, singular inputs and deterministic convergence bounds | canonical, advisory |
 | Tabular deduplication and totals | moderate | Schema contract, missing values, permutation invariance and reference totals | advisory, canonical |
@@ -245,13 +261,42 @@ and keep the agreement stratum in the report. Do not select families using
 their execution outcomes.
 Both policies require the same eligible Worker set, Reviewer reserve, Low Planner
 and Reviewer, one Worker task, one Worker attempt and at most one Planner retry.
-To execute the advisory arm in a future separately approved experiment, use a
-reviewed disposable runner that computes both recommendations from the same
-pre-dispatch inputs. It must bind the assigned choice before Worker selection
-and repeat existing admission checks before executing. The shipped shadow
-option measures advice and agreement. It cannot execute a policy counterfactual.
-Freeze planner metadata for the paired decision comparison and record divergence
-if a subsequent end-to-end run replans. Keep those measurements separate.
+Before any model calls, build a disposable, audited Worker decision fixture
+for each task from preregistered task metadata and the same eligible profile
+pair. Use the existing eligibility and admission evaluation with the exact
+reviewed Registry, verified runtime facts, quote and mandatory Reviewer
+reserve. Compare the recorded baseline and offline advice on that fixture.
+Freeze both recommendations and identify disagreements before assignment.
+An abstention or a scope mismatch blocks the paired cell at preflight and
+belongs in the study ledger.
+
+Execute the assigned profile through the existing Phase 7A fixed-profile Rules
+entry point. Use a single `--agent "$assigned_worker"` entry, an unchanged Low
+`--planner "$low"` (which also selects the Reviewer), and explicit request-profile
+approval for both role profiles. Keep the rest of the frozen Phase 7A-style
+Rules configuration identical across arms.
+
+```sh
+approvals=(--allow-codex-request "$low")
+if [ "$assigned_worker" != "$low" ]; then
+  approvals+=(--allow-codex-request "$assigned_worker")
+fi
+orch --db "$cell_db" run - -C "$cell_checkout" --registry "$registry" \
+  --router rules --ranking-policy balanced --workspace shared --topology fanout \
+  --agents 1 --max-tasks 1 --max-attempts 1 --scheduler shadow --explore 0 \
+  --permissions edit --max-cost 0.15 --codex-input-tokens 50000 --codex-output-tokens 10000 \
+  --codex-auth subscription --planner "$low" --agent "$assigned_worker" \
+  "${approvals[@]}" --no-tui < "$task_file"
+```
+
+Use the trusted execution guard and isolated checker from the existing
+benchmark procedure. Rules revalidates admission and receipts at dispatch.
+This measures a frozen preassignment. Production still reruns its normal
+Planner. Record divergence from the frozen decision inputs and report
+disagreement-stratum results separately from the entire block. There is
+currently no supported live hook for handing a newly generated plan directly
+to this advisory ranker before dispatch. Validate the frozen-input builder
+and policy export on fake fixtures before seeking usage approval.
 
 There are 12 proposed cells, 36 expected task CLI invocations and a cap of 48
 with the configured Planner retry. At the historical 50k/10k planning envelope
