@@ -94,13 +94,15 @@ def readiness_report(data, cutoff, until):
     gaps = []
     for item in report["comparisons"]:
         training, holdout = item["matched_training"], item["matched_holdout"]
+        training_gap, holdout_gap = max(0, minimum - training), max(0, minimum - holdout)
         gaps.append({
             "comparison_sha256": item["comparison_sha256"],
             "matched_training": training, "matched_holdout": holdout,
             "training_overlap": training / item["training_union"] if item["training_union"] else None,
             "holdout_overlap": holdout / item["holdout_union"] if item["holdout_union"] else None,
-            "minimum_additional_training_families": max(0, minimum - training),
-            "minimum_additional_holdout_families": max(0, minimum - holdout),
+            "minimum_additional_training_families": training_gap,
+            "minimum_additional_holdout_families": holdout_gap,
+            "additional_arm_observations_if_starting_new_pairs": 2 * (training_gap + holdout_gap),
             "reasons": item["reasons"],
         })
     freshness = report["freshness_seconds"]
@@ -160,6 +162,8 @@ def run(args):
                           f"{result['distinct_declared_families']} declared case families")
                     for key, entry in result["coverage"].items():
                         print(f"{key}: {entry['known']}/{entry['denominator']}")
+                    for key, states in result["resource_coverage"].items():
+                        print(f"{key}: {states['partial']} partial, {states['missing']} missing")
                     for key, count in sorted(result["totals"].items()):
                         print(f"{key}: {count}")
                     return 0

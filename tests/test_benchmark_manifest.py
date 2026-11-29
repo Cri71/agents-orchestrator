@@ -76,3 +76,15 @@ def test_resume_never_reclaims_started_cell_and_limit_is_checked(tmp_path):
         with pytest.raises(ValueError, match="conflicting"):
             manifest.finish(archive, batch, id_, "passed", cell["expected"], "a"*64)
         assert {r["cell"]: r["status"] for r in manifest.status(archive, batch)}[id_] == "recorded"
+
+
+def test_status_rejects_self_sealed_result_without_claim(tmp_path):
+    from orch.evidence_archive import sealed
+
+    with Archive(tmp_path / "archive", initialize="synthetic") as archive:
+        plan = manifest.register(archive, specification())
+        batch = plan["sha256"]
+        cell = plan["cells"][0]
+        archive.publish(f"result-{batch}-{cell['id']}.json", sealed({"outcome": "passed"}))
+        with pytest.raises(ValueError, match="invalid launch claim"):
+            manifest.status(archive, batch)

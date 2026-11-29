@@ -301,10 +301,10 @@ class Supervisor:
         return self.run_id
 
     def _collect_evidence(self, config, *, register=False):
-        from .evidence_archive import Archive
-        from .evidence_collection import capture, marker
-
         try:
+            from .evidence_archive import Archive
+            from .evidence_collection import capture, marker
+
             if register:
                 checkout = repo_root(self.cfg.cwd) or self.cfg.cwd.resolve()
                 if self.cfg.evidence_archive.resolve().is_relative_to(checkout.resolve()):

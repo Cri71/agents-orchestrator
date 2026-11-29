@@ -7,7 +7,7 @@ run has written its final execution outcome. The archive adds no SQLite table.
 ## Daily-use quick start
 
 Choose paths outside all agent workspaces, on a filesystem supporting private
-directories, hard links and fsync. Keep the archive and database between package
+directories, advisory locks, atomic rename and fsync. Keep the archive and database between package
 upgrades. The examples use a new local directory and an explicit Store.
 
 ```sh
@@ -136,8 +136,13 @@ availability, checkpoint flag, sanitized record, optional Phase 7B row and
 content SHA-256. A private `archive.json` holds the random namespace, schema
 and mode. Each registered execution gets a fresh random uid before it runs.
 The identity is the digest of provenance, source and uid. Numeric run IDs can
-repeat across Stores, restored backups retain the execution marker, and new
-identical prompts remain distinct runs. Use a separate archive for each daily
+repeat across Stores. The observational Phase 7B bridge carries a
+`run_id/uid` source-run key, while the native record keeps the numeric
+Store ID for local lookup. Restored backups retain the execution marker, and
+new identical prompts remain distinct runs. Divergent finalized copies of
+one registered run conflict under the same identity. Older native archive
+rows with numeric bridge keys are normalized on preparation without changing
+the stored original or its acceptance binding. Use a separate archive for each daily
 data source when source-level monitoring is important. Controlled cells keep
 their Phase 7B source, unit and identity, including cells that never had a
 production attempt. Declare case families separately from attempt identities.
@@ -152,17 +157,24 @@ Additional evaluations can be retained externally with their proofs. They do
 not count as independent runs; a future label store may record them without
 choosing a winner automatically.
 
-Publication serializes canonical JSON, writes a private staged inode, fsyncs
-it, links it without replacing a destination, and fsyncs the directory.
-Readers reject symlink and nonregular objects, unsafe owner/mode, wrong schema,
-digest, identity or an invalid embedded projection. Directory canonicalization
-rejects symlinked resolution. A crash before publication can leave an ignored
-`.stage-*` file. Live authoritative files are only the committed names.
-The archive intentionally trusts the local OS account and canonical directory
-ancestors. Same-account modification, including making private hard links or
-forging a checksum, cannot authenticate a source. Run acceptance outside the
+Publication locks the private archive directory, checks the destination,
+writes and fsyncs a staged inode, atomically renames it, and fsyncs the
+directory. Concurrent exporters use the same lock. A repeated export syncs
+the directory again, including after a process stopped just after rename.
+Controlled imports serialize source-run uniqueness validation and publication.
+A stopped import can be retried with the same manifest. A stopped publication
+can leave an ignored `.stage-*` file. Verify or export only committed names.
+Directory components are opened without following symlinks. Readers reject
+symlinks, multiply linked files, nonregular objects, unsafe owner or mode,
+wrong schema, digest, identity, and invalid embedded projections. Use
+ordinary copies for backups. The archive trusts the local OS account
+and uses cooperative locks. A digest checks integrity against known bytes
+and cannot authenticate a source or protect against same-account forgery. Run acceptance outside the
 candidate's write scope. The archive is rejected inside the run checkout.
-If the selected backend or permission mode can write outside that checkout,
+For a new label on a controlled cell, the original cell must already carry
+its artifact and evaluator binding. An observational attestation with no
+prior delivery binding relies on the trusted operator to match the externally
+evaluated artifact to the run. If the selected backend or permission mode can write outside that checkout,
 use a separately protected evaluator/archive context and a separate OS account
 where independent adversarial isolation is required. There is no new trusted
 online execution mechanism.

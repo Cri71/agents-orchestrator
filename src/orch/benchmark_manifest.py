@@ -27,9 +27,11 @@ def freeze(spec):
     cells, seen, cases = [], set(), set()
     content = {k: spec[k] for k in ("seed", "implementation", "registry", "runtime", "max_invocations")}
     family_counter = {"training": 0, "holdout": 0}
+    for family in spec["families"]:
+        fields(family, "family window seed_commit goal evaluator arms", "invalid case definition")
+        require(is_hash(family["family"]) and family["window"] in family_counter, "invalid case identity")
     families = sorted(spec["families"], key=lambda f: (f["window"] == "holdout", f["family"]))
     for family in families:
-        fields(family, "family window seed_commit goal evaluator arms", "invalid case definition")
         key, window = family["family"], family["window"]
         require(is_hash(key) and key not in seen and window in family_counter
                 and is_hash(family["seed_commit"], COMMIT) and is_hash(family["goal"])
@@ -110,15 +112,14 @@ def claim(archive, batch, id_):
     """A caller may launch only after the unique first claim. No implicit retries."""
     plan = _load(archive, batch)
     cell = _cell(plan, id_)
-    record = sealed({"kind": "orch_benchmark_claim_v1", "batch": batch, "cell": id_, "maximum": cell["maximum"]})
-    return archive.publish(f"claim-{batch}-{id_}.json", record)
+    return archive.publish(f"claim-{batch}-{id_}.json", _claim_document(batch, cell))
 
 
-def finish(archive, batch, id_, outcome, launches, artifact):
-    cell = _cell(_load(archive, batch), id_)
-    claimed = archive.read(f"claim-{batch}-{id_}.json")
-    require(claimed["batch"] == batch and claimed["cell"] == id_ and claimed["maximum"] == cell["maximum"],
-            "invalid launch claim")
+def _claim_document(batch, cell):
+    return sealed({"kind": "orch_benchmark_claim_v1", "batch": batch, "cell": cell["id"], "maximum": cell["maximum"]})
+
+
+def _result(batch, cell, outcome, launches, artifact):
     require(outcome in ("passed", "failed", "interrupted", "abstained", "cancelled", "invalid")
             and (is_hash(artifact) or artifact is None and outcome != "passed"),
             "invalid cell result")
@@ -128,8 +129,14 @@ def finish(archive, batch, id_, outcome, launches, artifact):
                 "cell exceeded its invocation ceiling")
     else:
         require(outcome in ("interrupted", "invalid", "cancelled"), "launch count unavailable")
-    result = sealed({"kind": "orch_benchmark_result_v1", "batch": batch, "cell": id_,
-                     "outcome": outcome, "launches": launches, "artifact": artifact})
+    return sealed({"kind": "orch_benchmark_result_v1", "batch": batch, "cell": cell["id"],
+                   "outcome": outcome, "launches": launches, "artifact": artifact})
+
+
+def finish(archive, batch, id_, outcome, launches, artifact):
+    cell = _cell(_load(archive, batch), id_)
+    require(archive.read(f"claim-{batch}-{id_}.json") == _claim_document(batch, cell), "invalid launch claim")
+    result = _result(batch, cell, outcome, launches, artifact)
     archive.publish(f"result-{batch}-{id_}.json", result)
     return result
 
@@ -137,7 +144,19 @@ def finish(archive, batch, id_, outcome, launches, artifact):
 def status(archive, batch):
     plan = _load(archive, batch)
     names = set(archive.names())
-    return [{"cell": c["id"],
-             "status": ("recorded" if f"result-{batch}-{c['id']}.json" in names else
-                        "claimed_do_not_rerun" if f"claim-{batch}-{c['id']}.json" in names else "unstarted")}
-            for c in plan["cells"]]
+    cells = []
+    for cell in plan["cells"]:
+        id_ = cell["id"]
+        result, claim_name = f"result-{batch}-{id_}.json", f"claim-{batch}-{id_}.json"
+        state = "unstarted"
+        if claim_name in names or result in names:
+            require(claim_name in names and archive.read(claim_name) == _claim_document(batch, cell),
+                    "invalid launch claim")
+            state = "claimed_do_not_rerun"
+        if result in names:
+            doc = archive.read(result)
+            require(doc == _result(batch, cell, doc["outcome"], doc["launches"], doc["artifact"]),
+                    "invalid cell result binding")
+            state = "recorded"
+        cells.append({"cell": id_, "status": state})
+    return cells

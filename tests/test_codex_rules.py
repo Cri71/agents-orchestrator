@@ -799,3 +799,51 @@ async def test_disposable_rules_capture_has_requested_projection(rules, store, t
         assert projected["label"]["verdict"] == "functional_pass"
         assert projected["provenance"] == "observational"
         assert all(a["provider_confirmed"] is None for a in original["record"]["attempts"])
+
+
+@pytest.mark.parametrize(("mode", "final", "projected"), [
+    (None, "done", "completed"),
+    ("review-failure", "failed", "infrastructure_failure"),
+])
+async def test_collection_equivalent_rules_dispatch_across_independent_stores(rules, tmp_path, mode, final, projected):
+    from contextlib import closing
+
+    from orch.evidence_archive import Archive
+    from orch.evidence_collection import observations, prepared
+    from orch.store import Store
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A)
+    scenario(binary, tasks=1, mode=mode)
+    path = tmp_path / "archive"
+    with Archive(path, initialize="observational"):
+        pass
+    cfg = replace(cfg, profiles=[A], agents=1, codex_request_profiles=(A,), checks=["true"], require_checks=True)
+    traces = []
+    for n, archive_path in enumerate((None, path, path)):
+        db = tmp_path / f"fresh-{n}.db"
+        offset = len(calls(binary))
+        with closing(Store(db)) as store:
+            sup = Supervisor(replace(cfg, db_path=db, evidence_archive=archive_path), store)
+            rid = await sup.run("same fixture plan request")
+            assert rid == 1 and sup.phase == final
+            run = store.run(rid)
+            decisions = [store.routing_decision(a["routing_decision_id"]) for a in store.attempts(rid)]
+            traces.append({
+                "calls": [(c["role"], c["model"], c["effort"]) for c in calls(binary)[offset:]],
+                "run": [run[k] for k in ("status", "topology", "workspace", "budget_stop")],
+                "tasks": [tuple(t[k] for k in ("key", "depends_on", "status", "attempts")) for t in store.tasks(rid)],
+                "attempts": [tuple(a[k] for k in ("role", "agent", "backend", "model", "effort", "status", "retry_reason",
+                                                 "merge_status")) for a in store.attempts(rid)],
+                "checks": [(c["kind"], c["passed"]) for c in store.checks(rid)],
+                "reservations": [d["reservation"] for d in decisions],
+            })
+    assert traces[0] == traces[1] == traces[2]
+    with Archive(path) as archive:
+        docs = list(observations(archive))
+        assert len(docs) == 2 and all(d["record"]["status"] == final for d in docs)
+        rows = prepared(archive)["rows"]
+        assert len(rows) == 2
+        assert len({r["source"] for r in rows}) == 1
+        assert len({r["original_id"] for r in rows}) == 2
+        assert all(r["execution"] == projected and r["label"] is None for r in rows)

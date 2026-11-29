@@ -34,13 +34,10 @@ the tested scope narrow enough to obtain a meaningful concurrent
 frontier in the second family. A one-task family measures overhead and
 does not establish parallel throughput.
 
-Use three cells for each family with one shared Low reference, one
-single-slot High comparison, and a third assignment as follows.
-For the two-task family, the third cell is two-slot Low. For the
-one-task family, treat the third cell as a reserved optional objective;
-skip it if no distinct useful assignment was preregistered. The
-smallest initial approval therefore covers **five cells**, two and three
-respectively. A cold-start disagreement that maps to one of the frozen
+Use two cells for the one-task family and three for the two-task family.
+Each uses a shared single-slot Low reference and a single-slot High
+comparison. The two-task family also runs two-slot Low. The initial
+approval therefore covers **five cells**. A cold-start disagreement that maps to one of the frozen
 single-slot profiles can reuse that cell with the recorded policy
 assignment. No additional disagreement execution is justified solely
 to fill a table.
@@ -118,10 +115,18 @@ its own strict arms. Keep model/topology/combined outcomes distinct.
 Phase 7E validates the frozen assignment/reference/cap/resume ledger
 and archive bridge with deterministic fixtures. It reuses the Phase 7A
 runner and existing fake-agent paths. It does not ship a universal
-real-workload executor for new families. A tested frozen-input-to-launch
-adapter for each new family and a separately reviewed execution approval
-remain prerequisites. Do not implement that by enabling policy or
-topology advice for production dispatch.
+real-workload executor for new families. The new cases still need committed seed bundles, goals, protected checks and
+an approved mapping from each frozen assignment to exact runner settings.
+Validate the mapping with fake CLI agents, including actual one- and two-slot
+launches, clean checkout restoration, access to only the permitted workspace,
+and enforcement of the task ceiling before Worker dispatch. The established
+Rules options `--max-tasks` and `--max-attempts` can bind those ceilings.
+The ledger validates recorded counts and preserves launch claims. It cannot
+enforce limits on an external process or verify a checker from a provided
+digest alone. The historical runner binds its own fixed A/B/C case table.
+A reusable trusted connection between arbitrary assignments and its protected
+checkout, checker and prelaunch controls is beyond this review. The first
+batch remains a protocol awaiting offline binding and separate approval.
 
 The Phase 7A Task C Fixed Low bytecode artifact remains an integrity
 failure, with unknown functional correctness. For a new protocol version,
@@ -175,10 +180,14 @@ Direct Solo and controlled archives remain first-class records without
 fictional production attempts.
 
 Once imported counts and readiness reports match the portable baseline,
-materialize a reviewed read-only snapshot per compatible cohort. The
-database-backed adapter implements `EvidenceLookup.snapshot()` using a
-bounded indexed scope query. Strengthen its report-type-specific validator
-for a future topology artifact. It needs actual strategy/concurrency,
+materialize a reviewed read-only snapshot per compatible cohort. The database-backed adapter implements `EvidenceLookup.snapshot()` using a
+bounded indexed scope query for a single materialized candidate. Phase 7C
+currently reconstructs the requested-profile report from the returned
+`CalibrationSnapshot` and compares it with the independently supplied review
+digest. Keep that check for the first offline implementation. Any future
+prevalidated snapshot fast path must preserve the independent digest, binding,
+readiness and freshness checks. Strengthen the report-type-specific validator
+before accepting a future topology artifact. It needs actual strategy/concurrency,
 profile and all role scopes, graph/ownership strata and integration failure
 coverage, timing/usage completeness, preserved labels and paired held-out
 families, freshness and confidence/coverage checks. No profile-only report
@@ -233,3 +242,84 @@ took 1.71/1.74 s per batch, quality reporting 0.97/1.01 s and requested-profile
 preparation 1.91/1.99 s. Batch timings use five repeats and include local
 filesystem effects. Capture uses an indexed single-run read and does not
 scan the archive. Synthetic timings measure collection work only.
+
+## Phase 8A implementation handoff
+
+The reviewed Schema v4 relationships use Store-local IDs. In particular,
+`runs.registry_snapshot_id` references `model_registry_snapshots.id`,
+`routing_decisions.run_id` references `runs.id`, and
+`attempts.routing_decision_id` is a unique nullable link.
+`routing_decisions` orders decisions by its unique `(run_id, sequence_no)`
+pair. The `task_outcomes` view derives internal outcomes and supplies no
+independent labels. Benchmark result references carry the local benchmark
+and execution IDs when present. Keep all these joins local to the Store.
+
+1. Import into a disposable Schema v4 copy. Take one SQLite backup and
+   copy the original archive, then record both inventory and digests.
+   Resolve external observations without a local FK. When linking an
+   observation to an existing run, require the archived source namespace,
+   uid and run marker to match. A numeric run ID alone is insufficient.
+2. Create logical source bindings, observations and independent labels.
+   Reuse the archive observation ID as the observation primary key,
+   enforce uniqueness of source, provenance and execution unit, and add
+   foreign keys from labels to observations. Compare digests on conflict.
+   The local run link is optional. Preserve original execution, label
+   evaluation and evidence availability timestamps, plus importer receipt
+   time for audit. An identical re-import must retain its first receipt
+   time. Use evidence availability and the frozen cutoff for replay.
+3. Verify source-count, outcome, coverage and requested-profile report
+   parity, including twice-imported pilot records, overlapping run IDs,
+   divergent backups, an unlabelled failed run and a late label. Quarantine
+   conflicts with scoped reason codes. Keep the original and derived
+   records in separate transactions or records with recoverable state.
+4. Store only materialized calibration candidates and independent review
+   bindings once the portable and SQL reports agree. Index the exact strategy
+   or profile scope, task stratum, cutoff and closed holdout. Fetch one
+   reviewed snapshot by digest and scope, then validate freshness and
+   readiness. Never recompute over the full production history at dispatch.
+   Keep strategy-level topology evidence ineligible until complete role
+   profiles, graph/integration scope and paired concurrency evidence have
+   their own validated report contract.
+
+## Independent pre-PR review
+
+The review verified the original Phase 7E commit against the PR #71 merge.
+It corrected the Phase 7B bridge's numeric run-ID collision across independent
+Stores and moved it onto the native capture's SQLite read snapshot. Archive
+publication now rejects hard-linked and special files, serializes competing
+publishers and makes a repeated export durable if the first process stopped
+after rename. Controlled imports check source-run uniqueness under a lock.
+A controlled cell needs an existing artifact/evaluator binding for a new
+acceptance label. The archive filters structured secret markers and retains
+allowlisted context mismatch categories. Quality now reports explicit partial
+and missing resource counts, independent delivery coverage and censored
+wall timing. Ledger status validates result and claim content before reporting
+completion.
+
+The full Python 3.10 and 3.13 suites each passed 898 tests in WSL with
+required isolation and zero skips. The nine dedicated Bubblewrap tests
+passed. Both clean wheel installs passed dependency, compilation and CLI
+smoke checks. Ruff matched main at 95 existing findings. Fake Rules traces
+matched with collection disabled and enabled, including role/model/effort,
+task and check outcomes, routing reservations and mandatory Reviewer
+failure. The historical harness passed all 12 fake cells when run with its
+protected fixture path restored in the disposable copy. The synthetic
+first-batch manifest independently verified five cells, 18 expected and 23
+maximum launches. The first new real batch still lacks executable bindings.
+
+Equivalent fresh standalone Python 3.10 smoke trials passed 3/3 on main
+and 3/3 on the feature branch. Both also passed with the repository PIDFD
+watcher. The earlier 1/3 and 2/3 failure counts remain recorded. These
+limited trials do not establish equivalence or a new lifecycle regression.
+
+Review overhead on WSL2/Python 3.13, in milliseconds. Per-run capture
+includes a single Store snapshot and durable publication to a local archive.
+Reconciliation measures a disk-backed Store and repeated exports. Each
+batch result uses five samples. No model work is measured.
+
+| Observations | Capture median / p90 per run | Reconciliation median / p90 per batch |
+| ---: | ---: | ---: |
+| 10 | 2.81 / 3.23 | 4.22 / 4.49 |
+| 100 | 3.07 / 3.41 | 20.69 / 21.52 |
+| 1,000 | 2.78 / 3.13 | 181.49 / 185.84 |
+| 10,000 | 2.85 / 3.20 | 1846.97 / 1932.64 |

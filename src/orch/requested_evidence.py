@@ -442,7 +442,9 @@ def capture(store, run_id, source, implementation, environment, available, *, de
     from .store import SCHEMA_VERSION
 
     require(store.schema_version() == SCHEMA_VERSION, "capture requires the current Store schema")
-    store.conn.execute("BEGIN")
+    owns_snapshot = not store.conn.in_transaction
+    if owns_snapshot:
+        store.conn.execute("BEGIN")
     try:
         run = store.run(run_id)
         require(run is not None and run["finished_at"] is not None, "capture requires a finalized run")
@@ -488,7 +490,8 @@ def capture(store, run_id, source, implementation, environment, available, *, de
                 special[row["role"]] = normalized
         abstentions = len(store.routing_abstentions(run_id))
     finally:
-        store.conn.rollback()
+        if owns_snapshot:
+            store.conn.rollback()
     # Store attempts are in ID order. Only the latest attempt of each
     # task can explain unresolved execution failure.
     terminal = list(workers.values())

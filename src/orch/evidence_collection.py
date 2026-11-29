@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import Counter
+from itertools import chain
 from uuid import uuid4
 
 from . import requested_evidence as requested
@@ -20,7 +21,7 @@ LABEL = "orch_execution_acceptance_v1"
 FORMAL = requested.VERDICTS
 MANUAL = {"manual_pass", "manual_failure"}
 TERMINAL = {"done", "partial", "failed", "cancelled"}
-PRIVATE = re.compile(r"^(?:sk[-_]|gh[pousr]_|github_pat_|eyJ|bearer|sess[-_]|acct[-_])", re.IGNORECASE)
+PRIVATE = re.compile(r"^(?:sk[-_]|gh[pousr]_|github_pat_|eyJ|bearer|sess[-_]|(?:acct|account|user|org|proj)[-_]|AKIA[A-Z0-9]{16}$)", re.IGNORECASE)
 
 
 def symbol(value):
@@ -46,6 +47,10 @@ def amount(value):
 
 def allow(value, choices):
     return value if value in choices else None
+
+
+def context_category(value):
+    return value if value in requested.CONTEXT_CODES else None
 
 
 def optional(fn):
@@ -85,7 +90,7 @@ ATTEMPT = {
     "tokens": counts(*TOKEN_KEYS), "recorded_tokens": counts("input_tokens", "output_tokens", "cache_read_tokens",
                                                             "cache_write_tokens"),
     "cache_in_input": flag, "partial_token_subtotals": counts(*TOKEN_KEYS),
-    "api_equivalent_usd": amount, "reported_cost_usd": amount, "context_changes": [symbol],
+    "api_equivalent_usd": amount, "reported_cost_usd": amount, "context_changes": [context_category],
 }
 ADVICE = {
     **symbols("reason", "complexity", "availability", "topology", "strategy"),
@@ -95,6 +100,7 @@ ADVICE = {
 ROUTING = {
     **counts("id", "task", "version"), **symbols("role", "reason"), "policy": hash_value, "registry": hash_value,
     "selected": optional(PROFILE), "baseline": optional(PROFILE), "abstained": flag,
+    "context_changes": [context_category],
     "candidates": [{"profile": PROFILE, **symbols("eligibility", "admission"), "reasons": [symbol]}],
     "reservation": {"worker_usd": amount, "reviewer_usd": amount, "state": symbol},
     "cold_start": optional(ADVICE),
@@ -119,11 +125,34 @@ def marker(archive):
     return {"source": archive.manifest["source"], "mode": archive.manifest["mode"], "uid": digest(uuid4().hex)}
 
 
+def _record_projection(record):
+    clean = project(record, RECORD)
+    # Earlier v1 records omitted mismatch categories on routing decisions.
+    if clean and isinstance(record.get("routing"), list):
+        for old, new in zip(record["routing"], clean["routing"]):
+            if isinstance(old, dict) and "context_changes" not in old:
+                new.pop("context_changes")
+    return clean
+
+
+def _source_run(record, uid):
+    return f"{record['run_id']}/{uid}"
+
+
+def _portable_original(doc, row):
+    if row and doc["record"]:
+        return {**row, "original_id": _source_run(doc["record"], doc["uid"])}
+    return row
+
+
 def _same_observation(a, b):
     def content(doc):
-        return {**{k: v for k, v in doc.items() if k not in ("available_at", "sha256", "requested")},
-                "requested": ({k: v for k, v in doc["requested"].items() if k != "available_at"}
-                              if doc["requested"] else None)}
+        row = _portable_original(doc, doc["requested"])
+        record = doc["record"]
+        if record:
+            record = {**record, "routing": [{"context_changes": [], **r} for r in record["routing"]]}
+        return {**{k: v for k, v in doc.items() if k not in ("available_at", "sha256")},
+                "record": record, "requested": {k: v for k, v in row.items() if k != "available_at"} if row else None}
     return content(a) == content(b)
 
 
@@ -140,7 +169,7 @@ def validate(doc):
                       "invalid observation identity")
     if doc["record"] is not None:
         record = doc["record"]
-        requested.require(doc["provenance"] != "controlled" and project(record, RECORD) == record
+        requested.require(doc["provenance"] != "controlled" and _record_projection(record) == record
                           and record["schema"] == SCHEMA_VERSION and record["run_id"] is not None
                           and record["started_at"] is not None and record["started_at"] <= doc["available_at"]
                           and (record["finished_at"] is None) == doc["checkpoint"]
@@ -159,18 +188,28 @@ def validate(doc):
                                   for a in record["attempts"])
                           and all((a["confirmed"] is None) == (a["identity_level"] != "request_verified")
                                   and (a["confirmed"] is None or a["confirmed"] == a["requested"]
-                                       and a["started"] is True and a["process_status"] == "ok")
+                                       and a["started"] is True and a["process_status"] == "ok"
+                                       and a["cli_version"] and a["requested"]["backend"] == "codex"
+                                       and a["auth"] in ("subscription", "api-key") and a["auth"] == record["auth"]
+                                       and not a["context_changes"] and not requested.context_failure(a["reason"]))
                                   for a in record["attempts"]), "contradictory execution record")
     if doc["requested"] is not None:
         row = requested.validate_row(doc["requested"])
         requested.require(not doc["checkpoint"] and row["label"] is None and row["source"] == doc["source"]
                           and row["unit"] == doc["uid"] and row["provenance"] == doc["provenance"]
                           and row["available_at"] == doc["available_at"], "invalid requested-profile binding")
-        requested.require(all(v is None or symbol(v) == v for a in row["attempts"]
-                              for p in (a["requested"], a["confirmed"]) if p
-                              for v in p.values()), "sensitive requested profile")
+        scope = row["scope"]
+        portable_symbols = chain(row["original_id"].split("/"), (row["strategy"],),
+                                 row["task"].values(), (scope[k] for k in ("workspace", "permission", "topology")),
+                                 (a[k] for a in row["attempts"] for k in ("cli_version", "reason", "status",
+                                                                          "process_status", "invocation_status")),
+                                 (v for a in row["attempts"] for p in (a["requested"], a["confirmed"]) if p
+                                  for v in p.values()))
+        requested.require(all(v is None or symbol(v) == v for v in portable_symbols), "sensitive requested metadata")
         if doc["record"] is not None:
-            requested.require(row["original_id"] == str(doc["record"]["run_id"]), "incorrect run binding")
+            requested.require(row["original_id"] in (_source_run(record, doc["uid"]), str(record["run_id"]))
+                              and row["started_at"] == record["started_at"]
+                              and row["finished_at"] == record["finished_at"], "incorrect run binding")
     requested.require(doc["record"] is not None or (
         doc["provenance"] == "controlled" and doc["requested"] is not None), "missing observation record")
     return doc
@@ -203,6 +242,7 @@ def _routing(row):
             "registry": data.get("registry_hash"), "reason": data.get("reason"),
             "selected": mapping(data.get("selection")).get("profile"),
             "baseline": data.get("recommendation"), "abstained": data.get("abstained"),
+            "context_changes": data.get("context_changes", []),
             "candidates": [{
                 "profile": c.get("profile"), "eligibility": c.get("eligibility"),
                 "admission": mapping(c.get("budget_admission")).get("status"),
@@ -213,13 +253,17 @@ def _routing(row):
             "cold_start": _advice(data.get("cold_start"), data.get("cold_start_sha256"))}
 
 
-def _attempt(row, accepted):
+def _attempt(row, accepted, auth):
     facts = mapping(mapping(json.loads(row["result_json"] or "{}")).get(KEY))
     process, request, usage, identity = (mapping(facts.get(k)) for k in
                                          ("process", "codex_request", "usage", "identity"))
     asked = {"backend": row["backend"], "model": row["model"], "effort": row["effort"]}
     local = mapping(request.get("locally_confirmed"))
-    verified_request = (request.get("evidence_level") == "request_verified" and request.get("status") == "ok"
+    cli_version = mapping(facts.get("context")).get("cli_version_probe")
+    verified_request = (asked["backend"] == "codex" and auth in ("subscription", "api-key")
+                        and request.get("authentication") == auth and symbol(cli_version) is not None
+                        and request.get("evidence_level") == "request_verified" and request.get("status") == "ok"
+                        and not requested.context_failure(row["retry_reason"])
                         and process.get("started") is True and process.get("status") == "ok"
                         and request.get("requested") == local == {"model": asked["model"], "effort": asked["effort"]}
                         and all(symbol(v) for v in local.values()) and not request.get("context_changes"))
@@ -229,7 +273,7 @@ def _attempt(row, accepted):
             "reason": row["retry_reason"], "queue_ms": row["queue_wait_ms"], "requested": asked,
             "identity_level": identity_level, "confirmed": {**local, "backend": row["backend"]} if verified_request else None,
             "stream_reported": {**observed, "backend": row["backend"]} if observed["model"] else None,
-            "auth": request.get("authentication"), "cli_version": mapping(facts.get("context")).get("cli_version_probe"),
+            "auth": request.get("authentication"), "cli_version": cli_version,
             "started": process.get("started"), "process_status": process.get("status"),
             "timing": ("censored" if row["finished_at"] is None or (process.get("status") or row["status"])
                        in requested.INTERRUPTED_PROCESS_STATES else "measured" if row["wall_ms"] is not None else "unknown"),
@@ -279,7 +323,7 @@ def capture(store, run_id, archive, *, now=None, checkpoints=False):
         accepted = {t["accepted_attempt_id"] for t in tasks}
         registry = store.conn.execute("SELECT content_hash FROM model_registry_snapshots WHERE id=?",
                                       (run["registry_snapshot_id"],)).fetchone()
-        attempts = [project(_attempt(a, accepted), ATTEMPT) for a in store.attempts(run_id)]
+        attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in store.attempts(run_id)]
         topology = mapping(cfg.get("topology_advice"))
         def stage(name):
             entry = mapping(topology.get(name))
@@ -314,22 +358,21 @@ def capture(store, run_id, archive, *, now=None, checkpoints=False):
             "checks": [{"attempt": c["attempt_id"], "wall_ms": c["wall_ms"], "kind": c["kind"],
                         "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
         }, RECORD)
+        converted = None
+        if (not checkpoint and mode == "observational" and record["implementation"]
+                and record["router"] == "rules" and record["auth"] and record["registry"]
+                and all(a["requested"]["backend"] == "codex" for a in record["attempts"])):
+            try:
+                row, = requested.capture(store, run_id, source_id, record["implementation"], record["runtime"],
+                                         available)["rows"]
+                normalized = {**row, "unit": uid, "original_id": _source_run(record, uid)}
+                converted = {**normalized, "id": requested.identity(normalized)}
+                # A portable row with unsupported or sensitive attribution stays out of calibration.
+                validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
+            except (ValueError, KeyError, TypeError, OverflowError):
+                converted = None
     finally:
         store.conn.rollback()
-
-    converted = None
-    if (not checkpoint and mode == "observational" and record["implementation"]
-            and record["router"] == "rules" and record["auth"] and record["registry"]
-            and all(a["requested"]["backend"] == "codex" for a in record["attempts"])):
-        try:
-            row, = requested.capture(store, run_id, source_id, record["implementation"], record["runtime"],
-                                     available)["rows"]
-            normalized = {**row, "unit": uid}
-            converted = {**normalized, "id": requested.identity(normalized)}
-            # A portable row with unsupported or sensitive attribution stays out of calibration.
-            validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
-        except (ValueError, KeyError, TypeError, OverflowError):
-            converted = None
     doc = validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
     if checkpoint:
         name = f"checkpoint-{id_}-{digest(record)}.json"
@@ -348,18 +391,21 @@ def _document(mode, source, uid, id_, available, checkpoint, record, requested_r
 
 def controlled(archive, artifact):
     requested.require(archive.manifest["mode"] == "observational", "synthetic archive cannot import controlled rows")
-    for row in artifact["rows"]:
-        requested.require(row["provenance"] == "controlled", "controlled import requires controlled observations")
-    requested.artifact([d["requested"] for d in observations(archive) if d["provenance"] == "controlled"]
-                       + artifact["rows"])
-    for row in artifact["rows"]:
-        doc = validate(_document("controlled", row["source"], row["unit"], row["id"], row["available_at"],
-                                 False, None, {**row, "label": None}))
-        archive.publish(f"controlled-{row['id']}.json", doc, equivalent=_same_observation)
-        if row["label"] is not None:
-            label = row["label"]
-            attach(archive, row["id"], label["verdict"], label["artifact"], label["protocol"],
-                   label["evidence"], label["observed_at"], label["available_at"], imported=label)
+    with archive.import_lock():
+        docs = []
+        for row in artifact["rows"]:
+            requested.require(row["provenance"] == "controlled", "controlled import requires controlled observations")
+            docs.append(validate(_document("controlled", row["source"], row["unit"], row["id"], row["available_at"],
+                                           False, None, {**row, "label": None})))
+        requested.artifact([_row_with_label(d, accepted_label(archive, d))
+                            for d in observations(archive) if d["provenance"] == "controlled"]
+                           + artifact["rows"])
+        for doc, row in zip(docs, artifact["rows"]):
+            archive.publish(f"controlled-{doc['id']}.json", doc, equivalent=_same_observation)
+            if row["label"] is not None:
+                label = row["label"]
+                attach(archive, row["id"], label["verdict"], label["artifact"], label["protocol"],
+                       label["evidence"], label["observed_at"], label["available_at"], imported=label)
 
 
 def observation(archive, id_):
@@ -381,7 +427,7 @@ def observation(archive, id_):
 def _row_with_label(doc, label):
     if not doc["requested"]:
         return None
-    row = doc["requested"]
+    row = _portable_original(doc, doc["requested"])
     if label and label["result"]["verdict"] in FORMAL:
         verdict = label["result"]
         row = {**row, "artifact": verdict["artifact"], "evaluator": verdict["protocol"],
@@ -429,6 +475,8 @@ def validate_label(doc, label):
                       and base["finished_at"] <= r["observed_at"] <= r["available_at"]
                       and all(requested.is_hash(r[k]) for k in ("artifact", "protocol", "evidence")),
                       "incompatible acceptance record")
+    requested.require(doc["provenance"] != "controlled" or doc["requested"]["artifact"] is not None,
+                      "controlled observation has no recorded delivery binding")
     if doc["requested"] and doc["requested"]["artifact"] is not None:
         requested.require(r["artifact"] == doc["requested"]["artifact"]
                           and r["protocol"] == doc["requested"]["evaluator"], "acceptance scope mismatch")
@@ -484,8 +532,11 @@ def quality(archive, as_of):
     dims = {k: Counter() for k in ("provenance", "source", "backend", "model", "effort", "task_category",
                                    "topology", "cli_version", "outcome", "compatibility")}
     reasons, totals = Counter(), Counter()
-    coverage = Counter(dict.fromkeys(("independent_acceptance", "functional_label", "worker_attribution",
-                                      "tokens", "api_equivalent_cost", "latency", "structural_metadata", "manual_acceptance"), 0))
+    coverage = Counter(dict.fromkeys(("independent_acceptance", "independent_delivery", "functional_label",
+                                      "worker_attribution", "tokens", "api_equivalent_cost", "latency",
+                                      "structural_metadata", "manual_acceptance"), 0))
+    resource_states = {k: Counter(dict.fromkeys(("complete", "partial", "missing"), 0))
+                       for k in ("tokens", "api_equivalent_cost")}
     families, seen = set(), set()
     for doc in observations(archive):
         if doc["checkpoint"]:
@@ -524,16 +575,33 @@ def quality(archive, as_of):
         flags = {
             "independent_acceptance": verdict in FORMAL - {"unknown"},
             "functional_label": verdict in ("functional_pass", "functional_failure"),
+            "independent_delivery": verdict in ("functional_failure", "integrity_failure")
+            or verdict == "functional_pass" and result["integrity"] is True,
             "manual_acceptance": verdict in MANUAL,
             "worker_attribution": compatible_profile(row) is not None if row else
             bool(worker) and all(a["confirmed"] for a in worker),
             "tokens": accounted["total_tokens"] is not None if row else
-            bool(invoked) and all(a["usage_status"] == "complete" for a in invoked),
+            bool(invoked) and all(a["started"] is True and a["usage_status"] == "complete"
+                                  and a["tokens"]["input_tokens"] is not None and a["tokens"]["output_tokens"] is not None
+                                  for a in invoked),
             "api_equivalent_cost": accounted["api_equivalent_usd"] is not None if row else
             bool(invoked) and all(a["api_equivalent_usd"] is not None for a in invoked),
             "latency": (row or record)["timing"] == "measured",
             "structural_metadata": bool(record and record["post_plan"] and record["post_plan"]["frontier"] is not None),
         }
+        if row:
+            portable_attempts = [a for a in row["attempts"] if a["started"] is not False]
+            known_tokens = any(a["usage"] and any(a["usage"][k] is not None for k in requested.USAGE)
+                               for a in portable_attempts)
+            known_cost = any(a["cost_usd"] is not None for a in portable_attempts)
+        else:
+            known_tokens = any(any(v is not None for v in (*a["tokens"].values(), *a["partial_token_subtotals"].values()))
+                               for a in invoked)
+            known_cost = any(a["api_equivalent_usd"] is not None for a in invoked)
+        for key, known in (("tokens", known_tokens), ("api_equivalent_cost", known_cost)):
+            state = "complete" if flags[key] else "partial" if known else "missing"
+            resource_states[key][state] += 1
+        totals["censored_wall_time"] += (row or record)["timing"] == "censored"
         for k, present in flags.items():
             coverage[k] += bool(present)
             if not present:
@@ -555,5 +623,6 @@ def quality(archive, as_of):
     return {"kind": "orch_evidence_quality_v1", "as_of": as_of, "observations": len(seen), "distinct_runs": len(seen),
             "distinct_declared_families": len(families), "groups": {k: dict(v) for k, v in dims.items()},
             "coverage": {k: {"known": v, "denominator": len(seen)} for k, v in coverage.items()}, "totals": dict(totals),
+            "resource_coverage": {k: {**dict(states), "denominator": len(seen)} for k, states in resource_states.items()},
             "exclusion_reasons": dict(reasons), "conflicts": "validation_fails_closed",
             "holdout": "see readiness for a declared cutoff and window"}

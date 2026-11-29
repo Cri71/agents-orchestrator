@@ -248,3 +248,119 @@ async def test_archive_inside_checkout_is_never_registered(cfg, store, tmp_path,
     assert store.run(rid)["status"] == "done"
     assert "_evidence_collection" not in json.loads(store.run(rid)["config_json"])
     assert any("evidence export failed" in line for line in sup.logs)
+
+
+def test_hard_links_special_files_and_post_rename_recovery(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    path = make_archive(tmp_path)
+    with Archive(path) as archive, closing(Store(tmp_path / "test.db")) as store:
+        rid = registered(store, archive)
+        actual_fsync = os.fsync
+
+        def interrupted_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("interrupted after rename")
+            actual_fsync(fd)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "fsync", interrupted_directory_sync)
+            with pytest.raises(OSError, match="after rename"):
+                evidence.capture(store, rid, archive)
+        final, = evidence.observations(archive)
+        assert evidence.capture(store, rid, archive) == ("duplicate", final["id"])
+        # A second hard link gives another path to mutate the same inode.
+        committed = path / f"run-{final['id']}.json"
+        outside = tmp_path / "alias.json"
+        os.link(committed, outside)
+        with pytest.raises(ValueError, match="unsafe archive object"):
+            evidence.capture(store, rid, archive)
+        outside.unlink()
+        assert evidence.capture(store, rid, archive)[0] == "duplicate"
+        fifo = "run-" + "f" * 64 + ".json"
+        os.mkfifo(path / fifo, mode=0o600)
+        with pytest.raises(ValueError, match="unsafe archive object"):
+            archive.read(fifo)
+        (path / fifo).unlink()
+        (path / ".stage-interrupted").write_text('{"unfinished":')
+        assert list(evidence.observations(archive)) == [final]
+
+
+def test_divergent_database_copies_cannot_both_publish(tmp_path):
+    path = make_archive(tmp_path)
+    database, backup = tmp_path / "original.db", tmp_path / "fork.db"
+    with Archive(path) as archive, closing(Store(database)) as original, closing(Store(backup)) as fork:
+        run = registered(original, archive)
+        original.conn.backup(fork.conn)
+        fork.update_run(run, status="cancelled")
+
+    def exporter(db):
+        with Archive(path) as archive, closing(Store(db, read_only=True)) as store:
+            return evidence.capture(store, run, archive)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(exporter, db) for db in (database, backup)]
+        published = []
+        for item in pending:
+            try:
+                published.append(item.result())
+            except ValueError as exc:
+                assert "conflicting immutable evidence" in str(exc)
+    assert len(published) == 1 and published[0][0] == "published"
+    with Archive(path) as archive:
+        assert len(list(evidence.observations(archive))) == 1
+
+
+def test_concurrent_controlled_aliases_enforce_source_run_uniqueness(tmp_path):
+    path = make_archive(tmp_path)
+    row = observation("source-run", verdict=None)
+    alias = {**row, "unit": "aliased"}
+    alias["id"] = requested.identity(alias)
+
+    def import_artifact(item):
+        with Archive(path) as archive:
+            evidence.controlled(archive, requested.artifact([item]))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(import_artifact, item) for item in (row, alias)]
+        assert sum(p.exception() is None for p in pending) == 1
+        error, = [p.exception() for p in pending if p.exception() is not None]
+        assert "duplicate source run identity" in str(error)
+    with Archive(path) as archive:
+        assert len(evidence.prepared(archive)["rows"]) == 1
+
+
+def test_controlled_missing_delivery_binding_and_secret_markers_fail_closed(tmp_path):
+    path = make_archive(tmp_path)
+    row = {**observation("fixture", verdict=None), "artifact": None, "evaluator": None}
+    with Archive(path) as archive:
+        clean = requested.artifact([row])
+        for contaminated in ({**row, "scope": {**row["scope"], "workspace": "account_hidden"}},
+                             {**row, "task": {**row["task"], "type": "ghp_secretsmark"}},
+                             {**row, "original_id": "controlled/sk-private-token"}):
+            with pytest.raises(ValueError, match="sensitive requested metadata"):
+                evidence.controlled(archive, requested.artifact([row, contaminated] if row["id"] != contaminated["id"]
+                                                              else [contaminated]))
+            assert not list(evidence.observations(archive))
+        evidence.controlled(archive, clean)
+        with pytest.raises(ValueError, match="no recorded delivery binding"):
+            evidence.attach(archive, row["id"], "functional_pass", "a"*64, "b"*64, "c"*64,
+                            time.time(), time.time(), integrity_confirmed=True)
+        assert evidence.accepted_label(archive, evidence.observation(archive, row["id"])) is None
+
+
+def test_partial_resources_and_censored_timing_are_not_complete(tmp_path):
+    path = make_archive(tmp_path)
+    full = observation("full")
+    partial = observation("partial")
+    last = {**partial["attempts"][-1], "usage": None, "cost_usd": None, "timing": "censored"}
+    partial = {**partial, "attempts": [*partial["attempts"], {**last, "id": "extra"}],
+               "timing": "censored", "execution": "cancelled"}
+    with Archive(path) as archive:
+        evidence.controlled(archive, requested.artifact([full, partial]))
+        report = evidence.quality(archive, time.time())
+        assert report["coverage"]["tokens"] == {"known": 1, "denominator": 2}
+        assert report["resource_coverage"]["tokens"] == {"complete": 1, "partial": 1, "missing": 0, "denominator": 2}
+        assert report["resource_coverage"]["api_equivalent_cost"]["partial"] == 1
+        assert report["totals"]["censored_wall_time"] == 1
