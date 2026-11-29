@@ -43,7 +43,8 @@ def measure(call, samples):
 
 def timed_case(size, shape, samples, directory):
     plan = [PlannedTask(str(i), "", "", files=[f"file-{i}.py"],
-                        depends_on=[str(i - 1)] if shape == "deep" and i else []) for i in range(size)]
+                        depends_on=([str(i - 1)] if shape == "deep" and i else
+                                    [str(i - 3)] if shape == "mixed" and i >= 3 and i % 4 else [])) for i in range(size)]
     policy = TopologyPolicy()
     cfg = Config(agents=10, max_tasks=1000, topology_advice=policy)
     limits = TopologyLimits("fanout", 10, "worktree", max_tasks=1000)
@@ -111,5 +112,5 @@ if __name__ == "__main__":
         "units": "microseconds", "columns": ["median", "p90"], "samples": args.samples,
         "python": platform.python_version(), "kernel": platform.release(), "machine": platform.machine(),
         "cases": {f"{shape}-{size}": timed_case(size, shape, args.samples, args.directory)
-                  for shape in ("wide", "deep") for size in (1, 10, 50, 100, 1000)},
+                  for shape in ("wide", "deep", "mixed") for size in (1, 10, 50, 100, 1000)},
     }, indent=2))

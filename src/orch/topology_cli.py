@@ -27,9 +27,16 @@ def load_policy(setting):
 
 def _inputs(data, stage):
     from .cold_start import TaskHints, task_features
-    from .topology_advisor import VERSION, Admission, Node, TopologyLimits, ownership
+    from .topology_advisor import (
+        VERSION,
+        Admission,
+        Node,
+        TopologyLimits,
+        WorkflowBudget,
+        ownership,
+    )
 
-    if (set(data) - {"version", "limits", "task", "plan", "admission", "shared_state", "as_of"}
+    if (set(data) - {"version", "limits", "task", "plan", "admission", "shared_state", "as_of", "workflow_budget"}
             or type(data["version"]) is not int or data["version"] != VERSION):
         raise ValueError("invalid topology input")
     limits = TopologyLimits(**data["limits"])
@@ -52,7 +59,9 @@ def _inputs(data, stage):
                 raise ValueError("invalid topology plan node")
             nodes.append(Node(row["id"], row.get("depends_on"), ownership(row.get("files"))))
         nodes = tuple(nodes)
-    return limits, facts, nodes, Admission(**data.get("admission", {})), data.get("shared_state", "unknown")
+    budget = data.get("workflow_budget")
+    return (limits, facts, nodes, Admission(**data.get("admission", {})), data.get("shared_state", "unknown"),
+            WorkflowBudget(**budget) if budget is not None else None)
 
 
 def run(args):
@@ -72,8 +81,12 @@ def run(args):
         Node,
         TopologyLimits,
         TopologyPolicy,
+        WorkflowBudget,
+        dependency_structure,
         recommend,
+        reconcile_plan,
         topology_history,
+        validate_boundary,
     )
 
     try:
@@ -91,6 +104,20 @@ def run(args):
             require(original["version"] == VERSION and original["stage"] == args.stage
                     and _digest(original) == saved["sha256"]
                     and _digest(original["policy"]) == original["policy_sha256"], "invalid stored advice digest")
+            limits = TopologyLimits(**original["limits"])
+            facts = replay_features(original["features"])
+            nodes = None if original["plan"] is None else tuple(Node(**n) for n in original["plan"])
+            admission = Admission(**original["admission"])
+            shared = original["shared_state"]["value"]
+            default_policy = TopologyPolicy(**original["policy"])
+            plan_source = original.get("plan_source") or "operator"
+            budget = original.get("workflow_budget")
+            budget = WorkflowBudget(**budget) if budget is not None else None
+            validate_boundary(args.stage, facts, nodes)
+            require(original.get("plan_sha256") is None or _digest(original["plan"]) == original["plan_sha256"],
+                    "invalid stored topology graph digest")
+            require(shared in ("unknown", "shared", "isolated") and plan_source in ("operator", "planner"),
+                    "invalid stored topology scope")
         else:
             data = read(args.input)
             as_of = data.get("as_of")
@@ -100,19 +127,19 @@ def run(args):
         if saved and not (args.hints or args.policy or supplied):
             result = {**saved, "replay": "recorded"}
         else:
-            if saved:
-                limits = TopologyLimits(**original["limits"])
-                facts = replay_features(original["features"])
-                nodes = None if original["plan"] is None else tuple(Node(**n) for n in original["plan"])
-                admission = Admission(**original["admission"])
-                shared = original["shared_state"]["value"]
-                default_policy = TopologyPolicy(**original["policy"])
-            else:
-                limits, facts, nodes, admission, shared = _inputs(data, args.stage)
+            if not saved:
+                limits, facts, nodes, admission, shared, budget = _inputs(data, args.stage)
                 default_policy = TopologyPolicy()
+                plan_source = "operator"
             policy = load_policy(args.policy) if args.policy else default_policy
             hints = read(args.hints) if args.hints else None
             if hints is not None:
+                if hints.keys() & {"worker_concurrency", "agents", "ownership", "files", "plan", "dependencies",
+                                   "depends_on", "shared_state", "admission", "budget_slots", "workflow_budget"}:
+                    print("orch routing topology: topology_hint_targets_frozen_structure", file=sys.stderr)
+                    return 2
+                if args.stage == "post_plan":
+                    facts = reconcile_plan(facts, nodes, dependency_structure(nodes), plan_source)
                 facts = apply_hints(facts, TaskHints(**hints))
             history = original["history"] if saved else None
             if supplied:
@@ -125,7 +152,7 @@ def run(args):
 
                 history = topology_history(FileLookup(), args.reviewed_report_sha256, as_of)
             advice = recommend(args.stage, facts, limits, policy, nodes=nodes, admission=admission,
-                               shared_state=shared, history=history)
+                               shared_state=shared, history=history, budget=budget, plan_source=plan_source)
             if hints is not None:
                 advice["hints"] = hints
             result = {"advice": advice, "sha256": _digest(advice), "replay": "counterfactual" if saved else "offline"}

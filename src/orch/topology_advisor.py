@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .cold_start import EvidenceLookup, TaskFeatures, assess, task_features
+from .admission import (
+    BudgetState,
+    CostEvidence,
+    RequiredReserves,
+    evaluate_budget_admission,
+)
+from .cold_start import EvidenceLookup, Fact, TaskFeatures, assess, task_features
 from .config import TOPOLOGIES, WORKSPACES
 from .requested_evidence import is_hash, number
 from .router import _digest
@@ -40,6 +47,7 @@ class TopologyLimits:
     independent_required: bool = False
     capped: bool = False
     permission: str = "edit-sandbox"
+    budget_cap_usd: float | None = None
 
     def __post_init__(self):
         if (self.topology not in TOPOLOGIES or self.workspace not in WORKSPACES
@@ -47,6 +55,8 @@ class TopologyLimits:
                 or self.router not in ("off", "shadow", "rules")
                 or any(not _count(n) or n == 0 for n in (self.agents, self.max_tasks, self.max_attempts))
                 or self.agents > 10
+                or (self.budget_cap_usd is not None and (
+                    not self.capped or not number(self.budget_cap_usd) or self.budget_cap_usd == 0))
                 or any(type(v) is not bool for v in (
                     self.topology_pinned, self.agents_explicit, self.review_required,
                     self.checks_required, self.checks_configured, self.independent_required, self.capped,
@@ -67,12 +77,14 @@ class Admission:
     topologies: tuple[str, ...] = ()
     workspace: str | None = None
     permission: str | None = None
+    plan_sha256: str | None = None
 
     def __post_init__(self):
         facts = (self.worker_slots, self.budget_slots, self.reviewer, self.planner, self.independent_check)
         if (any(n is not None and not _count(n) for n in facts[:2])
                 or any(v is not None and type(v) is not bool for v in facts[2:])
                 or (self.reference is not None and not is_hash(self.reference))
+                or (self.plan_sha256 is not None and not is_hash(self.plan_sha256))
                 or not isinstance(self.topologies, (list, tuple))
                 or any(t not in ("solo", "fanout") for t in self.topologies)
                 or (any(v is not None for v in facts) and (
@@ -80,6 +92,48 @@ class Admission:
                     or self.permission not in ("edit-sandbox", "commands")))):
             raise ValueError("invalid topology admission evidence")
         object.__setattr__(self, "topologies", tuple(sorted(set(self.topologies))))
+
+
+@dataclass(frozen=True)
+class WorkflowBudget:
+    accounted_usd: float
+    active_reservations_usd: float
+    worker_attempt_ceiling_usd: float
+    remaining_planner_usd: float
+    reviewer_usd: float | None
+    paid_verification_usd: float
+    unknown_cost_attempts: int
+
+    def __post_init__(self):
+        amounts = (self.accounted_usd, self.active_reservations_usd, self.worker_attempt_ceiling_usd,
+                   self.remaining_planner_usd, self.paid_verification_usd)
+        if (not all(number(value) for value in amounts)
+                or (self.reviewer_usd is not None and not number(self.reviewer_usd))
+                or not _count(self.unknown_cost_attempts)):
+            raise ValueError("invalid topology workflow budget")
+
+
+def workflow_admission(stage, limits, structure, budget):
+    if not limits.capped:
+        return {"status": "uncapped", "reasons": ("no_budget_cap",)}
+    if budget is None or limits.budget_cap_usd is None or (stage == "post_plan" and structure.status != "valid"):
+        return {"status": "insufficient_evidence", "reasons": ("graph_wide_budget_unavailable",)}
+
+    def quote(value):
+        return CostEvidence(value, "estimate", "supplied_workflow_ceiling")
+
+    tasks = limits.max_tasks if stage == "pre_plan" else structure.tasks
+    work = (Decimal(str(budget.worker_attempt_ceiling_usd)) * tasks * limits.max_attempts
+            + Decimal(str(budget.remaining_planner_usd)))
+    result = evaluate_budget_admission(
+        BudgetState(limits.budget_cap_usd, budget.accounted_usd, budget.active_reservations_usd,
+                    unknown_cost_attempts=budget.unknown_cost_attempts),
+        quote(work),
+        RequiredReserves("required" if limits.review_required else "disabled",
+                         (quote(budget.reviewer_usd),), (quote(budget.paid_verification_usd),)),
+    )
+    return {key: getattr(result, key) for key in ("status", "reasons", "available_usd", "candidate_reservation_usd",
+                                                  "review_reservation_usd", "paid_verification_reservation_usd")}
 
 
 @dataclass(frozen=True)
@@ -218,6 +272,36 @@ def dependency_structure(nodes: tuple[Node, ...] | None) -> Structure:
                      sum(n.ownership is None for n in nodes), len(files) != len(set(files)))
 
 
+def validate_boundary(stage, facts, nodes):
+    if stage == "post_plan":
+        return
+    if stage != "pre_plan" or nodes is not None:
+        raise ValueError("invalid topology decision boundary")
+    for field in fields(facts):
+        fact = getattr(facts, field.name)
+        if (isinstance(fact, Fact) and fact.value is not None
+                and fact.source not in {"explicit", "operator", "verified_environment"}
+                and (field.name, fact.source) != ("reversibility", "inferred")):
+            raise ValueError("pre-plan facts require independent provenance")
+
+
+def reconcile_plan(facts, nodes, structure, source):
+    """Keep the caller's claims and mark differences against the actual plan."""
+    if structure.status != "valid":
+        return facts
+    known = {"dependency_count": structure.dependencies, "dependency_depth": structure.depth}
+    if not structure.unknown_ownership:
+        known["file_count"] = len({path for node in nodes for path in node.ownership})
+    updates, conflicts = {}, list(facts.conflicts)
+    for name, value in known.items():
+        fact = getattr(facts, name)
+        if fact.value is None:
+            updates[name] = Fact(value, source)
+        elif fact.value != value:
+            conflicts.append(name)
+    return replace(facts, **updates, conflicts=tuple(dict.fromkeys(conflicts)))
+
+
 @dataclass(frozen=True)
 class Candidate:
     strategy: str
@@ -226,7 +310,8 @@ class Candidate:
     reasons: tuple[str, ...]
 
 
-def eligible_candidates(stage, limits, admission, structure, shared_state, conflicts=()):
+def eligible_candidates(stage, limits, admission, structure, shared_state, conflicts=(), *,
+                        budget_status=None, plan_sha256=None):
     barriers = []
     if admission.worker_slots is None:
         barriers.append("worker_verification_unknown")
@@ -240,10 +325,12 @@ def eligible_candidates(stage, limits, admission, structure, shared_state, confl
         barriers.append("mandatory_checks_unavailable")
     if limits.independent_required and admission.independent_check is not True:
         barriers.append("independent_check_unverified")
-    if limits.capped and admission.budget_slots is None:
-        barriers.append("budget_admission_unknown")
-    elif admission.budget_slots == 0:
+    if limits.capped and budget_status != "admitted":
+        barriers.append("graph_wide_budget_exceeded" if budget_status == "rejected" else "graph_wide_budget_unavailable")
+    if admission.budget_slots == 0:
         barriers.append("budget_or_review_reserve_unavailable")
+    if admission.reference and admission.plan_sha256 != plan_sha256:
+        barriers.append("preflight_graph_mismatch")
     if limits.workspace not in ("shared", "worktree"):
         barriers.append("workspace_unresolved")
     if limits.router == "rules":
@@ -322,17 +409,23 @@ def choose(stage, assessment, facts, policy, structure, candidates):
 
 
 def recommend(stage: Stage, facts: TaskFeatures, limits: TopologyLimits, policy: TopologyPolicy,
-              *, nodes=None, admission=Admission(), shared_state="unknown", history=None):
-    if (stage not in ("pre_plan", "post_plan") or (stage == "pre_plan" and nodes is not None)
-            or shared_state not in ("unknown", "shared", "isolated")):
-        raise ValueError("invalid topology decision boundary")
+              *, nodes=None, admission=Admission(), shared_state="unknown", history=None,
+              budget: WorkflowBudget | None = None, plan_source="operator"):
+    validate_boundary(stage, facts, nodes)
+    if shared_state not in ("unknown", "shared", "isolated") or plan_source not in ("operator", "planner"):
+        raise ValueError("invalid topology decision inputs")
     structure = dependency_structure(nodes)
     if structure.status == "unsupported_graph_size":
         nodes = None
     elif nodes is not None:
         nodes = tuple(sorted(nodes, key=lambda n: n.id))
+    plan = [asdict(n) for n in nodes] if nodes is not None else None
+    plan_sha256 = _digest(plan) if structure.status == "valid" else None
+    facts = reconcile_plan(facts, nodes, structure, plan_source)
+    admission_result = workflow_admission(stage, limits, structure, budget)
     assessment = assess(facts)
-    candidates = eligible_candidates(stage, limits, admission, structure, shared_state, facts.conflicts)
+    candidates = eligible_candidates(stage, limits, admission, structure, shared_state, facts.conflicts,
+                                     budget_status=admission_result["status"], plan_sha256=plan_sha256)
     choice, reason = choose(stage, assessment, facts, policy, structure, candidates)
     config = asdict(policy)
     roles = (["tagger" if choice.topology == "solo" else "planner", "worker"]
@@ -342,7 +435,8 @@ def recommend(stage: Stage, facts: TaskFeatures, limits: TopologyLimits, policy:
         "limits": asdict(limits), "admission": asdict(admission),
         "admission_source": "supplied_preflight" if admission.reference else "unknown",
         "shared_state": {"value": shared_state, "source": "operator" if shared_state != "unknown" else "unknown"},
-        "plan": [asdict(n) for n in nodes] if nodes is not None else None,
+        "plan": plan, "plan_sha256": plan_sha256, "plan_source": plan_source if nodes is not None else None,
+        "workflow_budget": asdict(budget) if budget is not None else None, "budget_admission": admission_result,
         "structure": asdict(structure), "policy": config, "policy_sha256": _digest(config),
         "candidates": [{**asdict(c), "eligible": not c.reasons} for c in candidates], "reason": reason,
         "recommendation": asdict(choice) if choice else None, "roles": roles,
@@ -362,6 +456,7 @@ def shadow_advice(cfg, workspace, stage: Stage, plans=None):
                             review_required=cfg.review,
                             checks_required=cfg.require_checks is True or (bool(cfg.checks) and cfg.checks_required()),
                             checks_configured=bool(cfg.checks), capped=cfg.max_cost is not None,
+                            budget_cap_usd=cfg.max_cost,
                             permission="edit-sandbox" if cfg.permissions == "edit" else "commands")
     policy = cfg.topology_advice
     plans = plans if cfg.topology != "solo" else None
@@ -370,7 +465,8 @@ def shadow_advice(cfg, workspace, stage: Stage, plans=None):
     if plans is not None and len(plans) == 1:
         context["task"] = {"tags_source": plans[0].tags_source}
     facts = task_features(context, plans[0] if plans is not None and len(plans) == 1 else None)
-    return recommend(stage, facts, limits, policy, nodes=planned_nodes(plans) if plans is not None else None)
+    return recommend(stage, facts, limits, policy, nodes=planned_nodes(plans) if plans is not None else None,
+                     plan_source="planner")
 
 
 def topology_history(source: EvidenceLookup, reviewed_digest, as_of):

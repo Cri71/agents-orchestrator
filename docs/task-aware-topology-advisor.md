@@ -56,7 +56,10 @@ or unknown. File count supplies no evidence for independence.
 
 - **Pre-plan.** Use explicit task metadata and configuration. No graph, depth,
   ready set, dependencies between generated tasks or measured critical path exists.
-  A corroborated one-file, root, reversible Simple or Trivial task can receive the
+  Known Planner-derived facts and graph-bound admission proofs are rejected at
+  this boundary. An independently supplied dependency fact can describe the
+  goal, while a generated graph remains unavailable. A corroborated one-file,
+  root, reversible Simple or Trivial task can receive the
   minimal prior if role, security and budget requirements are satisfied. With other
   inputs the advisor can abstain. It never infers difficulty from prompt text.
 - **Post-plan.** A bounded iterative frontier traversal checks reference integrity,
@@ -73,16 +76,22 @@ or unknown. File count supplies no evidence for independence.
   and contradictory task facts prevent parallel advice. Ownership keys are digests
   of normalized, relative file paths. They document declared ownership and do not
   validate actual writes or symlink resolution.
-- **Feasibility.** Admission capacity is an independently supplied snapshot from
-  an existing scope-aware model and budget preflight. Operator supplies the reviewed
-  reference, exact workspace and permissions, eligible topologies, verified Worker
-  slot count and role/check availability. The budget slot bound must cover the
-  proposed whole workflow including retries, paid checks and the Reviewer reserve.
-  These fields are operator assertions with a provenance reference, not runtime
-  attestations authenticated by this CLI. The caller must freeze the profile,
-  Planner/Reviewer and task-specific coverage underlying each declared topology.
-  Unknown capacity, review, mandatory verification or budget blocks a recommendation.
-  No candidate can exceed the configured number of slots or a realizable frontier.
+- **Feasibility.** The operator supplies a scoped preflight reference, verified
+  Worker slot count, supported topologies, role/check availability, workspace
+  and permissions. Post-plan preflight must bind the exact saved graph digest.
+  Run the structural analysis first to obtain `plan_sha256` and bind it after
+  checking that the approved profiles cover every task. The advisor validates
+  these bindings and treats profile/role approval as an operator assertion.
+  It does not authenticate offline approval or grant runtime access.
+- **Cumulative admission.** For capped advice, supply the cap in
+  `limits.budget_cap_usd` and the complete `workflow_budget` below. The existing
+  budget evaluator tests accounted spend, unrelated active reservations, the
+  per-Worker-attempt quote ceiling multiplied by all tasks and permitted
+  attempts, remaining Planner costs, mandatory Reviewer reserve and paid
+  verification. Pre-plan uses the configured task ceiling. A slot-count
+  assertion cannot pass this gate. Missing or insufficient evidence leaves
+  structural opportunities visible and the executable recommendation empty.
+  The check is conservative and produces no reservation or billing guarantee.
 - **Production observation.** The observer runs twice only when opted in and saves
   both snapshots in existing run configuration JSON at finalization. It sends no
   agent calls, runs no profile probes and makes no new reservations or database
@@ -128,7 +137,8 @@ An illustrative offline graph. The reference is a fixture identifier.
     "topologies": ["fanout"],
     "workspace": "worktree",
     "permission": "edit-sandbox",
-    "reference": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "reference": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "plan_sha256": "c5e11e360856fc25c343b5ec1b70b91ab72f5972e056fde068dde29f0ec852f1"
   },
   "plan": [
     {"id": "t1", "depends_on": [], "files": ["a.py"]},
@@ -145,8 +155,15 @@ dependency count/depth, reversibility, consequence and verification. Set
 `checks_required` plus `checks_configured` for mandatory existing checks.
 Independent verification is separately expressed by `independent_required` and
 the scoped `admission.independent_check`, so a normal shell check does not imply
-independent acceptance. If `capped` requires a budget lower bound, include
-`budget_slots`. Pre-plan also requires `admission.planner` for the tagger/Planner.
+independent acceptance. For a capped manifest, set both `capped` and `budget_cap_usd` in `limits`.
+Provide `workflow_budget` fields `accounted_usd`, `active_reservations_usd`,
+`worker_attempt_ceiling_usd`, `remaining_planner_usd`, `reviewer_usd`,
+`paid_verification_usd`, and `unknown_cost_attempts`. Use explicit zero for a
+known absent cost, and leave the whole proof out when it cannot be established.
+`reviewer_usd` can be null when review is disabled. An optional
+`admission.budget_slots` can further restrict the concurrency after the
+cumulative quote passes. Pre-plan also requires `admission.planner` for the
+tagger or Planner.
 A policy file can contain `{"version":1,"minimal":true,"parallel":false,"staged":true}`.
 
 The first command below opts in during an already authorized run, using whatever
@@ -163,8 +180,11 @@ orch --db "$db" routing topology --run-id "$id" --stage post_plan --hints supple
 Offline read returns saved advice exactly after digest verification. Explicit policy,
 hint or evidence overrides produce a newly hashed counterfactual alongside the
 original. Hints preserve the saved facts, add provenance for missing values and
-record conflicts. They cannot modify the recorded plan, ownership, shared-state
-risk or admission. Archived runs without an advisor snapshot have no saved topology
+record conflicts. Post-plan replay first fills missing file count, edge count
+and depth from the frozen graph when known. A contradictory hint preserves the
+observed fact and suppresses parallel advice. Attempts to change concurrency,
+ownership, dependencies, shared state or admission are rejected with
+`topology_hint_targets_frozen_structure`. Archived runs without an advisor snapshot have no saved topology
 advice. Use explicit offline inputs with available plan metadata. The existing
 routing decision replay still reads older profile-routing decisions.
 
@@ -202,8 +222,16 @@ workspace, authentication, executable/CLI version and runtime scope. It should
 retain independent delivery and operational outcomes, integration failures,
 elapsed and role duration, retries, tokens, costs and per-verified-delivery
 ratios along with coverage, provenance, intervals, windows and review digest.
-Phase 8 can read existing runs/tasks/attempts/routing decisions and attach missing
-acceptance, full workflow identities and measurement completeness. Physical
+Phase 8 can read existing records. Preserve their IDs in the evidence so a
+new training snapshot can join facts without duplicating execution telemetry.
+
+| Existing record | Evidence already available | Logical evidence to attach |
+| --- | --- | --- |
+| Runs and tasks | Configuration, actual topology, elapsed boundaries, accepted DAG, declared ownership | Frozen pre-auto graph, normalized workload stratum, policy assignment and compatibility identity |
+| Attempts and routing decisions | Role/profile, requests, placement, timing, retries, merge status, admission/reserves | Whole-workflow preflight proof, launch ledger completeness and independently timed missing phases |
+| Invocation facts | Local confirmation and usage evidence where supported | Explicit coverage/uncertainty and complete runtime binding for matched comparisons |
+| Acceptance labels | Independent verdict with provenance | Matched topology-arm identity, protected checker identity and family split |
+ Physical
 SQLite layout stays outside this interface. No new engine or Scheduler is needed.
 Profile readiness thresholds remain in Phase 7B. A topology report additionally
 needs matched strategy assignments, comparable complete runtime and checker
@@ -257,10 +285,19 @@ incurred resources. Document any planning differences and missing measurements.
 slots under existing shared Rules fanout, fixing Worker model and effort and
 keeping Planner, Reviewer, Checker, quotes and candidate budget policy equivalent.
 A two-slot pool can repeat the same approved profile. Use matching topology
-and task input, document independent-test results and profile choices. For a
+and task input, document independent-test results and profile choices. Freeze
+the same sufficient workflow budget within each stratum, including every
+Worker task and attempt, Reviewer and any paid checker. For a
 substudy holding the generated DAG fixed, preregister a reviewed offline
 plan fixture before the trial and keep any end-to-end replanning estimand
-separate. The shipped CLI replans at run time.
+separate. The shipped CLI replans at run time. For each decomposable family, a frozen
+design must demonstrate a frontier of at least two independent tasks with
+disjoint declared ownership and a compatible shared-state scope. The wide
+families exercise separate modules, independently verifiable data partitions,
+or work gated after a common prerequisite. Record the actual widest admitted
+frontier and overlap. Retain plans that fail to expose two ready Workers as
+assignment outcomes. Report that coverage and keep the one-task overhead
+controls separate from the parallel-opportunity stratum.
 
 | Task family | Scope target | Window |
 | --- | --- | --- |
@@ -307,13 +344,34 @@ preregistered correctness noninferiority and efficiency thresholds. Study
 simple, highly coupled and truly parallel graphs separately. No production
 promotion is part of Phase 7D.
 
+### Consolidated Phase 7B–7D planning
+
+Reuse one protected fixture, launch-ledger and portable-export pipeline.
+Start with a fake pilot that exercises the genuinely parallel families.
+For separately approved real data, share a preregistered fixed-profile,
+one-slot Rules reference arm only when family, acceptance rubric, runtime,
+Planner and Reviewer scope, and role settings match exactly. A Phase 7B
+effort pair changes only Worker effort. A Phase 7D concurrency pair changes
+only the slot assignment and requires eligible parallel opportunity. The
+Phase 7C recommendation contrast can reuse compatible assigned-profile
+cells with their original provenance and a frozen policy assignment. If
+several dimensions vary, label it as a strategy comparison.
+
+Count a shared reference arm once, preserve distinct contrast and coverage
+ledgers, and keep family splits common across analyses. Do not recycle a
+held-out observation into training for another contrast. Add external
+Direct Solo or a worktree-vs-shared comparison only when the question is
+about the complete workflow, since Rules cannot currently hold those
+runtime modes constant. The Phase 7A single-Worker archive is a baseline
+for measurement and replay, with no evidence of parallel throughput.
+
 ## Measuring advisor overhead
 
 ```sh
 python tests/measure_topology_advisor.py --directory "$scratch" --samples 100
 ```
 
-The synthetic wide and deep graphs contain 1, 10, 50, 100 and 1,000 tasks.
+The synthetic wide, deep and mixed graphs contain 1, 10, 50, 100 and 1,000 tasks.
 Report median and p90 for task-feature and graph freezing, iterative dependency
 analysis, eligibility/concurrency, ranking, encoding/digest, and the existing
 SQLite run-config write. Paired shadow time includes both Advisor boundaries

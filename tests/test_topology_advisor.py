@@ -2,7 +2,7 @@
 
 import json
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +10,7 @@ from test_requested_profile import observation
 
 from orch.calibration import digest
 from orch.cli import main
-from orch.cold_start import CalibrationSnapshot, TaskHints, task_features
+from orch.cold_start import CalibrationSnapshot, Fact, TaskHints, task_features
 from orch.requested_calibration import report
 from orch.requested_evidence import artifact
 from orch.router import _digest
@@ -20,6 +20,7 @@ from orch.topology_advisor import (
     Node,
     TopologyLimits,
     TopologyPolicy,
+    WorkflowBudget,
     dependency_structure,
     describe_observation,
     ownership,
@@ -34,7 +35,8 @@ ADMITTED = Admission(4, reviewer=True, planner=True, reference="a" * 64, topolog
                      workspace="worktree", permission="edit-sandbox")
 POLICY = TopologyPolicy()
 UNKNOWN = task_features({})
-SMALL = task_features({"task": {"type": "fix", "size": "s"}},
+SMALL = task_features({"requirements": {"task_type": {"value": "fix", "source": "explicit"},
+                                       "size": {"value": "s", "source": "explicit"}}},
                       hints=TaskHints(difficulty="easy", file_count=1, dependency_count=0,
                                       dependency_depth=1, reversibility="reversible"))
 
@@ -48,8 +50,16 @@ MIXED = (node("a"), node("b"), node("c", ("a", "b")), node("d", ("c",)))
 CHAIN = tuple(node(str(i), (str(i - 1),) if i else ()) for i in range(1000))
 
 
-def advice(nodes=WIDE, *, limits=LIMITS, admission=ADMITTED, task=UNKNOWN, policy=POLICY, state="unknown"):
-    return recommend("post_plan", task, limits, policy, nodes=nodes, admission=admission, shared_state=state)
+def bound(admission, nodes):
+    return replace(admission, plan_sha256=_digest([asdict(n) for n in sorted(nodes, key=lambda n: n.id)]))
+
+
+def advice(nodes=WIDE, *, limits=LIMITS, admission=ADMITTED, task=UNKNOWN, policy=POLICY,
+           state="unknown", budget=None):
+    if nodes is not None and admission.reference:
+        admission = bound(admission, nodes)
+    return recommend("post_plan", task, limits, policy, nodes=nodes, admission=admission,
+                     shared_state=state, budget=budget)
 
 
 def test_pre_plan_does_not_claim_graph_and_keeps_necessary_roles():
@@ -65,8 +75,7 @@ def test_pre_plan_does_not_claim_graph_and_keeps_necessary_roles():
     assert recommend("pre_plan", UNKNOWN, LIMITS, POLICY, admission=ADMITTED)["recommendation"] is None
     with pytest.raises(ValueError):
         recommend("pre_plan", SMALL, LIMITS, POLICY, nodes=WIDE)
-    complex_single_file = task_features({"task": {"type": "fix", "size": "m"}},
-                                       hints=TaskHints(difficulty="hard", file_count=1))
+    complex_single_file = replace(SMALL, difficulty=Fact("hard", "operator"))
     assert recommend("pre_plan", complex_single_file, LIMITS, POLICY, admission=ADMITTED)["recommendation"] is None
 
 
@@ -125,7 +134,7 @@ def test_overlap_shared_state_unknown_ownership_and_policy():
     (LIMITS, replace(ADMITTED, reviewer=None), "mandatory_reviewer_unverified"),
     (replace(LIMITS, checks_required=True), ADMITTED, "mandatory_checks_unavailable"),
     (replace(LIMITS, independent_required=True), ADMITTED, "independent_check_unverified"),
-    (replace(LIMITS, capped=True), ADMITTED, "budget_admission_unknown"),
+    (replace(LIMITS, capped=True), ADMITTED, "graph_wide_budget_unavailable"),
     (replace(LIMITS, capped=True), replace(ADMITTED, budget_slots=0), "budget_or_review_reserve_unavailable"),
     (LIMITS, Admission(), "worker_verification_unknown"),
     (LIMITS, replace(ADMITTED, worker_slots=0), "no_verified_workers"),
@@ -141,12 +150,13 @@ def test_eligibility_precedes_priors(limits, admission, reason):
 
 
 def test_existing_rules_constraints_and_budget_cap():
-    limits = replace(LIMITS, router="rules", workspace="shared", capped=True)
+    limits = replace(LIMITS, router="rules", workspace="shared", capped=True, budget_cap_usd=10)
     admission = replace(ADMITTED, workspace="shared", budget_slots=2)
-    result = recommend("pre_plan", SMALL, limits, POLICY, admission=admission)
+    budget = WorkflowBudget(0, 0, .1, .2, .2, 0, 0)
+    result = recommend("pre_plan", SMALL, limits, POLICY, admission=admission, budget=budget)
     assert result["recommendation"]["topology"] == "fanout"
     assert "rules_requires_fanout" in result["candidates"][0]["reasons"]
-    assert advice(limits=limits, admission=admission, state="isolated")["recommendation"]["worker_concurrency"] == 2
+    assert advice(limits=limits, admission=admission, state="isolated", budget=budget)["recommendation"]["worker_concurrency"] == 2
 
 
 def test_history_readiness_cannot_be_asserted_by_lookup():
@@ -166,7 +176,7 @@ def test_history_readiness_cannot_be_asserted_by_lookup():
 
 
 def test_read_only_saved_replay_and_hints(tmp_path, capsys):
-    original = advice(MIXED, task=SMALL, state="shared")
+    original = advice(MIXED, state="shared")
     saved = {"advice": original, "sha256": _digest(original)}
     db = tmp_path / "runs.db"
     with closing(Store(db)) as store:
@@ -266,3 +276,88 @@ def test_graph_bounds_and_explicit_check_manifest(cfg):
     configuration = replace(cfg, require_checks=True, checks=[], topology_advice=POLICY)
     pre = shadow_advice(configuration, "shared", "pre_plan")
     assert "mandatory_checks_unavailable" in pre["candidates"][1]["reasons"]
+
+
+def test_pre_plan_cannot_reuse_planner_estimates_or_graph_proofs():
+    planner_facts = replace(SMALL, file_count=Fact(1, "planner"))
+    with pytest.raises(ValueError, match="independent provenance"):
+        recommend("pre_plan", planner_facts, LIMITS, POLICY, admission=ADMITTED)
+    result = recommend("pre_plan", SMALL, LIMITS, POLICY, admission=bound(ADMITTED, WIDE))
+    assert result["recommendation"] is None
+    assert "preflight_graph_mismatch" in result["candidates"][0]["reasons"]
+
+
+def test_graph_wide_budget_includes_all_tasks_retries_and_reserves():
+    limits = replace(LIMITS, capped=True, budget_cap_usd=1.1, max_attempts=2)
+    # A single Worker attempt fits. Three tasks with two attempt ceilings plus commitments do not.
+    ledger = WorkflowBudget(.1, .1, .1, 0, .2, .1, 0)
+    admitted = advice(limits=limits, budget=ledger)
+    assert admitted["budget_admission"]["status"] == "admitted"
+    assert admitted["budget_admission"]["candidate_reservation_usd"] == .6
+    insufficient = advice(limits=replace(limits, budget_cap_usd=1.09), budget=ledger)
+    assert insufficient["structural_worker_limit"] == 3 and insufficient["recommendation"] is None
+    assert "graph_wide_budget_exceeded" in insufficient["candidates"][2]["reasons"]
+    for incomplete in (None, replace(ledger, reviewer_usd=None), replace(ledger, unknown_cost_attempts=1)):
+        result = advice(limits=limits, admission=replace(ADMITTED, budget_slots=3), budget=incomplete)
+        assert result["recommendation"] is None
+        assert result["budget_admission"]["status"] == "insufficient_evidence"
+
+
+def test_capacity_cannot_be_reused_after_graph_changes():
+    result = recommend("post_plan", UNKNOWN, LIMITS, POLICY, nodes=MIXED, admission=bound(ADMITTED, WIDE))
+    assert result["structural_worker_limit"] == 2
+    assert result["recommendation"] is None
+    assert "preflight_graph_mismatch" in result["candidates"][1]["reasons"]
+
+
+def test_frontier_width_is_not_maximum_antichain():
+    nodes = (node("a"), node("b"), node("c", ("b",)), node("d", ("b",)))
+    stats = dependency_structure(nodes)
+    # a, c, d are incomparable although no topological level contains three tasks.
+    assert (stats.ready_width, stats.frontier_width, stats.parallel_upper_bound) == (2, 2, 3)
+    assert stats.groups == (("a",), ("b", "c", "d"))
+    assert stats.dependencies == 2
+
+
+@pytest.mark.parametrize("hint", ['{"file_count":1}', '{"dependency_depth":1}', '{"dependency_count":0}'])
+def test_replay_reconciles_graph_when_legacy_features_are_blank(tmp_path, capsys, hint):
+    original = advice(MIXED)
+    # The original implementation saved the graph but left these facts blank for a multi-task plan.
+    original["features"] = asdict(UNKNOWN)
+    saved = {"advice": original, "sha256": _digest(original)}
+    db = tmp_path / "replay.db"
+    with closing(Store(db)) as store:
+        rid = store.create_run("fixture", ".", {"topology_advice": {"post_plan": saved}})
+    hints = tmp_path / "hints.json"
+    before = db.read_bytes()
+    hints.write_text(hint)
+    argv = ["--db", str(db), "routing", "topology", "--run-id", str(rid)]
+    assert main([*argv, "--hints", str(hints)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    new = result["advice"]
+    assert result["recorded"] == json.loads(json.dumps(saved))
+    assert new["features"]["conflicts"] == list(json.loads(hint))
+    assert [new["features"][key]["value"] for key in ("file_count", "dependency_depth", "dependency_count")] == [4, 3, 3]
+    assert new["recommendation"]["worker_concurrency"] == 1
+    assert new["plan"] == result["recorded"]["advice"]["plan"]
+    for blocked in ('{"worker_concurrency":5}', '{"ownership":[]}', '{"dependencies":[]}'):
+        hints.write_text(blocked)
+        assert main([*argv, "--hints", str(hints)]) == 2
+        assert "topology_hint_targets_frozen_structure" in capsys.readouterr().err
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("corruption", ["checksum", "malformed_features", "pre_plan_graph"])
+def test_broken_saved_advice_does_not_replay(tmp_path, capsys, corruption):
+    original = advice(WIDE)
+    stage = "post_plan"
+    if corruption == "malformed_features":
+        original["features"]["file_count"]["value"] = True
+    elif corruption == "pre_plan_graph":
+        stage = original["stage"] = "pre_plan"
+    saved = {"advice": original, "sha256": "0" * 64 if corruption == "checksum" else _digest(original)}
+    db = tmp_path / "replay.db"
+    with closing(Store(db)) as store:
+        rid = store.create_run("fixture", ".", {"topology_advice": {stage: saved}})
+    assert main(["--db", str(db), "routing", "topology", "--run-id", str(rid), "--stage", stage]) == 2
+    assert "invalid or unavailable" in capsys.readouterr().err

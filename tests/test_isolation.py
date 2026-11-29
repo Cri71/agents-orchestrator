@@ -11,6 +11,7 @@ from orch.agents import ClaudeBackend, CodexBackend
 from orch.config import Config
 from orch.planner import PlannedTask, handoff_text, shared_files, split_result, worker_prompt
 from orch.supervisor import Supervisor
+from orch.topology_advisor import TopologyPolicy
 from test_bench import make_repo
 
 
@@ -94,7 +95,14 @@ def test_read_only_flags():
     assert codex[-4:] == ["--sandbox", "read-only", "--skip-git-repo-check", "p"]
 
 
-async def test_merge_conflict_is_retried_from_the_integration_tip(cfg, store, repo, monkeypatch):
+@pytest.mark.parametrize("observer", ["off", "on", "failure"])
+async def test_merge_conflict_is_retried_from_the_integration_tip(cfg, store, repo, monkeypatch, observer):
+    if observer != "off":
+        cfg.topology_advice = TopologyPolicy()
+    if observer == "failure":
+        def broken(*args, **kwargs):
+            raise ValueError("malformed advisory input")
+        monkeypatch.setattr("orch.topology_advisor.shadow_advice", broken)
     monkeypatch.setenv("FAKE_PLAN", plan(("t1", {}), ("t2", {})))
     monkeypatch.setenv("FAKE_WRITE", "shared.txt={key}")
     sup = Supervisor(cfg, store)
@@ -111,6 +119,10 @@ async def test_merge_conflict_is_retried_from_the_integration_tip(cfg, store, re
     assert accepted[key] == [a["id"] for a in rows if a["task_key"] == key][-1]
     out = git(repo, "show", f"orch/run-{run_id}/integration:shared.txt")
     assert out == key  # the retry, written on top of the other task's merged change
+    config = json.loads(store.run(run_id)["config_json"])
+    assert ("topology_advice" in config) == (observer == "on")
+    assert sum(a["role"] == "planner" for a in store.attempts(run_id)) == 1
+    assert sum(a["role"] == "reviewer" for a in store.attempts(run_id)) == 1
 
 
 async def test_retry_starts_from_a_clean_worktree(cfg, store, repo, monkeypatch):
