@@ -150,7 +150,7 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
-                                 "cold_start")}
+                                 "cold_start", "topology_advice", "topology_explicit", "agents_explicit")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
                 del cfg_dict[key]
@@ -207,7 +207,11 @@ class Supervisor:
             if workspace == "worktree":
                 self._setup_workspace()
             self._set_phase("planning")
+            if self.cfg.topology_advice is not None:
+                self._observe_topology(cfg_dict, workspace, "pre_plan")
             plan = await (self._tag_solo() if self.topology == "solo" else self._plan())
+            if self.cfg.topology_advice is not None:
+                self._observe_topology(cfg_dict, workspace, "post_plan", plan)
             self._start_scheduler()
             if self.topology == "auto":
                 self.topology, reason, plan = decide(self.goal, plan, self._predicted_minutes)
@@ -290,6 +294,16 @@ class Supervisor:
             except Exception as exc:  # noqa: BLE001 - metrics must never fail a run
                 self.log(f"could not compute run metrics: {exc}")
         return self.run_id
+
+    def _observe_topology(self, config, workspace, stage, plan=None):
+        from .router import _digest
+        from .topology_advisor import shadow_advice
+
+        try:
+            advice = shadow_advice(self.cfg, workspace, stage, plan)
+            config.setdefault("topology_advice", {})[stage] = {"advice": advice, "sha256": _digest(advice)}
+        except Exception as exc:  # noqa: BLE001 - observational failure cannot affect execution
+            self.log(f"topology observation failed ({type(exc).__name__}); continuing")
 
     def _set_phase(self, phase: str) -> None:
         self.phase = phase

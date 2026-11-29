@@ -593,13 +593,14 @@ async def test_cold_start_modes_preserve_pinned_execution(live, monkeypatch, sch
 
     from orch.cold_start import DEFAULT
     from orch.store import Store
+    from orch.topology_advisor import TopologyPolicy
 
     cfg, _, _ = live
     await enroll(live, profiles=(B,), estimates=(.5,))
     cfg = replace(cfg, profiles=[B], agents=1, planner=B, reviewer=B, max_attempts=2,
                   scheduler=scheduler, max_cost=2)
     traces = []
-    for mode in ("off", "shadow", "cold_start", "rules"):
+    for mode in ("off", "shadow", "cold_start", "rules", "topology_off", "topology_rules"):
         root = cfg.cwd / mode
         root.mkdir()
         worker_count = 0
@@ -624,9 +625,11 @@ async def test_cold_start_modes_preserve_pinned_execution(live, monkeypatch, sch
 
         monkeypatch.setattr(supervisor, "run_agent", fake)
         with closing(Store(root / "run.db")) as store:
-            sup = supervisor.Supervisor(replace(cfg, cwd=root, router="shadow" if mode == "cold_start" else mode,
+            router = {"cold_start": "shadow", "topology_off": "off", "topology_rules": "rules"}.get(mode, mode)
+            sup = supervisor.Supervisor(replace(cfg, cwd=root, router=router,
                                                 cold_start=DEFAULT if mode == "cold_start" else None,
-                                                registry_path=cfg.registry_path if mode != "off" else None), store)
+                                                topology_advice=TopologyPolicy() if mode.startswith("topology_") else None,
+                                                registry_path=cfg.registry_path if router != "off" else None), store)
             run = await sup.run("fixture")
             assert sup.phase == "done", list(sup.logs)
             attempts = store.attempts(run)
@@ -635,10 +638,18 @@ async def test_cold_start_modes_preserve_pinned_execution(live, monkeypatch, sch
             traces.append((commands, trace, sup.spent, sup.final_output))
             assert [row["task_key"] for row in attempts if row["role"] == "worker"] == ["t1", "t1", "t2"]
             assert all(s.reserved == 0 for s in (*sup.slots, sup.special))
-            if mode in ("rules", "cold_start"):
+            config = json.loads(store.run(run)["config_json"])
+            recorded = config.get("topology_advice")
+            if mode.startswith("topology_"):
+                assert recorded["pre_plan"]["advice"]["plan"] is None
+                assert recorded["post_plan"]["advice"]["structure"]["depth"] == 2
+                assert recorded["post_plan"]["advice"]["recommendation"] is None
+            else:
+                assert recorded is None
+            if router == "rules" or mode == "cold_start":
                 workers = [d for d in decisions(store, run) if d["role"] == "worker"]
                 assert all(("cold_start" in d) == (mode == "cold_start") for d in workers)
-                if mode == "rules":
+                if router == "rules":
                     assert all(d["reservation"]["review_estimate_usd"] == .5 for d in workers)
                     assert all(d["reservation"]["state"] == "reconciled" for d in workers)
     assert all(trace == traces[0] for trace in traces)
