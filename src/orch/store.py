@@ -337,10 +337,10 @@ def _file_identity(path: Path) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def connect_existing(path: Path, *, read_only: bool) -> sqlite3.Connection:
+def connect_existing(path: Path, *, read_only: bool, timeout: float = 5.0) -> sqlite3.Connection:
     identity = _file_identity(path)
     mode = "ro" if read_only else "rw"
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=timeout)
     try:
         if _file_identity(path) != identity:
             raise ValueError("Store path changed during open")

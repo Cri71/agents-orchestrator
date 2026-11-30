@@ -158,11 +158,17 @@ def _same_observation(a, b):
     return content(a) == content(b)
 
 
+class UnsupportedArchiveEvidence(ValueError):
+    """The object's sealed kind is outside the Phase 7E evidence contract."""
+
+
 def validate(doc):
     verify(doc)
+    if doc.get("kind") != KIND:
+        raise UnsupportedArchiveEvidence("unsupported observation kind")
     requested.fields(doc, "kind source uid id provenance available_at checkpoint record requested sha256",
                      "invalid observation fields")
-    requested.require(doc["kind"] == KIND and doc["provenance"] in ("observational", "controlled", "synthetic")
+    requested.require(doc["provenance"] in ("observational", "controlled", "synthetic")
                       and all(requested.is_hash(doc[k]) for k in ("source", "id"))
                       and (symbol(doc["uid"]) is not None if doc["provenance"] == "controlled"
                            else requested.is_hash(doc["uid"]))
@@ -420,8 +426,13 @@ def controlled(archive, artifact):
                        label["evidence"], label["observed_at"], label["available_at"], imported=label)
 
 
+class ObservationUnavailable(ValueError):
+    """The archive has no finalized document for the supplied identity."""
+
+
 def observation(archive, id_):
     requested.require(requested.is_hash(id_), "invalid observation ID")
+    found = None
     for prefix in ("run", "controlled"):
         try:
             doc = validate(archive.read(f"{prefix}-{id_}.json"))
@@ -432,8 +443,11 @@ def observation(archive, id_):
                           and (doc["provenance"] == "controlled" or doc["source"] == archive.manifest["source"])
                           and (doc["provenance"] == "synthetic") == (archive.manifest["mode"] == "synthetic"),
                           "incorrect archive observation binding")
-        return doc
-    raise ValueError("observation unavailable")
+        requested.require(found is None, "conflicting archive observation objects")
+        found = doc
+    if found is None:
+        raise ObservationUnavailable("observation unavailable")
+    return found
 
 
 def _row_with_label(doc, label):
@@ -480,12 +494,14 @@ def label_document(doc, result):
 
 def validate_label(doc, label):
     verify(label)
+    if label.get("kind") != LABEL:
+        raise UnsupportedArchiveEvidence("unsupported acceptance kind")
     requested.fields(label, "kind observation original result provenance sha256", "invalid acceptance record")
     r = label["result"]
     requested.fields(r, "verdict artifact protocol evidence observed_at available_at functional_tests integrity",
                      "invalid acceptance facts")
     base = doc["record"] or doc["requested"]
-    requested.require(label["kind"] == LABEL and label["observation"] == doc["id"]
+    requested.require(label["observation"] == doc["id"]
                       and label["original"] == doc["sha256"] and not doc["checkpoint"]
                       and all(requested.number(v) for v in (base["finished_at"], r["observed_at"], r["available_at"]))
                       and base["finished_at"] <= r["observed_at"] <= r["available_at"]

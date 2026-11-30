@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import evidence_collection as collection
+from . import evidence_ingestion as ingestion
 from . import requested_calibration as calibration
 from . import requested_evidence as requested
 from .evidence_archive import Archive
@@ -37,8 +38,17 @@ def options(parser):
     for key in ("artifact", "evaluator", "proof", "observed-at"):
         attach.add_argument(f"--{key}", required=True)
     attach.add_argument("--independent", action="store_true", help="attest an external evaluator and matching artifact")
+    ingestion.enabled_options(attach)
     attach.add_argument("--integrity-confirmed", action="store_true",
                         help="attest deliverable integrity separately from functional tests")
+    for name, help_text in (("ingestion-status", "inspect effective settings and a page of durable receipts"),
+                            ("ingest", "reconcile a bounded page of archive observations into an existing v5 Store")):
+        command = commands.add_parser(name, help=help_text)
+        ingestion.enabled_options(command)
+        selection = command.add_mutually_exclusive_group()
+        selection.add_argument("--after")
+        selection.add_argument("--observation")
+        command.add_argument("--limit", type=int, default=100)
     quality = commands.add_parser("quality", help="inspect coverage and exclusions")
     quality.add_argument("--as-of")
     quality.add_argument("--json", action="store_true")
@@ -115,7 +125,29 @@ def readiness_report(data, cutoff, until):
             "count_is_sufficient": False}
 
 
+def _ingestion_command(args):
+    result = {"collection_enabled": args.archive is not None, "ingestion_enabled": args.evidence_db is not None}
+    try:
+        if args.archive is not None and args.evidence_db is not None:
+            with Archive(args.archive) as archive:
+                result.update(ingestion.reconcile(archive, args.evidence_db, limit=args.limit, after=args.after,
+                                                  identity=args.observation, apply=args.archive_cmd == "ingest"))
+        elif args.archive_cmd == "ingestion-status" and args.evidence_db is None:
+            result.update(status="complete", scope="configuration")
+        else:
+            result.update(status="invalid_configuration", reason="configure both an archive and a v5 Store")
+    except (OSError, sqlite3.Error):
+        result.update(status="deferred", reason="archive or Store unavailable")
+    except ingestion.INVALID:
+        result.update(status="invalid_configuration", reason="invalid archive, schema or selection")
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
+    return ingestion.EXIT_CODES[result["status"]]
+
+
 def run(args):
+    if args.archive_cmd in ("ingestion-status", "ingest"):
+        return _ingestion_command(args)
+    attachment_ingestion = None
     try:
         requested.require(args.archive is not None, "archive path required")
         cmd = args.archive_cmd
@@ -137,6 +169,8 @@ def run(args):
                 result = collection.attach(archive, args.observation, args.verdict, args.artifact,
                                            args.evaluator, args.proof, timestamp(args.observed_at), time.time(),
                                            integrity_confirmed=args.integrity_confirmed)
+                if args.evidence_db is not None:
+                    attachment_ingestion = ingestion.ingest(archive, args.observation, args.evidence_db)
             elif cmd == "verify":
                 labels = {f"label-{d['id']}.json" for d in collection.observations(archive)
                           if not d["checkpoint"] and collection.accepted_label(archive, d)}
@@ -177,6 +211,10 @@ def run(args):
                     if args.output:
                         requested.save(args.output, result)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
+        if attachment_ingestion is not None:
+            print(json.dumps({"ingestion": attachment_ingestion}, sort_keys=True), file=sys.stderr)
+            return {"imported": 0, "identical": 0, "unsupported": 2, "conflicting": 5,
+                    "rejected": 5}.get(attachment_ingestion["status"], 4)
         return 2 if cmd == "reconcile" and any(r["status"] == "export_failed" for r in result["runs"]) else 0
     except (OSError, sqlite3.Error, ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError):
         print("orch evidence: invalid archive, observation, scope or destination", file=sys.stderr)

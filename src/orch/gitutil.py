@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import subprocess
 from pathlib import Path
 
@@ -66,7 +67,7 @@ def diff_text(cwd: Path, base: str, limit: int = 30000) -> str:
     for path in untracked:
         try:
             body = (Path(cwd) / path).read_text(errors="replace")
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         text += f"\n--- new file: {path}\n{body}"
     if len(text) > limit:
@@ -81,5 +82,14 @@ def reset_hard(cwd: Path, base: str) -> None:
 
 
 def orch_commit() -> str | None:
-    """orch's own commit, so bench results can be traced to the code that produced them."""
-    return head_commit(Path(__file__).resolve().parent)
+    """Source revision for execution and evidence, including archived-source wheels."""
+    package = Path(__file__).resolve().parent
+    try:
+        revision = (package / "data" / "source-revision.txt").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        revision = ""
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        return revision
+    if package.parent.name == "src" and (package.parent.parent / ".git").exists():
+        return head_commit(package)
+    return None

@@ -146,8 +146,13 @@ async def test_failed_evidence_preserves_budget_and_review(rules, store, mode, r
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
 
 
-async def test_no_edit_receipt_and_missing_opt_in_fail_closed(rules, store):
+async def test_no_edit_receipt_and_missing_opt_in_fail_closed(rules, store, tmp_path):
+    from test_evidence_collection import make_archive
+
+    from orch.evidence_db import pairs
+
     cfg, snapshot, binary = rules
+    cfg = replace(cfg, evidence_archive=make_archive(tmp_path, "synthetic"), evidence_db=tmp_path / "t.db")
     await attestations.verify_shared(cfg, snapshot, B, .01, confirm=True, authentication="api-key")
     cfg.codex_request_profiles = (A,)
     supervisor = Supervisor(cfg, store)
@@ -158,10 +163,18 @@ async def test_no_edit_receipt_and_missing_opt_in_fail_closed(rules, store):
     candidates = store.routing_decision(decision_id)["candidates"]
     reasons = {reason for candidate in candidates for reason in candidate["reasons"]}
     assert {"attestation_missing", "codex_request_verification_not_authorized"} <= reasons
+    (doc, label), = pairs(store.conn)
+    assert doc["record"]["attempts"] == [] and doc["record"]["routing"][0]["abstained"]
+    assert label is None
 
 
-async def test_cancellation_reconciles_slot_and_claim(rules, store):
+async def test_cancellation_reconciles_slot_and_claim(rules, store, tmp_path):
+    from test_evidence_collection import make_archive
+
+    from orch.evidence_db import pairs
+
     cfg, snapshot, binary = rules
+    cfg = replace(cfg, evidence_archive=make_archive(tmp_path, "synthetic"), evidence_db=tmp_path / "t.db")
     await enroll(cfg, snapshot, A, B)
     scenario(binary, mode="hold")
     supervisor = Supervisor(cfg, store)
@@ -180,6 +193,9 @@ async def test_cancellation_reconciles_slot_and_claim(rules, store):
     assert supervisor.phase == "cancelled"
     cancelled, = capture_request(store, supervisor.run_id)["rows"]
     assert cancelled["execution"] == "cancelled" and cancelled["timing"] == "censored"
+    (doc, label), = pairs(store.conn)
+    assert doc["record"]["status"] == "cancelled" and doc["record"]["timing"] == "censored"
+    assert label is None
     assert all(s.reserved == 0 and s.route is None for s in [*supervisor.slots, supervisor.special])
 
 
@@ -809,6 +825,7 @@ async def test_collection_equivalent_rules_dispatch_across_independent_stores(ru
                                                                            monkeypatch):
     from contextlib import closing
 
+    from orch import evidence_db
     from orch import store as store_module
     from orch.evidence_archive import Archive
     from orch.evidence_collection import observations, prepared
@@ -832,10 +849,15 @@ async def test_collection_equivalent_rules_dispatch_across_independent_stores(ru
             Store(db, existing_only=True).close()
         with closing(Store(db, migrate_evidence=False)) as store:
             assert store.schema_version() == (5 if n == 2 else 4)
-            sup = Supervisor(replace(cfg, db_path=db, evidence_archive=archive_path), store)
+            sup = Supervisor(replace(cfg, db_path=db, evidence_archive=archive_path,
+                                     evidence_db=db if n == 2 else None), store)
             rid = await sup.run("same fixture plan request")
             assert rid == 1 and sup.phase == final
             run = store.run(rid)
+            if n == 2:
+                row, = evidence_db.query(store.conn)
+                assert row["local_run_id"] == rid
+                assert row["outcome"] == projected
             decisions = [store.routing_decision(a["routing_decision_id"]) for a in store.attempts(rid)]
             traces.append({
                 "calls": [(c["role"], c["model"], c["effort"]) for c in calls(binary)[offset:]],

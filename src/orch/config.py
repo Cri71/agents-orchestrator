@@ -127,6 +127,7 @@ class Config:
     topology_explicit: bool = False
     agents_explicit: bool = False
     evidence_archive: Path | None = None
+    evidence_db: Path | None = None
 
     @property
     def adaptive_shadow(self) -> bool:
