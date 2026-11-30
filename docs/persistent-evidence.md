@@ -33,8 +33,8 @@ Store uses Python's SQLite connections with WAL for ordinary runtime opens,
 SQLite's default five-second busy timeout, row results and short per-operation
 commits. Registry pinning and routing decision/attempt insertion each use a
 writer transaction. v4 declared FKs but ordinary runtime connections did not
-globally enforce them. The importer enables FK enforcement on its own
-connection. Migration and backup validate all declared FKs. The v5 upgrade
+globally enforce them. The importer and v5 Store connections enable FK
+enforcement. Migration and backup validate all declared FKs. The v5 upgrade
 keeps the existing tables, keys, indexes and views and does no evidence
 backfill. Format 6 export and the strict provider-confirmed calibration
 projection retain their prior contract. Native v1 portable records keep
@@ -80,8 +80,10 @@ binding is an explicit conflict.
 Timestamp range, required fields, allowed cohort and result values, foreign
 keys and uniqueness are enforced in SQLite. The importer and report adapter
 also apply the existing versioned allowlist, chronology, evaluator,
-artifact-binding, identity and digest checks. The sealed JSON carries the
-complex task, invocation, model identity, dependency and topology data,
+artifact-binding, identity and digest checks. Report consumers and returned query rows check the extracted source and
+inspection dimensions against the validated seal. Inspection and import
+also verify the required v5 table and index definitions. The sealed JSON
+carries the complex task, invocation, model identity, dependency and topology data,
 retries, latency, token/cost provenance and explicit missing fields. It avoids
 flattening per-attempt data or copying the local raw telemetry schema.
 Only the identities, relations and common inspection dimensions have typed
@@ -101,16 +103,21 @@ duplicates. The first unsupported, conflicting, rejected or missing-reference
 record aborts the input and identifies its category. A failure can report the
 validated prefix, with committed counts explicitly zero. The input file or
 archive remains available to diagnose and retry the rejected evidence.
-A dry run applies the same logic to a private in-memory SQLite snapshot. Its
-memory requirement grows with the entire Store. Large imports hold the writer
-lock while validated and should use disposable offline databases.
+A dry run copies the Store through SQLite to a private disk-backed snapshot in
+the system temporary directory. It releases the source snapshot before
+validation and consumes temporary disk space proportional to the Store.
+Large imports hold the target writer lock through validation and commit.
+A competing writer can hit SQLite's busy timeout. WAL readers retain their
+own snapshots. Use bounded inputs on a disposable offline database.
 
 Exact repeats preserve the first receipt and provenance and perform no
 row changes. A different seal under the same observation ID is rejected.
 Provisional checkpoints and incomplete controlled rows are counted in the
-import response and kept in the archive. Import the separately finalized
-Phase 7E document when reconciliation publishes it. A checkpoint never
-enters a report input or readiness denominator.
+import response and kept in the archive. The registered UID is kept across provisional and terminal states.
+After the execution commits, Phase 7E reconciliation can publish the final
+sealed `run-<observation-id>.json` if the original export was interrupted.
+Import that final document and any later bound label. An old checkpoint
+for the same ID still registers only as provisional and cannot alter the final row.
 
 Additional compatible evaluations are kept as distinct sealed labels.
 Incompatible label verdicts, integrity or functional-test flags within the
@@ -180,8 +187,13 @@ foreign keys. Backup uses SQLite's backup API, so it includes committed
 WAL contents and excludes uncommitted writes. It validates the output,
 syncs a private staged database and publishes it without overwriting the
 destination. An interrupted backup can leave a private `.orch-backup-*`
-staging file. Inspect the named destination before using it. Never copy only
-the main file of an active WAL database.
+staging file. If interrupted between publishing and removing the staged name,
+the named image can still have two links and is rejected as an aliased Store.
+Take a fresh backup at a separate path in that case. Inspect the named
+destination before using it. Never copy only the main file of an active WAL
+database. Offline Store files must be regular and unaliased. Backup target
+directories must be canonical and existing target names are never followed
+or overwritten.
 
 Migration acquires SQLite's writer reservation before validation, backup
 and DDL. It validates the result and commits the new schema and
@@ -189,11 +201,12 @@ and DDL. It validates the result and commits the new schema and
 or interruption rolls back the unfinished transaction. Backup storage must
 have space for a full SQLite image as well as the database's journal or WAL.
 SQLite handles rollback or WAL recovery on the next normal open. Integrity
-or FK failures require restoration or separate repair. A failed migration
-can leave the validated `.bak-v4`, with its original snapshot kept when
-retried. If other writers committed after an earlier failed attempt, take
-a fresh named backup first. The explicit migration preserves the selected
-database's journal mode. Normal v4 CLI runs stay on v4. Fresh Stores are v5.
+or FK failures require restoration or separate repair. Each attempt takes
+a fresh recovery snapshot under the same writer lock as the upgrade.
+A prior backup is kept and an occupied name is skipped with a numeric suffix.
+Use the backup name emitted by the successful migration, since earlier
+attempts may predate later writes to v4. The explicit migration preserves
+the selected database's journal mode. Normal v4 CLI runs stay on v4. Fresh Stores are v5.
 
 For any future approved production cutover, stop Orch writers and old
 processes before taking the final backup and keep them stopped through
@@ -376,3 +389,83 @@ independent review of the frozen artifact, and separately verify the
 materialized lookup and offline/Shadow behavior. Production migration and
 any subsequent routing promotion require their own approval and rollback
 rehearsal.
+
+## Independent pre-PR review
+
+The review started from implementation commit
+`2f0e780d661c95a39556828c123cdb5dd59cf633` with PR #72 merged on main.
+
+- **High — stale recovery snapshot.** A retry could reuse a valid v4 backup
+  that predated later commits. Each migration now publishes a fresh snapshot
+  under its writer lock and reports the selected backup path. A regression
+  test verifies that a new run committed between attempts reaches the new
+  backup and that the first backup is byte-identical.
+- **High — incomplete v5 could pass preflight.** Inspection, imports and
+  report readers check both evidence tables and their exact index definitions.
+  Migration validates the required evidence objects before publishing v5.
+  Injected errors, commit refusal, lock contention, backup permission
+  failure, SQLite's page limit and process interruption leave v4 intact.
+- **Medium — extracted metadata could drift from the seal.** Inspection of
+  returned observations and report preparation now verify source-unit and
+  indexed dimensions against the sealed document. Verdict queries check
+  their matching labels. Runtime v5 and evidence connections enforce foreign
+  keys. A filtered query validates returned rows, while whole-input report
+  preparation checks every observation.
+- **Medium — dry-run memory and redundant validation.** Preview uses a
+  private disk-backed SQLite copy. Duplicate import still validates the
+  supplied document and matches the stored canonical bytes and indexed
+  projection. It no longer parses and validates the same observation a
+  second time on that duplicate path.
+- **Medium — sensitive attempt identifiers.** The portable allowlist now
+  applies to requested-profile attempt IDs. Synthetic secret, resealed
+  provenance-mismatch and observational case-family fixtures are rejected.
+  These checks do not authenticate a publisher with access to the same OS
+  account.
+
+The installed baseline v4 wheel successfully ran `runs`, `show`, `stats`,
+`bench report`, `routing show` and anonymized export against v5. The export
+matched its v4 counterpart byte-for-byte. The old model-evidence report
+rejected v5. Old `rate`, `exclude` and new-run commands, including a Shadow
+run that would write Registry and routing records, rejected v5 before
+mutation. The v5 file hash stayed identical. Fresh old-wheel initialization
+created v4. On v6, both binaries allowed legacy `runs` inspection and
+rejected updates. The v5 migration command also rejected v6.
+
+A new disposable migration reproduced the original 12 observations and
+12 acceptance labels. Repeat import committed zero. Sealed evidence,
+quality, readiness, canonical calibration input and offline replay matched
+the archived results. The additional 100 synthetic observations and 25
+manual labels again left real calibration and readiness byte-identical.
+
+The review repeated the 100,000-observation benchmark on WSL2 with Python
+3.13.18 and SQLite 3.54.1. Three initial batches measured 47.45 s median
+and 90.35 s p90. Three duplicate batches measured 36.21 s median and
+36.73 s p90. The first initial sample ran during other verification. The
+database and index allocation were unchanged at 706,306,048 and 65,658,880
+bytes. A validated identity lookup measured 0.173 / 0.208 ms median / p90,
+and 100-row profile and time-window queries measured 14.20 / 14.85 ms
+and 14.27 / 15.56 ms. Label lookup measured 0.191 / 0.222 ms. The same
+indexes serve these queries. Payload validation now dominates the bounded
+metadata reads.
+
+On a profiled 1,000-observation repeat, observation validation calls fell
+from 3,250 to 1,250 and digest verification calls from 5,251 to 3,001.
+After the fix, archive iteration cumulated 0.57 s of a 0.79 s profiled run.
+Overlapping component times included 0.49 s for observation validation,
+0.17 s for archive reads, 0.13 s for canonical serialization, 0.11 s for
+digest verification, 0.07 s for JSON parsing and 0.013 s inside SQLite
+execute calls. Duplicate import uses indexed lookups only for input IDs and
+avoids row writes and index maintenance. The extra initial-import time
+includes inserts, index updates and commit I/O. Those costs were not
+separately instrumented. A 12-observation dry run against the 706 MB Store
+used 40,924 KiB peak RSS, down from 779,980 KiB. The temporary filesystem
+still needs room for the snapshot and its transaction journal.
+
+The final full suites each passed 930 tests in ordinary WSL with required
+isolation and zero skips. All nine dedicated Bubblewrap tests passed. The
+first review runs failed one missing-database CLI test per interpreter
+because the new file-identity check changed the error type. The fix
+restored the CLI exit behavior. Standalone Python 3.10 fake runs passed
+3/3 on baseline and 3/3 on v5. The historical subprocess timeout did not
+recur. Ruff matched the main baseline at 67 findings. Both clean wheel
+installs passed dependency, compilation and offline CLI checks.

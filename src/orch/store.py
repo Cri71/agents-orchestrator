@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import time
 from contextlib import closing
 from pathlib import Path
@@ -326,11 +327,29 @@ class SchemaTooNew(RuntimeError):
     """The database was written by a newer orch than this one."""
 
 
+def _file_identity(path: Path) -> tuple[int, int]:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise sqlite3.OperationalError("unable to open database file") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Store path must be a regular, unaliased file")
+    return info.st_dev, info.st_ino
+
+
 def connect_existing(path: Path, *, read_only: bool) -> sqlite3.Connection:
+    identity = _file_identity(path)
     mode = "ro" if read_only else "rw"
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        if _file_identity(path) != identity:
+            raise ValueError("Store path changed during open")
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def validate_database(conn: sqlite3.Connection) -> None:
@@ -338,6 +357,15 @@ def validate_database(conn: sqlite3.Connection) -> None:
         raise ValueError("SQLite integrity check failed")
     if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise ValueError("SQLite foreign-key check failed")
+
+
+def validate_evidence_schema(conn: sqlite3.Connection) -> None:
+    expected = {sql.split()[2]: " ".join(sql.split()) for sql in V5}
+    actual = {name: " ".join(sql.split()) for name, sql in conn.execute(
+        """SELECT name, sql FROM sqlite_schema
+           WHERE name IN (?, ?, ?, ?)""", tuple(expected))}
+    if actual != expected:
+        raise ValueError("Schema v5 evidence definitions do not match the migration")
 
 
 def inspect_database(conn: sqlite3.Connection) -> dict:
@@ -351,7 +379,7 @@ def inspect_database(conn: sqlite3.Connection) -> dict:
     if version >= 4:
         required.update(("model_registry_snapshots", "routing_decisions"))
     if version >= 5:
-        required.update(("evidence_observations", "evidence_acceptance"))
+        validate_evidence_schema(conn)
     if version == 0 and not tables.intersection(("runs", "attempts")):
         raise ValueError("database is not an unversioned Orch Store")
     if required - tables:
@@ -375,6 +403,10 @@ def inspect_database(conn: sqlite3.Connection) -> dict:
 
 def backup_database(source: sqlite3.Connection, dest: Path) -> None:
     """Validate a consistent snapshot, then publish without replacing an existing file."""
+    if dest.parent.absolute() != dest.parent.resolve():
+        raise ValueError("backup destination directory must be a canonical, link-free path")
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
     with NamedTemporaryFile(dir=dest.parent, prefix=".orch-backup-", delete=False) as stream:
         temporary = Path(stream.name)
     try:
@@ -404,6 +436,7 @@ class Store:
         existing_only to forbid accidentally creating a new database.
         """
         path = Path(path)
+        identity = _file_identity(path) if existing_only else None
         if existing_only:
             path = path.resolve()
         if read_only:
@@ -416,8 +449,11 @@ class Store:
                      else sqlite3.connect(str(path)))
         self.conn.row_factory = sqlite3.Row
         self.read_only = False
+        self.migration_backup: Path | None = None
         try:
-            self._initialize(path, memory, migrate_evidence, existing_only)
+            self._initialize(path, memory, migrate_evidence, existing_only, identity)
+            if self.schema_version() >= 5:
+                self.conn.execute("PRAGMA foreign_keys=ON")
         except SchemaTooNew:
             self.close()
             if not read_only_if_newer:
@@ -427,11 +463,13 @@ class Store:
             self.close()
             raise
 
-    def _initialize(self, path, memory, migrate_evidence, existing_only):
+    def _initialize(self, path, memory, migrate_evidence, existing_only, identity):
         self._check_version()
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             version = self._check_version()
+            if identity is not None and _file_identity(path) != identity:
+                raise ValueError("Store path changed before migration")
             objects = {row[0] for row in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
             existing = "runs" in objects or version == 0 and "attempts" in objects
@@ -440,7 +478,9 @@ class Store:
             target_version = min(SCHEMA_VERSION, 4) if existing and not migrate_evidence else SCHEMA_VERSION
             if existing and version < target_version and not memory:
                 inspect_database(self.conn)
-                self._backup(path, version)
+                self.migration_backup = self._backup(path, version)
+                if identity is not None and _file_identity(path) != identity:
+                    raise ValueError("Store path changed during migration backup")
             if existing_only and version >= target_version:
                 inspect_database(self.conn)
                 return
@@ -458,6 +498,8 @@ class Store:
                 self.conn.execute(f"DROP VIEW IF EXISTS {name}")
                 self.conn.execute(sql)
             if version < target_version:
+                if target_version >= 5:
+                    validate_evidence_schema(self.conn)
                 if existing:
                     validate_database(self.conn)
                 self.conn.execute(f"PRAGMA user_version = {target_version}")
@@ -481,17 +523,24 @@ class Store:
         self.conn = connect_existing(path, read_only=True)
         self.read_only = True
 
-    def _backup(self, path: Path, version: int) -> None:
-        """Read the committed snapshot from another connection under the writer lock."""
-        dest = path.with_name(f"{path.name}.bak-v{version}")
-        if dest.exists():
-            with closing(connect_existing(dest, read_only=True)) as backup:
-                if backup.execute("PRAGMA user_version").fetchone()[0] != version:
-                    raise ValueError("existing migration backup has the wrong schema version")
-                validate_database(backup)
-            return
-        with closing(connect_existing(path, read_only=True)) as source:
-            backup_database(source, dest)
+    def _backup(self, path: Path, version: int) -> Path:
+        """Publish a fresh committed snapshot while holding the migration writer lock."""
+        base = path.with_name(f"{path.name}.bak-v{version}")
+        identity = _file_identity(path)
+        with closing(connect_existing(path, read_only=True)) as source, source:
+            source.execute("BEGIN")
+            if source.execute("PRAGMA user_version").fetchone()[0] != version or _file_identity(path) != identity:
+                raise ValueError("backup source does not match the migration database")
+            dest = base
+            suffix = 0
+            while True:
+                try:
+                    backup_database(source, dest)
+                    return dest
+                except FileExistsError:
+                    # Never accept a pre-existing file as the recovery point for this attempt.
+                    suffix += 1
+                    dest = base.with_name(f"{base.name}.{suffix}")
 
     # columns added before schema versioning (v1), so unversioned databases get them too.
     # Frozen: a later change is a new step in MIGRATIONS.

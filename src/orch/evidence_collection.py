@@ -203,7 +203,7 @@ def validate(doc):
         scope = row["scope"]
         portable_symbols = chain(row["original_id"].split("/"), (row["strategy"],),
                                  row["task"].values(), (scope[k] for k in ("workspace", "permission", "topology")),
-                                 (a[k] for a in row["attempts"] for k in ("cli_version", "reason", "status",
+                                 (a[k] for a in row["attempts"] for k in ("id", "cli_version", "reason", "status",
                                                                           "process_status", "invocation_status")),
                                  (v for a in row["attempts"] for p in (a["requested"], a["confirmed"]) if p
                                   for v in p.values()))

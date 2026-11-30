@@ -363,3 +363,172 @@ async def test_fake_execution_v4_and_migrated_store_match(cfg, tmp_path, monkeyp
             }
             traces.append(trace)
     assert traces[0] == traces[1]
+
+
+def test_retry_takes_fresh_locked_backup(tmp_path, monkeypatch):
+    path = tmp_path / "original.db"
+    old_store(path, monkeypatch).close()
+    first = tmp_path / "original.db.bak-v4"
+    with monkeypatch.context() as patch:
+        version, step = store_mod.MIGRATIONS[-1]
+        patch.setattr(store_mod, "MIGRATIONS", ((version, (step[0], "BAD SQL")),))
+        with pytest.raises(sqlite3.OperationalError):
+            Store(path, existing_only=True)
+    first_bytes = first.read_bytes()
+    with closing(Store(path, migrate_evidence=False)) as store:
+        run = store.create_run("committed after first backup", "/", {})
+    with closing(Store(path, existing_only=True)) as store:
+        assert store.schema_version() == 5
+        assert store.migration_backup == tmp_path / "original.db.bak-v4.1"
+        with closing(Store(store.migration_backup, read_only=True)) as backup:
+            assert backup.schema_version() == 4
+            assert backup.run(run)["prompt"] == "committed after first backup"
+    assert first.read_bytes() == first_bytes
+
+
+@pytest.mark.parametrize("boundary", ["backup", "lock", "full", "before_commit"])
+def test_migration_boundary_failures(tmp_path, monkeypatch, boundary):
+    path = tmp_path / "boundary.db"
+    old_store(path, monkeypatch).close()
+    fresh_backup = tmp_path / "boundary.db.bak-v4"
+    with monkeypatch.context() as patch, closing(sqlite3.connect(path)) as blocker:
+        error = sqlite3.DatabaseError
+        if boundary == "backup":
+            def fail_backup(*_):
+                raise PermissionError("injected backup destination permission failure")
+            patch.setattr(store_mod.os, "link", fail_backup)
+            error = PermissionError
+        elif boundary == "full":
+            target, step = store_mod.MIGRATIONS[-1]
+            patch.setattr(store_mod, "MIGRATIONS", ((target, (
+                step[0], "PRAGMA max_page_count = 32", "CREATE TABLE injected (payload BLOB)",
+                "INSERT INTO injected VALUES (zeroblob(1048576))")),))
+        else:
+            connect = sqlite3.connect
+            def connect_with_boundary(*args, **kwargs):
+                conn = connect(*args, **kwargs)
+                if "?mode=rw" in str(args[0]):
+                    conn.execute("PRAGMA busy_timeout=0")
+                    if boundary == "before_commit":
+                        conn.set_authorizer(lambda code, first, *_: sqlite3.SQLITE_DENY
+                                            if code == sqlite3.SQLITE_TRANSACTION and first == "COMMIT"
+                                            else sqlite3.SQLITE_OK)
+                return conn
+            patch.setattr(store_mod.sqlite3, "connect", connect_with_boundary)
+            if boundary == "lock":
+                blocker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(error) as failure:
+            Store(path, existing_only=True)
+        if boundary == "full":
+            assert "disk is full" in str(failure.value)
+        if boundary == "lock":
+            assert "locked" in str(failure.value)
+    assert not list(tmp_path.glob(".orch-backup-*"))
+    assert fresh_backup.exists() == (boundary in ("full", "before_commit"))
+    with closing(Store(path, read_only=True)) as reader:
+        assert reader.schema_version() == 4
+        assert not reader.conn.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'evidence_%'").fetchall()
+
+
+def test_v5_schema_claim_without_index_is_rejected(database, tmp_path, capsys):
+    with closing(sqlite3.connect(database)) as con, con:
+        con.execute("DROP INDEX idx_evidence_observations_profile")
+    args = ["models", "evidence-db", "--db", str(database)]
+    assert main([*args, "inspect"]) == 2
+    assert main([*args, "migrate"]) == 2
+    assert main([*args, "query"]) == 2
+    assert main([*args, "import", str(bundle(tmp_path / "input.json", observation()))]) == 2
+    assert "Schema v5 evidence definitions" in capsys.readouterr().out
+
+
+def test_backup_and_existing_store_reject_aliases(database, tmp_path):
+    target = tmp_path / "target.db"
+    target.symlink_to(database)
+    with pytest.raises(ValueError, match="unaliased"):
+        Store(target, existing_only=True)
+    with closing(connect_existing(database, read_only=True)) as source:
+        with pytest.raises(FileExistsError):
+            backup_database(source, target)
+        directory = tmp_path / "directory"
+        directory.symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(ValueError, match="link-free"):
+            backup_database(source, directory / "backup.db")
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(FileExistsError):
+            backup_database(source, fifo)
+    alias = tmp_path / "hard-link.db"
+    os.link(database, alias)
+    with pytest.raises(ValueError, match="unaliased"):
+        connect_existing(alias, read_only=True)
+
+
+@pytest.mark.parametrize("column,new", [
+    ("model", "different-model"), ("task_category", "docs"), ("source", "a" * 64), ("source_unit", "changed"),
+])
+def test_indexed_metadata_must_match_sealed_observation(database, tmp_path, column, new):
+    source = bundle(tmp_path / "obs.json", observation())
+    assert db.import_evidence(database, source)["status"] == "committed"
+    with closing(connect_existing(database, read_only=False)) as conn, conn:
+        conn.execute(f"UPDATE evidence_observations SET {column}=?", (new,))
+        with pytest.raises(ValueError, match="projection mismatch"):
+            list(db.pairs(conn))
+        with pytest.raises(ValueError, match="projection mismatch"):
+            db.query(conn)
+    assert db.import_evidence(database, source)["committed"] == {"observations": 0, "labels": 0}
+
+
+def test_label_verdict_and_foreign_keys_are_checked(database, tmp_path):
+    row = observation()
+    assert db.import_evidence(database, bundle(tmp_path / "obs.json", row))["committed"]["labels"] == 1
+    with closing(Store(database, migrate_evidence=False)) as store, store.conn:
+        assert store.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            store.conn.execute("DELETE FROM evidence_observations")
+        store.conn.execute("UPDATE evidence_acceptance SET verdict='functional_failure'")
+        with pytest.raises(ValueError, match="acceptance identity"):
+            db.query(store.conn, verdict="functional_failure")
+
+
+def test_rejects_secret_marker_and_provenance_mismatch(database, tmp_path, capsys):
+    path = make_archive(tmp_path, "synthetic")
+    with Archive(path) as archive, closing(Store(tmp_path / "source.db")) as store:
+        run = registered(store, archive)
+        _, id_ = collection.capture(store, run, archive)
+        synthetic = collection.observation(archive, id_)
+    row = observation()
+    row["attempts"][0]["id"] = "sk-synthetic-secret"
+    args = ["models", "evidence-db", "--db", str(database), "import"]
+    assert main([*args, str(bundle(tmp_path / "secret.json", row))]) == 2
+    assert "sk-synthetic-secret" not in capsys.readouterr().out
+    clean_row = observation()
+    assert main([*args, str(bundle(tmp_path / "ordinary.json", clean_row))]) == 0
+    core = {k: v for k, v in synthetic.items() if k != "sha256"}
+    malicious = sealed({**core, "requested": {**clean_row, "label": None}})
+    assert main([*args, str(save(tmp_path / "provenance.json", malicious))]) == 2
+    disguised = {**clean_row, "provenance": "observational", "label": None}
+    disguised["id"] = requested.identity(disguised)
+    assert main([*args, str(save(tmp_path / "family.json", sealed({
+        "kind": requested.KIND, "rows": [disguised],
+    })))]) == 2
+    with closing(Store(database, read_only=True)) as reader:
+        assert collection.prepare_pairs(db.pairs(reader.conn)) == requested.artifact([clean_row])
+    assert b"sk-synthetic-secret" not in database.read_bytes()
+
+
+def test_invalid_late_archive_label_rolls_back_inserted_prefix(database, tmp_path):
+    path = make_archive(tmp_path)
+    rows = [observation(str(i)) for i in range(2)]
+    with Archive(path) as archive:
+        collection.controlled(archive, requested.artifact(rows))
+    id_ = max(row["id"] for row in rows)
+    path_label = path / f"label-{id_}.json"
+    doc = json.loads(path_label.read_text())
+    wrong_result = {**doc["result"], "artifact": digest("invalid binding")}
+    save(path_label, sealed({**{k: v for k, v in doc.items() if k != "sha256"}, "result": wrong_result}))
+    result = db.import_evidence(database, path)
+    assert result["status"] == "rolled_back" and result["problem"]["status"] == "rejected"
+    assert result["observations"]["new"] == 2 and result["labels"]["new"] == 1
+    assert result["committed"] == {"observations": 0, "labels": 0}
+    with closing(Store(database, read_only=True)) as store:
+        assert db.query(store.conn) == []

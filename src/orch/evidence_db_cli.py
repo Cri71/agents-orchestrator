@@ -64,7 +64,8 @@ def execute(args, result):
         return result["status"] != "rolled_back"
     if command == "migrate":
         with closing(Store(path, existing_only=True)) as store:
-            result.update(schema_version=store.schema_version(), status="current", integrity="ok")
+            result.update(schema_version=store.schema_version(), status="current", integrity="ok",
+                          backup=str(store.migration_backup) if store.migration_backup else None)
         return True
     with closing(connect_existing(path, read_only=True)) as conn, conn:
         conn.execute("BEGIN")
@@ -104,13 +105,14 @@ def execute(args, result):
 
 
 def run(args):
-    result = {"database": str(args.db.resolve()), "target_version": SCHEMA_VERSION, "schema_version": None}
+    result = {"database": str(args.db.absolute()), "target_version": SCHEMA_VERSION, "schema_version": None}
     try:
         ok = execute(args, result)
     except (SchemaTooNew, ValueError, sqlite3.Error, OSError, LookupError, TypeError, AttributeError,
             OverflowError, RecursionError) as exc:
         result.update(status="failed", error=str(exc) if isinstance(exc, (ValueError, SchemaTooNew))
-                      and not isinstance(exc, json.JSONDecodeError) else type(exc).__name__)
+                      and not isinstance(exc, (json.JSONDecodeError, UnicodeError))
+                      else type(exc).__name__)
         ok = False
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return 0 if ok else 2

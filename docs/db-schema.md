@@ -15,7 +15,8 @@ of a fresh database is missing from this file.
 - The version steps for one upgrade run in a single writer transaction. Setting
   `user_version` commits with the schema changes. A failure leaves the prior schema intact.
 - Before migrating an existing file, Orch publishes a validated SQLite backup at
-  `<file>.bak-v<old version>`. An existing valid backup at that name is kept.
+  `<file>.bak-v<old version>`. Each new migration attempt uses a fresh snapshot.
+  An occupied name is kept and the new backup receives a numeric suffix.
 - Phase 8A leaves existing v4 Stores on v4 during regular CLI execution. Use the explicit
   operator commands in [persistent evidence](persistent-evidence.md) on a disposable copy.
   Fresh Stores initialize at v5.
