@@ -168,8 +168,8 @@ from orch.evidence_archive import Archive
 phase, path, archive, identity = sys.argv[1:]
 if phase == "before_commit":
     original = db._insert_observation
-    def interrupt(*args):
-        original(*args)
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
         os._exit(71)
     db._insert_observation = interrupt
 else:
@@ -207,8 +207,8 @@ async def test_failed_ingestion_does_not_change_execution(cfg, store, tmp_path, 
             patch.setattr(db, "connect_existing", deny)
         elif failure == "full":
             original = db._insert_observation
-            def full(*args):
-                original(*args)
+            def full(*args, **kwargs):
+                original(*args, **kwargs)
                 raise sqlite3.OperationalError("database or disk is full")
             patch.setattr(db, "_insert_observation", full)
         elif failure == "publication":
@@ -371,3 +371,228 @@ def test_packaged_revision_without_checkout(tmp_path, monkeypatch):
     assert gitutil.orch_commit() is None
     stamp.write_text("a" * 40 + "\n")
     assert gitutil.orch_commit() == "a" * 40
+
+
+@pytest.mark.parametrize("boundary", ["before_execution_commit", "after_execution_commit", "staged", "renamed"])
+def test_publication_boundary_process_exit(tmp_path, boundary, monkeypatch):
+    source = tmp_path / "execution"
+    target = tmp_path / "destination"
+    Store(target).close()
+    path = make_archive(tmp_path, "synthetic")
+    script = """
+import os, stat, sys, time
+from pathlib import Path
+from orch import evidence_collection as collection
+from orch.evidence_archive import Archive
+from orch.store import Store
+boundary, source, archive_path = sys.argv[1:]
+with Archive(Path(archive_path)) as archive:
+    store = Store(source)
+    run = store.create_run("fixture", ".", {"_evidence_collection": collection.marker(archive)})
+    if boundary == "before_execution_commit":
+        store.conn.execute("UPDATE runs SET status='done', finished_at=? WHERE id=?", (time.time(), run))
+        os._exit(61)
+    store.update_run(run, status="done", finished_at=time.time())
+    if boundary == "after_execution_commit":
+        os._exit(61)
+    if boundary == "staged":
+        fsync = os.fsync
+        def interrupt(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os._exit(61)
+            fsync(fd)
+        os.fsync = interrupt
+    if boundary == "renamed":
+        rename = os.rename
+        def interrupt(*args, **kwargs):
+            rename(*args, **kwargs)
+            os._exit(61)
+        os.rename = interrupt
+    collection.capture(store, run, archive)
+"""
+    assert subprocess.run([sys.executable, "-c", script, boundary, str(source), str(path)],
+                          check=False).returncode == 61
+    with Archive(path) as archive:
+        if boundary == "renamed":
+            # Prove reconciliation re-establishes the skipped filesystem barrier
+            # before opening a writer transaction.
+            with monkeypatch.context() as patch:
+                def fail_sync(_):
+                    raise OSError("private filesystem failure")
+                patch.setattr(Archive, "sync_publication", fail_sync)
+                deferred = ingestion.reconcile(archive, target, apply=True)
+                assert deferred["status"] == "deferred"
+                assert deferred["committed"]["observations"] == 0
+        else:
+            recovered = recover_exports(archive, SimpleNamespace(db=source, after_run=0, limit=10,
+                                                                  run_id=1, checkpoints=True))
+            expected = "checkpoint" if boundary == "before_execution_commit" else "published"
+            assert recovered["runs"][0]["status"] == expected
+        count = int(boundary != "before_execution_commit")
+        assert ingestion.reconcile(archive, target, apply=True)["committed"]["observations"] == count
+        assert ingestion.reconcile(archive, target, apply=True)["duplicates"]["observations"] == count
+
+
+def test_destination_replaced_between_inspection_and_import(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    parked = tmp_path / "parked"
+    replacement = tmp_path / "replacement"
+    Store(target).close()
+    Store(replacement).close()
+    path = make_archive(tmp_path, "synthetic")
+    with Archive(path) as archive:
+        _final(tmp_path / "source", archive)
+        original = db.import_records
+        def replace_target(*args, **kwargs):
+            target.rename(parked)
+            replacement.rename(target)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(db, "import_records", replace_target)
+        result = ingestion.reconcile(archive, target, apply=True)
+        assert result["status"] == "deferred" and result["destination_changed"]
+        assert result["records"][0]["reason"] == "destination_changed"
+        assert result["committed"]["observations"] == 0
+    for candidate in (target, parked):
+        with closing(Store(candidate, read_only=True)) as store:
+            assert not db.query(store.conn)
+
+
+def test_complete_status_requires_existing_native_facts(tmp_path):
+    target = tmp_path / "target"
+    path = make_archive(tmp_path, "synthetic")
+    with Archive(path) as archive:
+        identity = _final(target, archive)
+        assert ingestion.ingest(archive, identity, target)["committed"]["observations"] == 1
+        with closing(Store(target)) as store:
+            store.update_run(1, status="failed")
+        report = ingestion.reconcile(archive, target, identity=identity, apply=True)
+        assert report["status"] == "conflict"
+        assert report["committed"]["observations"] == 0
+        with closing(Store(target)) as store:
+            store.update_run(1, config_json="{}")
+        assert ingestion.ingest(archive, identity, target)["status"] == "conflicting"
+
+
+def test_unexpected_importer_exception_preserves_partial_page(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "target"
+    path = make_archive(tmp_path, "synthetic")
+    Store(target).close()
+    with Archive(path) as archive:
+        for i in range(2):
+            _final(tmp_path / f"source-{i}", archive)
+    original = db.import_records
+    requested_calls = []
+    def fail_second(*args, **kwargs):
+        requested_calls.append(True)
+        if len(requested_calls) == 2:
+            raise RuntimeError("sk-fixture-secret")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(db, "import_records", fail_second)
+    argv = ["models", "archive", "--archive", str(path), "ingest", "--evidence-db", str(target)]
+    assert main(argv) == 4
+    result = capsys.readouterr()
+    assert "sk-fixture-secret" not in result.out + result.err
+    assert json.loads(result.out)["committed"]["observations"] == 1
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["committed"]["observations"] == 1
+
+
+def test_empty_environment_disabled_and_relative_paths_are_invocation_relative(tmp_path, monkeypatch, capsys):
+    from orch.cli import build_parser
+
+    for key in ("ORCH_EVIDENCE_DB", "ORCH_EVIDENCE_ARCHIVE"):
+        monkeypatch.setenv(key, "")
+    parsed = build_parser().parse_args(["run", "fixture"])
+    assert parsed.evidence_db is None and parsed.evidence_archive is None
+    path = make_archive(tmp_path, "synthetic")
+    target = tmp_path / "target"
+    Store(target).close()
+    before = target.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ORCH_EVIDENCE_ARCHIVE", path.name)
+    monkeypatch.setenv("ORCH_EVIDENCE_DB", target.name)
+    assert main(["models", "archive", "ingestion-status"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["collection_enabled"] and report["ingestion_enabled"]
+    assert report["destination"] == digest(str(target))
+    assert target.read_bytes() == before
+
+
+def test_editable_revision_requires_clean_packaged_source(tmp_path, monkeypatch):
+    from orch import gitutil
+
+    package = tmp_path / "src" / "orch"
+    package.mkdir(parents=True)
+    module = package / "gitutil.py"
+    module.write_text("# clean\n")
+    gitutil.git(tmp_path, "init", "-q")
+    gitutil.git(tmp_path, "add", ".")
+    gitutil.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
+    monkeypatch.setattr(gitutil, "__file__", str(module))
+    assert gitutil.orch_commit() == gitutil.head_commit(tmp_path)
+    module.write_text("# modified\n")
+    assert gitutil.orch_commit() is None
+
+
+def test_restored_observation_keeps_receipt_and_recovers_late_label(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    restored = tmp_path / "restored"
+    path = make_archive(tmp_path)
+    Store(target).close()
+    with Archive(path) as archive:
+        identity = _final(tmp_path / "source", archive)
+        assert ingestion.ingest(archive, identity, target)["committed"]["observations"] == 1
+        with closing(Store(target, read_only=True)) as store:
+            original, = db.query(store.conn)
+            backup_database(store.conn, restored)
+        now = time.time()
+        label = collection.attach(archive, identity, "manual_pass", digest("artifact"), digest("manual"),
+                                  digest("report"), now, now)
+        # Restored file timestamps are unrelated to visibility or availability.
+        (path / f"label-{identity}.json").touch()
+        monkeypatch.setattr(db.time, "time", lambda: now - 3600)
+        assert ingestion.ingest(archive, identity, target)["committed"]["labels"] == 1
+        result = ingestion.reconcile(archive, restored, identity=identity, apply=True)
+        assert result["committed"] == {"observations": 0, "labels": 1}
+    with closing(Store(restored, read_only=True)) as store:
+        current, = db.query(store.conn)
+        assert current["received_at"] == original["received_at"]
+        assert current["sha256"] == original["sha256"]
+        assert db.labels(store.conn, identity) == [label]
+
+
+async def test_independent_repositories_share_explicit_evidence_store(cfg, tmp_path, monkeypatch):
+    from orch import gitutil
+
+    dest = tmp_path / "aggregate.db"
+    with closing(Store(dest)) as store:
+        assert store.create_run("unrelated", "/", {}) == 1
+    archive_path = make_archive(tmp_path, "synthetic")
+    monkeypatch.setenv("FAKE_PLAN", '{"tasks":[{"id":"t1","prompt":"fixture"}]}')
+    identities = []
+    for n in range(2):
+        root = tmp_path / f"project{n}"
+        root.mkdir()
+        workspace = checkout(root)
+        gitutil.git(workspace, "init", "-q")
+        gitutil.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                    "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "fixture")
+        monkeypatch.setenv("FAKE_STATE_DIR", str(root))
+        if n == 1:
+            monkeypatch.setenv("FAKE_WRITE", "fixture.txt=fixture")
+        path = root / "execution.db"
+        with closing(Store(path)) as store:
+            run = await Supervisor(replace(cfg, cwd=workspace, db_path=path, evidence_archive=archive_path,
+                                           evidence_db=dest), store).run("fixture")
+            expected = "failed" if n == 0 else "done"
+            assert run == 1 and store.run(run)["status"] == expected
+            assert any(a["status"] == "no_changes" for a in store.attempts(run)) == (n == 0)
+            identities.append(json.loads(store.run(run)["config_json"])["_evidence_collection"]["uid"])
+            assert db.query(store.conn) == []
+    with closing(Store(dest, read_only=True)) as aggregate:
+        rows = db.query(aggregate.conn)
+        assert len({r["id"] for r in rows}) == 2
+        assert {r["uid"] for r in rows} == set(identities)
+        assert all(r["local_run_id"] is None for r in rows)
+        assert [run["prompt"] for run in aggregate.runs()] == ["unrelated"]

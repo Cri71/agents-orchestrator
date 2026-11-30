@@ -37,7 +37,9 @@ unfinished and may be exported as a provisional checkpoint.
 
 Both features are off by default. Persist these settings in a trusted shell
 profile or a per-project launcher. Keep the archive and evidence destination
-outside project checkouts. Absolute paths are recommended.
+outside project checkouts. Relative paths are interpreted from the invoking
+directory, regardless of `orch run -C`. Use canonical paths with no symlinks.
+An empty environment value leaves the corresponding feature disabled.
 
 ```sh
 export ORCH_EVIDENCE_ARCHIVE="/absolute/private/archive"
@@ -132,8 +134,13 @@ or controlled bundle can still be imported using `models evidence-db import`.
   objects. It reads at most 1,000 groups per invocation. A pending observation
   and its currently available label share one writer transaction. Each group
   commits independently. A conflict cannot roll back earlier committed groups.
+  Before writing, recovery syncs the archive directory to finish a publication
+  whose process may have stopped just after rename. It checks destination
+  identity across inspection and commit. Use the maintenance window when moving
+  or replacing a Store, including its SQLite sidecars.
   Known sealed duplicates are verified through indexed reads without a writer
-  reservation. No full historical validation runs under the writer lock.
+  reservation and the same read snapshot checks their existing native bindings.
+  No full historical validation runs under the writer lock.
 - The page cursor is a lexicographic scan position, never evidence of commit.
   Store progress is the matching committed observation and label identity and
   digest, with their original receipt timestamp. This naturally scopes
@@ -186,6 +193,41 @@ future WSL crontab can contain `15 2 * * * /usr/bin/flock -n /absolute/private/o
 Include `models evidence-db inspect` and WAL-aware `backup` for periodic
 integrity checks and snapshots. This phase installs no service or schedule.
 
+For a complete pass, start with no cursor, page to the end, and retain all
+deferred or conflicting results. A second pass with publishers quiesced
+verifies each eligible archive identity and label against the selected Store.
+For multiple archives, run one sweep for each namespace. The optional
+maintenance job can use the same bounded loop. The following Bash commands
+use the configured archive and destination.
+
+```bash
+after=()
+unresolved=0
+while :; do
+  status=0
+  page=$(orch models archive ingest --limit 100 "${after[@]}") || status=$?
+  printf '%s\n' "$page"
+  case "$status" in
+    0|3) ;;
+    4|5) unresolved=1 ;;
+    *) exit "$status" ;;
+  esac
+  cursor=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("next_after") or "")' <<<"$page")
+  if [[ -z "$cursor" ]]; then break; fi
+  after=(--after "$cursor")
+done
+test "$unresolved" -eq 0
+```
+
+A successful pass covers the selected archive objects, including their
+digests, and does not imply that the Store contains no additional evidence.
+Check `orch models archive verify` and
+`orch models evidence-db --db "$ORCH_EVIDENCE_DB" inspect` independently.
+Use `ingestion-status --observation "$id"` and `ingest --observation "$id"`
+for specific pending observations or acceptance labels. Run
+`models evidence-db quality` and `readiness --cutoff "$cutoff"` against
+the same explicit Store.
+
 ## Separately approved production deployment
 
 1. Inventory the executable and installed package with `command -v orch`,
@@ -201,10 +243,18 @@ integrity checks and snapshots. This phase installs no service or schedule.
    plain checkout without that export stamp still collects operational
    evidence, but compatible Rules observations may lack implementation
    attribution for the requested-profile projection. Build and verify the
-   pinned artifact before installing it.
+   pinned artifact before installing it. Editable source reports the
+   commit only when the packaged source and build declarations are clean.
+   A revision stamp identifies the exported Git source. It is not a
+   signature or an attestation that someone did not modify an extracted tree.
+   Build immediately from a newly created private export and retain the wheel
+   digest with the reviewed commit.
 
    ```sh
+   set -o pipefail
+   build_dir=$(mktemp -d)
    git archive "$reviewed_commit" | tar -x -C "$build_dir"
+   test "$(cat "$build_dir/src/orch/data/source-revision.txt")" = "$reviewed_commit"
    (cd "$build_dir" && uv build --wheel --out-dir "$wheel_dir")
    sha256sum "$wheel"
    python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("orch/data/source-revision.txt").decode().strip())' "$wheel"
@@ -250,6 +300,30 @@ integrity checks and snapshots. This phase installs no service or schedule.
    already approved arguments and check the execution, archive and DB by the
    emitted ID. Obtain independent acceptance externally, attach it, and repeat
    targeted ingestion to verify idempotency. Check metrics and report coverage.
+   A solo fixture with one Worker attempt and Reviewer enabled plans three task
+   CLI launches on success: one tagger, one Worker, and one Reviewer. Budget
+   refusal or failure can reduce that count. CLI version probes are separate.
+   Confirm that the subscription can cover those three launches, or sum
+   `(input_tokens × input_rate + output_tokens × output_rate) / 1,000,000`
+   for each role using the pinned Registry's USD-per-million rates. Use the
+   approved role-specific token allowances for a conservative planning estimate
+   and count no cache discount up front. Reconcile actual usage afterward.
+   This estimate is not a bill or a provider-enforced cap. Record the actual
+   profiles, allowances and total before requesting execution approval.
+   Profile verification, if needed, requires separate approval.
+
+   ```bash
+   # Bash array approved_profile_args contains the existing explicit profile,
+   # authentication and routing options for this acceptance exercise.
+   orch --db "$execution_db" run -C "$fixture" --no-tui --topology solo \
+     --max-attempts 1 --check "$checker" "${approved_profile_args[@]}" "$fixture_prompt"
+   orch --db "$execution_db" show "$run_id"
+   orch models archive show "$observation_id"
+   orch models archive ingestion-status --observation "$observation_id"
+   orch models evidence-db --db "$ORCH_EVIDENCE_DB" query --id "$observation_id"
+   orch models archive ingest --observation "$observation_id"
+   ```
+   Attach independent acceptance as above and verify the persisted label.
 6. To roll back collection, disable ingestion first and retain the archive.
    To roll back the package, reinstall the saved pinned prior wheel with
    `pipx install --force "$previous_wheel"`. A v4 executable refuses writes to
@@ -338,3 +412,53 @@ dependency and ownership strata, integration outcomes and timing coverage.
 The future routing hot path should retrieve one immutable reviewed snapshot
 through a bounded indexed scope and digest lookup. Phase 8B does not add a
 read from persistent evidence to production dispatch.
+
+## Independent pre-PR review
+
+The review independently verified PR #73's merge at
+`adccca636eb2665804d5fc311fe76c31e0349b6e` and the original Phase 8B
+implementation at `f3d46ef8f90cc5f01240d26b0e01028640c1caee`.
+
+- Recovery now syncs the archive directory before starting an ingest
+  transaction. A publisher interrupted immediately after rename can leave a
+  visible object whose directory entry is not yet durable. Deterministic
+  subprocess tests cover interruption before terminal execution commit,
+  after execution commit, while the file was staged, and immediately after
+  rename. The existing subprocess tests also cover interruption inside
+  SQLite and after import commit but before acknowledgement.
+- Automatic and paged imports bind to the selected Store file identity.
+  A replacement during a page cannot redirect its writes. Previously linked
+  rows also revalidate their native execution marker and facts on duplicate
+  inspection. Conflicting label rows are checked even when an identical
+  receipt was found first.
+- Unexpected group failures preserve earlier page receipts and report a
+  sanitized deferral. Empty environment settings no longer enable collection
+  or ingestion. Tests check relative CLI settings and read-only status, a
+  restored database missing a late label, overlapping run IDs in separate
+  repositories, and both successful and unsuccessful worktree integration.
+- Dirty packaged source in an editable checkout reports unknown commit
+  provenance. The private Git archive build remains the reviewed artifact
+  path. A source stamp does not certify a modified extraction.
+
+The independent benchmark used the previously generated synthetic archive
+files and fresh disposable SQLite backups. It used WSL2, Python 3.13.18 and
+SQLite 3.54.1 with WAL and full synchronous commits. There were 31 direct
+samples and seven page samples per size. Writer-lock timing starts after
+successful `BEGIN IMMEDIATE` and ends when the SQLite connection context
+returns after COMMIT, including commit I/O. It excludes lock acquisition
+wait and connection setup. Times are median / p90 milliseconds.
+
+| Historical observations | New | Duplicate | Late label | Writer lock through commit | Page of 20 known | Page of 20 pending |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 6.41 / 6.92 | 1.52 / 3.05 | 6.67 / 7.16 | 2.65 / 3.95 | 7.65 / 8.04 | 91.22 / 95.14 |
+| 1,000 | 6.58 / 6.94 | 2.00 / 3.23 | 6.94 / 7.25 | 2.89 / 4.00 | 8.79 / 9.51 | 96.17 / 120.25 |
+| 10,000 | 6.46 / 6.99 | 1.44 / 2.71 | 7.19 / 7.61 | 2.34 / 4.00 | 22.50 / 26.37 | 98.90 / 102.06 |
+| 100,000 | 6.24 / 6.87 | 1.48 / 2.89 | 7.33 / 7.72 | 2.44 / 3.80 | 232.49 / 258.04 | 311.12 / 379.70 |
+
+At 100,000 observations, targeted replay after commit was 1.54 / 2.06 ms.
+A held writer produced a deferred result in 207.60 / 209.97 ms. The full
+benchmark process peaked at 95,652 KiB RSS, including its archive inventory
+and fixtures. Per-run ingestion avoids that inventory. Explicit sweeps still
+list the archive once per page and have memory and time proportional to the
+inventory size. SQLite's 200 ms busy timeout bounds lock waiting, not device
+I/O or total request time.

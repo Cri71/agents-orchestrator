@@ -150,5 +150,9 @@ class Archive:
         finally:
             os.close(lock)
 
+    def sync_publication(self):
+        """Make visible, staged-and-renamed objects durable after publisher interruption."""
+        os.fsync(self.fd)
+
     def names(self):
         return sorted(name for name in os.listdir(self.fd) if NAME.fullmatch(name))

@@ -71,7 +71,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
 
     enabled_options(p)
     collection = p.add_mutually_exclusive_group()
-    collection.add_argument("--evidence-archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE"),
+    collection.add_argument("--evidence-archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE") or None,
                             help="opt in to evidence capture using an initialized private archive")
     collection.add_argument("--no-evidence-collection", dest="evidence_archive", action="store_const", const=None,
                             help="disable archive publication for this invocation")

@@ -327,7 +327,7 @@ class SchemaTooNew(RuntimeError):
     """The database was written by a newer orch than this one."""
 
 
-def _file_identity(path: Path) -> tuple[int, int]:
+def file_identity(path: Path) -> tuple[int, int]:
     try:
         info = path.lstat()
     except OSError as exc:
@@ -337,12 +337,21 @@ def _file_identity(path: Path) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
+class StorePathChanged(sqlite3.OperationalError):
+    """A multi-step operation lost the Store it opened."""
+
+
+def require_store_identity(path: Path, expected: tuple[int, int]) -> None:
+    if file_identity(path) != expected:
+        raise StorePathChanged("destination changed during ingestion")
+
+
 def connect_existing(path: Path, *, read_only: bool, timeout: float = 5.0) -> sqlite3.Connection:
-    identity = _file_identity(path)
+    identity = file_identity(path)
     mode = "ro" if read_only else "rw"
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=timeout)
     try:
-        if _file_identity(path) != identity:
+        if file_identity(path) != identity:
             raise ValueError("Store path changed during open")
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
@@ -436,7 +445,7 @@ class Store:
         existing_only to forbid accidentally creating a new database.
         """
         path = Path(path)
-        identity = _file_identity(path) if existing_only else None
+        identity = file_identity(path) if existing_only else None
         if existing_only:
             path = path.resolve()
         if read_only:
@@ -468,7 +477,7 @@ class Store:
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             version = self._check_version()
-            if identity is not None and _file_identity(path) != identity:
+            if identity is not None and file_identity(path) != identity:
                 raise ValueError("Store path changed before migration")
             objects = {row[0] for row in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
@@ -479,7 +488,7 @@ class Store:
             if existing and version < target_version and not memory:
                 inspect_database(self.conn)
                 self.migration_backup = self._backup(path, version)
-                if identity is not None and _file_identity(path) != identity:
+                if identity is not None and file_identity(path) != identity:
                     raise ValueError("Store path changed during migration backup")
             if existing_only and version >= target_version:
                 inspect_database(self.conn)
@@ -526,10 +535,10 @@ class Store:
     def _backup(self, path: Path, version: int) -> Path:
         """Publish a fresh committed snapshot while holding the migration writer lock."""
         base = path.with_name(f"{path.name}.bak-v{version}")
-        identity = _file_identity(path)
+        identity = file_identity(path)
         with closing(connect_existing(path, read_only=True)) as source, source:
             source.execute("BEGIN")
-            if source.execute("PRAGMA user_version").fetchone()[0] != version or _file_identity(path) != identity:
+            if source.execute("PRAGMA user_version").fetchone()[0] != version or file_identity(path) != identity:
                 raise ValueError("backup source does not match the migration database")
             dest = base
             suffix = 0

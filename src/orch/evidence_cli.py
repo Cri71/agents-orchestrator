@@ -18,7 +18,7 @@ from .store import EXECUTION_SCHEMA_VERSIONS, Store
 
 
 def options(parser):
-    parser.add_argument("--archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE"))
+    parser.add_argument("--archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE") or None)
     commands = parser.add_subparsers(dest="archive_cmd", required=True)
     init = commands.add_parser("init", help="initialize a private archive")
     init.add_argument("--mode", choices=("observational", "synthetic"), default="observational")
@@ -138,7 +138,7 @@ def _ingestion_command(args):
             result.update(status="invalid_configuration", reason="configure both an archive and a v5 Store")
     except (OSError, sqlite3.Error):
         result.update(status="deferred", reason="archive or Store unavailable")
-    except ingestion.INVALID:
+    except ingestion.INVALID + (RuntimeError,):
         result.update(status="invalid_configuration", reason="invalid archive, schema or selection")
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return ingestion.EXIT_CODES[result["status"]]
