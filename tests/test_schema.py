@@ -54,6 +54,8 @@ def unversioned_db(path: Path) -> None:
         conn.execute(f"DROP VIEW {name}")
     conn.execute("DROP INDEX idx_tasks_size")
     conn.execute("DROP INDEX idx_attempts_routing")
+    conn.execute("DROP TABLE evidence_acceptance")
+    conn.execute("DROP TABLE evidence_observations")
     conn.execute("DROP TABLE routing_decisions")
     conn.execute("DROP TABLE model_registry_snapshots")
     for table, names in {**V3_COLUMNS, **{t: V3_COLUMNS.get(t, set()) | names
@@ -86,7 +88,7 @@ def unversioned_db(path: Path) -> None:
 def test_fresh_database_is_current(tmp_path):
     db = tmp_path / "new.db"
     s = Store(db)
-    assert s.schema_version() == SCHEMA_VERSION == 4
+    assert s.schema_version() == SCHEMA_VERSION == 5
     for table, names in V2_COLUMNS.items():
         assert names <= cols(s, table)
     views = {r[0] for r in s.conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'")}
@@ -99,7 +101,7 @@ def test_unversioned_database_migrates_to_v2_with_backfills(tmp_path):
     db = tmp_path / "orch.db"
     unversioned_db(db)
     s = Store(db)
-    assert s.schema_version() == 4
+    assert s.schema_version() == SCHEMA_VERSION
     q = lambda sql: [tuple(r) for r in s.conn.execute(sql)]
     assert q("SELECT tags_source FROM tasks ORDER BY id") == [("tagger",), ("planner",), (None,)]
     assert q("SELECT queue_wait_ms, files_changed_n FROM attempts ORDER BY id") \
@@ -119,7 +121,7 @@ def test_reopening_is_a_no_op_and_keeps_the_first_backup(tmp_path):
     backup = tmp_path / "orch.db.bak-v0"
     before = backup.stat().st_mtime_ns
     s = Store(db)
-    assert s.schema_version() == 4
+    assert s.schema_version() == SCHEMA_VERSION
     s.close()
     assert backup.stat().st_mtime_ns == before
     assert [p.name for p in tmp_path.glob("*.bak-*")] == ["orch.db.bak-v0"]
@@ -135,7 +137,7 @@ def test_v1_database_migrates_and_is_backed_up(tmp_path, monkeypatch):
     s.close()
     monkeypatch.undo()
     s = Store(db)
-    assert s.schema_version() == 4 and "size" in cols(s, "tasks")
+    assert s.schema_version() == SCHEMA_VERSION and "size" in cols(s, "tasks")
     s.close()
     assert version(tmp_path / "orch.db.bak-v1") == 1
 
@@ -181,7 +183,7 @@ def test_concurrent_v3_upgrade_preserves_first_backup(tmp_path, monkeypatch):
     db = tmp_path / "v3.db"
     with monkeypatch.context() as patch:
         patch.setattr(store_mod, "SCHEMA_VERSION", 3)
-        patch.setattr(store_mod, "MIGRATIONS", store_mod.MIGRATIONS[:-1])
+        patch.setattr(store_mod, "MIGRATIONS", tuple(entry for entry in store_mod.MIGRATIONS if entry[0] <= 3))
         old = Store(db)
         run_id = old.create_run("g", "/", {})
         old.close()
@@ -194,7 +196,7 @@ def test_concurrent_v3_upgrade_preserves_first_backup(tmp_path, monkeypatch):
             store.close()
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        assert list(pool.map(open_db, range(4))) == [(4, None)] * 4
+        assert list(pool.map(open_db, range(4))) == [(SCHEMA_VERSION, None)] * 4
     backup = tmp_path / "v3.db.bak-v3"
     assert version(backup) == 3
     assert list(tmp_path.glob("*.bak-v3*")) == [backup]
@@ -286,7 +288,7 @@ def test_migration_preserves_populated_database(tmp_path, monkeypatch, fail_migr
             for table, rows in before.items():
                 assert [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")] == rows
     s = Store(db)
-    assert s.schema_version() == 4
+    assert s.schema_version() == SCHEMA_VERSION
     assert version(tmp_path / f"old.db.bak-v{old_version}") == old_version
     assert s.conn.execute("SELECT COUNT(*) FROM routing_decisions").fetchone()[0] == 0
     assert s.conn.execute("SELECT COUNT(*) FROM model_registry_snapshots").fetchone()[0] == 0

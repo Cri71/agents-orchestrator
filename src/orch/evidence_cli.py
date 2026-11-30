@@ -13,7 +13,7 @@ from . import requested_calibration as calibration
 from . import requested_evidence as requested
 from .evidence_archive import Archive
 from .requested_cli import timestamp
-from .store import SCHEMA_VERSION, Store
+from .store import EXECUTION_SCHEMA_VERSIONS, Store
 
 
 def options(parser):
@@ -65,7 +65,7 @@ def reconcile(archive, args):
                       and (args.run_id is None or args.run_id > 0), "invalid reconciliation range")
     results = []
     with closing(Store(args.db, read_only=True)) as store:
-        requested.require(store.schema_version() == SCHEMA_VERSION, "unsupported Store schema")
+        requested.require(store.schema_version() in EXECUTION_SCHEMA_VERSIONS, "unsupported Store schema")
         if args.run_id is None:
             rows = store.conn.execute("SELECT id,config_json FROM runs WHERE id>? ORDER BY id LIMIT ?",
                                       (args.after_run, args.limit)).fetchall()

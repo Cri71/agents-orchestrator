@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import time
+from contextlib import closing
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
+
+from .evidence_schema import V5
 
 if TYPE_CHECKING:
     from .registry import Registry
@@ -228,7 +234,8 @@ VIEWS = {"task_outcomes": TASK_OUTCOMES_VIEW, "task_rows": TASK_ROWS_VIEW}
 # The DB schema version (PRAGMA user_version), a contract: docs/db-schema.md. v1 is the
 # schema before versioning (Store._migrate). Each later step only adds tables, columns,
 # indexes or backfills, runs once in one transaction, and is listed in docs/db-schema.md.
-SCHEMA_VERSION = 4
+EXECUTION_SCHEMA_VERSIONS = (4, 5)
+SCHEMA_VERSION = 5
 
 _V2 = (
     # planner-assigned size of the change, and who assigned type/difficulty/size
@@ -308,7 +315,7 @@ _V4 = (
     "CREATE UNIQUE INDEX idx_attempts_routing ON attempts(routing_decision_id)",
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3), (4, _V4))
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3), (4, _V4), (5, V5))
 
 
 def _check_score(score: float) -> None:
@@ -320,93 +327,220 @@ class SchemaTooNew(RuntimeError):
     """The database was written by a newer orch than this one."""
 
 
+def _file_identity(path: Path) -> tuple[int, int]:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise sqlite3.OperationalError("unable to open database file") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Store path must be a regular, unaliased file")
+    return info.st_dev, info.st_ino
+
+
+def connect_existing(path: Path, *, read_only: bool) -> sqlite3.Connection:
+    identity = _file_identity(path)
+    mode = "ro" if read_only else "rw"
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)
+    try:
+        if _file_identity(path) != identity:
+            raise ValueError("Store path changed during open")
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def validate_database(conn: sqlite3.Connection) -> None:
+    if [row[0] for row in conn.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise ValueError("SQLite integrity check failed")
+    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise ValueError("SQLite foreign-key check failed")
+
+
+def validate_evidence_schema(conn: sqlite3.Connection) -> None:
+    expected = {sql.split()[2]: " ".join(sql.split()) for sql in V5}
+    actual = {name: " ".join(sql.split()) for name, sql in conn.execute(
+        """SELECT name, sql FROM sqlite_schema
+           WHERE name IN (?, ?, ?, ?)""", tuple(expected))}
+    if actual != expected:
+        raise ValueError("Schema v5 evidence definitions do not match the migration")
+
+
+def inspect_database(conn: sqlite3.Connection) -> dict:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise ValueError(f"unsupported Store schema version {version}")
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    required = set() if version == 0 else {
+        "runs", "tasks", "attempts", "attempt_skills", "benches", "bench_results", "checks", "run_metrics",
+    }
+    if version >= 4:
+        required.update(("model_registry_snapshots", "routing_decisions"))
+    if version >= 5:
+        validate_evidence_schema(conn)
+    if version == 0 and not tables.intersection(("runs", "attempts")):
+        raise ValueError("database is not an unversioned Orch Store")
+    if required - tables:
+        raise ValueError("Store schema is missing required tables")
+    if version >= 4:
+        for sql in (
+            "SELECT registry_snapshot_id, execution_started_at, human_score FROM runs LIMIT 0",
+            "SELECT routing_decision_id, execution_span_ms, pred_success FROM attempts LIMIT 0",
+            "SELECT run_id, sequence_no FROM routing_decisions LIMIT 0",
+            "SELECT content_hash, payload_json FROM model_registry_snapshots LIMIT 0",
+            "SELECT type, size, execution_span_ms FROM tasks LIMIT 0",
+            "SELECT execution_makespan_ms, queue_wait_mean_ms FROM run_metrics LIMIT 0",
+        ):
+            conn.execute(sql)
+    if version < 5 and tables & {"evidence_observations", "evidence_acceptance"}:
+        raise ValueError("Store has evidence tables without their schema version")
+    validate_database(conn)
+    return {"schema_version": version, "journal_mode": conn.execute("PRAGMA journal_mode").fetchone()[0],
+            "integrity": "ok", "migration": "current" if version == SCHEMA_VERSION else "ready"}
+
+
+def backup_database(source: sqlite3.Connection, dest: Path) -> None:
+    """Validate a consistent snapshot, then publish without replacing an existing file."""
+    if dest.parent.absolute() != dest.parent.resolve():
+        raise ValueError("backup destination directory must be a canonical, link-free path")
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
+    with NamedTemporaryFile(dir=dest.parent, prefix=".orch-backup-", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        with closing(sqlite3.connect(temporary)) as out:
+            source.backup(out)
+            out.execute("PRAGMA journal_mode=DELETE")
+            validate_database(out)
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        os.link(temporary, dest)
+        fd = os.open(dest.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        temporary.unlink()
+
+
 class Store:
     def __init__(self, path: Path | str, read_only_if_newer: bool = False, *,
-                 read_only: bool = False):
-        """Opens the database and migrates it to SCHEMA_VERSION (docs/db-schema.md),
-        backing up an existing file first. A database newer than this orch raises
-        SchemaTooNew, or with `read_only_if_newer` is opened read-only, unmigrated.
-        `read_only` bypasses database creation and migration regardless of version."""
+                 read_only: bool = False, migrate_evidence: bool = True,
+                 existing_only: bool = False):
+        """Open and initialize a Store. The runtime defers v5 for existing databases.
+
+        Read-only opens never create or migrate. An explicit migration uses
+        existing_only to forbid accidentally creating a new database.
+        """
         path = Path(path)
+        identity = _file_identity(path) if existing_only else None
+        if existing_only:
+            path = path.resolve()
         if read_only:
             self._open_read_only(path)
             return
         memory = str(path) == ":memory:"
-        if not memory:
+        if not memory and not existing_only:
             path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        self.conn = (connect_existing(path, read_only=False) if existing_only
+                     else sqlite3.connect(str(path)))
         self.conn.row_factory = sqlite3.Row
         self.read_only = False
-        version = self.schema_version()
-        if version > SCHEMA_VERSION:
-            self.conn.close()
+        self.migration_backup: Path | None = None
+        try:
+            self._initialize(path, memory, migrate_evidence, existing_only, identity)
+            if self.schema_version() >= 5:
+                self.conn.execute("PRAGMA foreign_keys=ON")
+        except SchemaTooNew:
+            self.close()
             if not read_only_if_newer:
-                raise SchemaTooNew(f"{path} has schema version {version}; this orch "
-                                   f"knows up to {SCHEMA_VERSION}. Upgrade orch to write to it.")
+                raise
             self._open_read_only(path)
-            return
-        existing = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone()
-        if existing and version < SCHEMA_VERSION and not memory:
-            with self.conn:
-                # Serialize backup publication and exclude migrations during the copy.
-                self.conn.execute("BEGIN IMMEDIATE")
-                version = self.schema_version()
-                if version < SCHEMA_VERSION:
-                    self._backup(path, version)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(SCHEMA)
-        if version < 1:
-            self._migrate()  # unversioned: bring it to v1
-            self.conn.execute("PRAGMA user_version = 1")
-        for target, step in MIGRATIONS:
-            if version < target:
-                self._step(target, step)
+        except BaseException:
+            self.close()
+            raise
+
+    def _initialize(self, path, memory, migrate_evidence, existing_only, identity):
+        self._check_version()
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            version = self._check_version()
+            if identity is not None and _file_identity(path) != identity:
+                raise ValueError("Store path changed before migration")
+            objects = {row[0] for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+            existing = "runs" in objects or version == 0 and "attempts" in objects
+            if not existing and (objects or version != 0 or existing_only):
+                raise ValueError("database is not an Orch Store")
+            target_version = min(SCHEMA_VERSION, 4) if existing and not migrate_evidence else SCHEMA_VERSION
+            if existing and version < target_version and not memory:
+                inspect_database(self.conn)
+                self.migration_backup = self._backup(path, version)
+                if identity is not None and _file_identity(path) != identity:
+                    raise ValueError("Store path changed during migration backup")
+            if existing_only and version >= target_version:
+                inspect_database(self.conn)
+                return
+            # Execute individually so the initial DDL and all version steps roll back together.
+            for sql in SCHEMA.split(";"):
+                if sql.strip():
+                    self.conn.execute(sql)
+            if version < 1:
+                self._migrate()
+            for target, statements in MIGRATIONS:
+                if version < target <= target_version:
+                    for sql in statements:
+                        self.conn.execute(sql)
             for name, sql in VIEWS.items():
                 self.conn.execute(f"DROP VIEW IF EXISTS {name}")
                 self.conn.execute(sql)
+            if version < target_version:
+                if target_version >= 5:
+                    validate_evidence_schema(self.conn)
+                if existing:
+                    validate_database(self.conn)
+                self.conn.execute(f"PRAGMA user_version = {target_version}")
+        # Explicit on-disk upgrades preserve the source's journal configuration.
+        if not existing_only:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+
+    def _check_version(self) -> int:
+        version = self.schema_version()
+        if version > SCHEMA_VERSION:
+            raise SchemaTooNew(f"database has schema version {version}; this orch knows up to "
+                               f"{SCHEMA_VERSION}. Upgrade orch to write to it.")
+        if version < 0:
+            raise ValueError("invalid negative Store schema version")
+        return version
 
     def schema_version(self) -> int:
         return self.conn.execute("PRAGMA user_version").fetchone()[0]
 
     def _open_read_only(self, path: Path) -> None:
-        self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        self.conn.row_factory = sqlite3.Row
+        self.conn = connect_existing(path, read_only=True)
         self.read_only = True
 
-    def _backup(self, path: Path, version: int) -> None:
-        """One copy per version jump, next to the database; an existing copy is kept."""
-        dest = path.with_name(f"{path.name}.bak-v{version}")
-        if dest.exists():
-            return
-        # Read through a separate connection while the main one holds the writer lock.
-        source = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            out = sqlite3.connect(str(dest))
-            try:
-                source.backup(out)
-            finally:
-                out.close()
-        finally:
-            source.close()
-
-    def _step(self, target: int, statements: tuple[str, ...]) -> None:
-        """One migration in one transaction, ending with the new user_version."""
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            # Another opener may have migrated while this connection waited for the lock.
-            if self.schema_version() >= target:
-                self.conn.commit()
-                return
-            for sql in statements:
-                self.conn.execute(sql)
-            self.conn.execute(f"PRAGMA user_version = {int(target)}")
-        except BaseException:
-            self.conn.rollback()
-            raise
-        self.conn.commit()
+    def _backup(self, path: Path, version: int) -> Path:
+        """Publish a fresh committed snapshot while holding the migration writer lock."""
+        base = path.with_name(f"{path.name}.bak-v{version}")
+        identity = _file_identity(path)
+        with closing(connect_existing(path, read_only=True)) as source, source:
+            source.execute("BEGIN")
+            if source.execute("PRAGMA user_version").fetchone()[0] != version or _file_identity(path) != identity:
+                raise ValueError("backup source does not match the migration database")
+            dest = base
+            suffix = 0
+            while True:
+                try:
+                    backup_database(source, dest)
+                    return dest
+                except FileExistsError:
+                    # Never accept a pre-existing file as the recovery point for this attempt.
+                    suffix += 1
+                    dest = base.with_name(f"{base.name}.{suffix}")
 
     # columns added before schema versioning (v1), so unversioned databases get them too.
     # Frozen: a later change is a new step in MIGRATIONS.
@@ -457,26 +591,26 @@ class Store:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             for name, decl in added.items():
                 if name not in cols:
-                    self._exec(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
                     added_now.add(f"{table}.{name}")
         if "attempts.reviewer_score" in added_now:
             # scores used to share one column; a human score overwrote the reviewer's,
             # so those rows can only become human-only
-            self._exec("UPDATE attempts SET reviewer_score = score WHERE score_source = 'reviewer'")
-            self._exec("UPDATE attempts SET human_score = score WHERE score_source = 'human'")
+            self.conn.execute("UPDATE attempts SET reviewer_score = score WHERE score_source = 'reviewer'")
+            self.conn.execute("UPDATE attempts SET human_score = score WHERE score_source = 'human'")
         run_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(runs)")}
         if "runs.permission_profile" in added_now and "config_json" in run_cols:
             # `edit` used to give Claude no shell while Codex had a sandboxed one
-            self._exec("""UPDATE runs SET permission_profile = CASE
+            self.conn.execute("""UPDATE runs SET permission_profile = CASE
                               json_extract(config_json, '$.permissions')
                               WHEN 'edit' THEN 'edit-asymmetric' WHEN 'commands' THEN 'commands' END""")
         # indexes on added columns go here, after the ALTERs (see the roadmap's schema notes)
-        self._exec("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_profile "
                    "ON attempts(backend, model_resolved, effort)")
-        self._exec("CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(type, difficulty)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(type, difficulty)")
         # bench hidden checks used to live only in bench_results: copy them into checks
         # (kind 'hidden', run level) once per run, so they are the run's outcome label
-        self._exec("""INSERT INTO checks (run_id, attempt_id, kind, command, exit_code, passed,
+        self.conn.execute("""INSERT INTO checks (run_id, attempt_id, kind, command, exit_code, passed,
                                           wall_ms, concurrent_attempts, output_tail, created_at)
                       SELECT br.run_id, NULL, 'hidden', json_extract(j.value, '$.command'),
                              json_extract(j.value, '$.exit_code'),

@@ -1,7 +1,7 @@
 # orch.db schema (a versioned contract)
 
 The database (`~/.orch/orch.db`, or `--db`) records every run, task and agent attempt. Its
-schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 4.
+schema version is SQLite's `PRAGMA user_version`. Current: `user_version` = 5.
 
 `tests/test_schema.py::test_schema_doc_lists_every_column` fails if a table, view or column
 of a fresh database is missing from this file.
@@ -12,10 +12,14 @@ of a fresh database is missing from this file.
   with the next version number. A step may add tables, columns, indexes and views, and
   backfill them. It never drops or renames a column, and never changes what an existing
   column means. It is listed under [History](#history) with its backfills.
-- A step runs once, in one transaction that ends by setting `user_version`. If it fails,
-  the database stays at the previous version.
-- Before migrating an existing file, orch copies it to `<file>.bak-v<old version>` next
-  to it. An existing copy with that name is kept, never overwritten.
+- The version steps for one upgrade run in a single writer transaction. Setting
+  `user_version` commits with the schema changes. A failure leaves the prior schema intact.
+- Before migrating an existing file, Orch publishes a validated SQLite backup at
+  `<file>.bak-v<old version>`. Each new migration attempt uses a fresh snapshot.
+  An occupied name is kept and the new backup receives a numeric suffix.
+- Phase 8A leaves existing v4 Stores on v4 during regular CLI execution. Use the explicit
+  operator commands in [persistent evidence](persistent-evidence.md) on a disposable copy.
+  Fresh Stores initialize at v5.
 - A database whose `user_version` is newer than the running orch: `runs`, `show`, `stats`,
   `export` and `bench report` open it read-only, and every other command exits with
   status 2 and says which version it needs. The offline `models` commands bypass the
@@ -34,6 +38,7 @@ of a fresh database is missing from this file.
 | 2 | `tasks.size`, `tasks.tags_source`; attempts `pred_success`, `pred_quality_se`, `pred_n`, `pred_w`, `queue_wait_ms`, `lines_added`, `lines_removed`, `files_changed_n`; run_metrics `queue_wait_mean_ms`, `queue_wait_max_ms`; runs `human_score`, `human_note`, `human_rated_at`; `benches.cohort`; index `idx_tasks_size` | `tags_source` from the run's topology for tagged tasks; `queue_wait_ms` from `started_at − ready_at` for worker attempts; `files_changed_n` from `files_changed`; the run_metrics queue aggregates from those; `cohort = 'through-round-d'` for every existing bench. The v2 prediction, diff-line and rating columns stay NULL for old rows |
 | 3 | runs `execution_started_at`, `execution_finished_at`; tasks `execution_span_ms`; attempts `execution_started_at`, `execution_finished_at`, `execution_span_ms`; run_metrics `execution_makespan_ms`, `execution_parallelism`, `execution_utilization` | None: historical execution boundaries were not recorded and cannot be reconstructed exactly. Legacy metrics are unchanged |
 | 4 | Immutable registry snapshots, shadow routing decisions, and nullable run and attempt references | None |
+| 5 | Finalized portable observations and independent acceptance evaluations | None |
 
 Runtime collection now writes v2 size, prediction, queue-wait and rating columns.
 Export remains format 6; expanded exports and prediction dashboards are deferred.
@@ -41,6 +46,39 @@ Export remains format 6; expanded exports and prediction dashboards are deferred
 ## Tables
 
 Times are Unix seconds (`*_at`) or milliseconds (`*_ms`). Scores are 0–1.
+
+### `evidence_observations`
+
+One finalized Phase 7E observation. `id` is its stable primary key. The unique
+`(source, provenance, uid)` binding names the execution. The unique
+`(source, provenance, source_unit)` binding also enforces the controlled source run
+identity. `local_run_id` is an optional unique FK to `runs.id`. It requires matching
+native execution facts. External and Direct Solo records use NULL.
+
+| Column | Since | Meaning |
+| --- | --- | --- |
+| `id`, `source`, `uid` | 5 | Observation ID, source namespace, execution UID |
+| `provenance`, `source_unit` | 5 | Phase 7E cohort and original source unit |
+| `local_run_id` | 5 | Optional native Store run binding |
+| `sha256`, `origin_sha256` | 5 | Original sealed document digest and first input envelope digest when present |
+| `available_at`, `received_at` | 5 | Portable evidence availability and first local receipt |
+| `backend`, `model`, `effort` | 5 | Unanimous requested Worker dimensions, including NULL for missing or mixed values |
+| `task_category`, `topology`, `outcome` | 5 | Portable inspection dimensions |
+| `payload_json` | 5 | Versioned, sealed, sanitized Phase 7E document |
+
+### `evidence_acceptance`
+
+Independent evaluations keyed by `(observation_id, sha256)`. The first field is an
+FK to `evidence_observations.id`. Labels stay separate from execution facts and have
+their own measurement and availability chronology.
+
+| Column | Since | Meaning |
+| --- | --- | --- |
+| `observation_id`, `sha256` | 5 | Stable observation binding and sealed label digest |
+| `verdict` | 5 | Original formal or manual result, including unknown |
+| `available_at`, `received_at` | 5 | Portable label availability and first local receipt |
+| `origin_sha256` | 5 | First input envelope digest when present |
+| `payload_json` | 5 | Versioned sealed label with artifact, evaluator protocol, proof, provenance, observed time and test/integrity flags |
 
 ### `model_registry_snapshots`
 

@@ -15,7 +15,7 @@ from orch import requested_evidence as requested
 from orch.cli import main
 from orch.evidence_archive import Archive, sealed
 from orch.evidence_cli import readiness_report, reconcile
-from orch.store import Store
+from orch.store import SCHEMA_VERSION, Store
 from orch.supervisor import Supervisor
 from orch.topology_advisor import TopologyPolicy
 
@@ -62,7 +62,7 @@ async def test_automatic_final_capture(cfg, store, tmp_path, monkeypatch, failur
         assert final["record"]["tasks"][0]["retries"] == bool(failure)
         with pytest.raises(ValueError, match="synthetic"):
             evidence.prepared(archive)
-    assert store.schema_version() == 4
+    assert store.schema_version() == SCHEMA_VERSION
     with closing(Store(cfg.db_path, read_only=True)) as reader:
         assert reader.run(run)["finished_at"] is not None
 
