@@ -52,8 +52,11 @@ orch models evidence-db --db "$ORCH_EVIDENCE_DB" query --id "$observation_id"
 
 Use `orch models archive init` once for a new archive. Preserve `archive.json`
 and committed files if relocating it. The evidence DB must already exist and
-be v5. Automatic ingestion never creates or migrates it. Selecting the same
-file for both settings uses the normal execution Store. When the execution
+be v5. Automatic ingestion never creates or migrates it. To provision a
+separate, empty Store deliberately at a confirmed unused path, run
+`orch --db "$destination" runs`, then verify it with
+`orch models evidence-db --db "$destination" inspect`.
+Selecting the same file for both settings uses the normal execution Store. When the execution
 CLI is told to use a new path, ordinary execution Store initialization still
 applies. A separate destination can aggregate several archives and independent
 source Stores. Native linkage requires the original run marker and facts in the
@@ -204,7 +207,7 @@ integrity checks and snapshots. This phase installs no service or schedule.
    git archive "$reviewed_commit" | tar -x -C "$build_dir"
    (cd "$build_dir" && uv build --wheel --out-dir "$wheel_dir")
    sha256sum "$wheel"
-   unzip -p "$wheel" orch/data/source-revision.txt
+   python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("orch/data/source-revision.txt").decode().strip())' "$wheel"
    # After deployment approval, with an absolute wheel path
    pipx install --force "$wheel"
    command -v orch
@@ -312,7 +315,13 @@ WSL with isolation required. All nine dedicated Bubblewrap tests passed.
 The first focused run had one test-fixture failure. It incorrectly expected
 a non-mandatory final check failure to change the existing terminal verdict.
 The test now checks both facts separately. Ruff matched main at 67 existing
-diagnostics and the new ingestion files passed lint.
+diagnostics and the new ingestion files passed lint. Clean wheel installs,
+compilation, dependency checks and fake-agent CLI smoke tests passed on
+both Python versions. An initial standalone 3.10 run inside the outer
+sandbox hit the previously observed subprocess timeout and still archived
+and imported its failed execution. In ordinary WSL the paired standalone
+probe passed 3/3 on main and 3/3 on Phase 8B. The installed 3.10 smoke also
+passed with the repository PIDFD watcher setup.
 
 ## Phase 8C handoff
 
