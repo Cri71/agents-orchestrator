@@ -151,7 +151,7 @@ class Supervisor:
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
                                  "cold_start", "topology_advice", "topology_explicit", "agents_explicit",
-                                 "evidence_archive")}
+                                 "evidence_archive", "evidence_db")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
                 del cfg_dict[key]
@@ -165,6 +165,8 @@ class Supervisor:
         workspace = self.workspace_mode(self.cfg)
         if self.cfg.evidence_archive is not None:
             self._collect_evidence(cfg_dict, register=True)
+        elif self.cfg.evidence_db is not None:
+            self.log("evidence ingestion invalid_configuration: configure an archive")
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -315,8 +317,24 @@ class Supervisor:
                 else:
                     status, identity = capture(self.store, self.run_id, archive)
                     self.log(f"evidence export {status}: {identity}")
+                    if self.cfg.evidence_db is not None and status in ("published", "duplicate"):
+                        self._ingest_evidence(archive, identity)
         except Exception as exc:  # noqa: BLE001 - evidence never changes the execution verdict
             self.log(f"evidence export failed ({type(exc).__name__}); check archive and reconcile")
+
+    def _ingest_evidence(self, archive, identity):
+        from .evidence_ingestion import ingest
+
+        try:
+            checkout = repo_root(self.cfg.cwd) or self.cfg.cwd.resolve()
+            if self.cfg.evidence_db.resolve().is_relative_to(checkout.resolve()):
+                self.log(f"evidence ingestion invalid_destination: {identity} (database is inside checkout)")
+                return
+            result = ingest(archive, identity, self.cfg.evidence_db)
+            reason = f" ({result['reason']})" if result.get("reason") else ""
+            self.log(f"evidence ingestion {result['status']}: {identity}{reason}")
+        except Exception as exc:  # noqa: BLE001 - terminal execution and archive publication already succeeded
+            self.log(f"evidence ingestion deferred: {identity} ({type(exc).__name__}); reconcile archive")
 
     def _observe_topology(self, config, workspace, stage, plan=None):
         from .router import _digest

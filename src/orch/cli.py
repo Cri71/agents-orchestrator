@@ -67,8 +67,14 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", help="shorthand when no --agent is given: model for all agents")
     p.add_argument("--no-review", action="store_true", help="skip the final review pass")
     p.add_argument("--no-tui", action="store_true", help="print plain log lines instead of the dashboard")
-    p.add_argument("--evidence-archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE"),
-                   help="opt in to evidence capture using an initialized private archive")
+    from .evidence_ingestion import enabled_options
+
+    enabled_options(p)
+    collection = p.add_mutually_exclusive_group()
+    collection.add_argument("--evidence-archive", type=Path, default=os.environ.get("ORCH_EVIDENCE_ARCHIVE") or None,
+                            help="opt in to evidence capture using an initialized private archive")
+    collection.add_argument("--no-evidence-collection", dest="evidence_archive", action="store_const", const=None,
+                            help="disable archive publication for this invocation")
     p.add_argument("--topology-advice", metavar="default|FILE", help="record advisory topology observations")
     p.add_argument("--topology", choices=TOPOLOGIES,
                    help="fanout: the planner splits the goal across agents (default). solo: one "
@@ -773,6 +779,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             topology=args.topology or "fanout",
             topology_advice=advisor,
             evidence_archive=args.evidence_archive,
+            evidence_db=args.evidence_db,
             topology_explicit=args.topology is not None,
             agents_explicit=args.agents is not None,
             checks=args.check,

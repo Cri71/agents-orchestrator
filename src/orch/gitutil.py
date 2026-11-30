@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import subprocess
 from pathlib import Path
 
@@ -81,5 +82,18 @@ def reset_hard(cwd: Path, base: str) -> None:
 
 
 def orch_commit() -> str | None:
-    """orch's own commit, so bench results can be traced to the code that produced them."""
-    return head_commit(Path(__file__).resolve().parent)
+    """Source revision for execution and evidence, including archived-source wheels."""
+    package = Path(__file__).resolve().parent
+    root = package.parent.parent
+    if package.parent.name == "src" and (root / ".git").exists():
+        try:
+            status = git(root, "status", "--porcelain", "--untracked-files=normal",
+                         "--", "src/orch", "pyproject.toml", ".gitattributes")
+        except (RuntimeError, OSError):
+            return None
+        return head_commit(root) if not status else None
+    try:
+        revision = (package / "data" / "source-revision.txt").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return revision if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) else None

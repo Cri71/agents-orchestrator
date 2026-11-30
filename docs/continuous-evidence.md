@@ -1,5 +1,7 @@
 # Phase 7E continuous evidence
 
+Phase 8B can also [ingest the published evidence automatically](automatic-evidence-ingestion.md) into an explicitly selected Schema v5 Store.
+
 Phase 7E starts from `78a584971519a0c0318b3ecd9318ed818303e5e3`, the PR #71
 merge. Its sole automatic side effect is publishing evidence after a registered
 run has written its final execution outcome. The archive adds no SQLite table.

@@ -34,6 +34,7 @@ class Archive:
         require(hasattr(os, "O_DIRECTORY") and hasattr(os, "getuid"), "archive requires a POSIX filesystem")
         path = Path(path).absolute()
         require(path == path.resolve(), "archive requires a canonical, link-free path")
+        self.path = path
         if initialize is not None:
             require(initialize in ("observational", "synthetic"), "unsupported archive mode")
         directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -148,6 +149,10 @@ class Archive:
             return True
         finally:
             os.close(lock)
+
+    def sync_publication(self):
+        """Make visible, staged-and-renamed objects durable after publisher interruption."""
+        os.fsync(self.fd)
 
     def names(self):
         return sorted(name for name in os.listdir(self.fd) if NAME.fullmatch(name))

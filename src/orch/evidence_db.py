@@ -14,7 +14,14 @@ from . import evidence_collection as collection
 from . import requested_evidence as requested
 from .calibration import canonical, digest
 from .evidence_archive import Archive
-from .store import SCHEMA_VERSION, Store, connect_existing, validate_evidence_schema
+from .store import (
+    SCHEMA_VERSION,
+    Store,
+    StorePathChanged,
+    connect_existing,
+    require_store_identity,
+    validate_evidence_schema,
+)
 
 FILTERS = ("id", "source", "local_run_id", "provenance", "backend", "model", "effort", "task_category",
            "topology", "outcome")
@@ -122,7 +129,7 @@ def _dimensions(doc):
             row["scope"]["topology"] if row else record["topology"], row["execution"] if row else record["status"])
 
 
-def _native_link(store, doc):
+def native_link(store, doc):
     record = doc["record"]
     if store is None or record is None:
         return None
@@ -143,15 +150,22 @@ def _native_link(store, doc):
     return run_id
 
 
-def _insert_observation(conn, doc, origin, received, native):
+def existing_observation(conn, doc, encoded):
     id_ = doc["id"]
-    encoded = canonical(doc).decode()
     old = conn.execute("SELECT * FROM evidence_observations WHERE id=?", (id_,)).fetchone()
     if old is not None:
         if old["payload_json"] != encoded or old["sha256"] != doc["sha256"]:
             raise ImportProblem("conflicting", "observation identity already has different sealed content", id_)
         _validate_projection(old, doc)
-        if native is not None and old["local_run_id"] != native:
+    return old
+
+
+def _insert_observation(conn, doc, origin, received, native, *, check_native):
+    id_ = doc["id"]
+    encoded = canonical(doc).decode()
+    old = existing_observation(conn, doc, encoded)
+    if old is not None:
+        if check_native and old["local_run_id"] != native:
             raise ImportProblem("conflicting", "observation was imported with a different local binding", id_)
         return False
 
@@ -177,6 +191,18 @@ def _compatible_label(left, right):
     )
 
 
+def existing_label(conn, doc, label):
+    id_ = doc["id"]
+    match = None
+    for old in conn.execute("SELECT * FROM evidence_acceptance WHERE observation_id=?", (id_,)):
+        previous = _load_label(old, doc)
+        if previous["sha256"] == label["sha256"]:
+            match = old
+        elif not _compatible_label(previous, label):
+            raise ImportProblem("conflicting", "incompatible acceptance evaluation for observation", id_)
+    return match
+
+
 def _insert_label(conn, label, origin, received):
     id_ = label.get("observation")
     requested.require(requested.is_hash(id_), "invalid acceptance observation identity")
@@ -186,12 +212,8 @@ def _insert_label(conn, label, origin, received):
     doc = _load_observation(row)
     collection.validate_label(doc, label)
     result = label["result"]
-    for old in conn.execute("SELECT * FROM evidence_acceptance WHERE observation_id=?", (id_,)):
-        previous = _load_label(old, doc)
-        if previous["sha256"] == label["sha256"]:
-            return False
-        if not _compatible_label(previous, label):
-            raise ImportProblem("conflicting", "incompatible acceptance evaluation for observation", id_)
+    if existing_label(conn, doc, label) is not None:
+        return False
     conn.execute("""INSERT INTO evidence_acceptance (
         observation_id, sha256, verdict, available_at, received_at, origin_sha256, payload_json
     ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -202,6 +224,14 @@ def _insert_label(conn, label, origin, received):
 
 def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=False):
     """Validate and apply a whole input atomically, or preview on a private SQLite copy."""
+    result = import_records(path, source, lambda: records(source), dry_run=dry_run, link_native=link_native)
+    result.pop("receipt_at", None)
+    return result
+
+
+def import_records(path, source, supplied, *, dry_run=False, link_native=False, timeout=5.0,
+                   destination_identity=None):
+    """Apply an input whose iterator yields validated observations and sealed labels."""
     result = {"status": "validated" if dry_run else "committed", "dry_run": dry_run,
               "database": str(path.absolute()), "input": str(source.absolute()), "schema_version": None,
               "observations": {"new": 0, "duplicate": 0}, "labels": {"new": 0, "duplicate": 0},
@@ -211,15 +241,19 @@ def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=Fals
     id_ = None
     try:
         with ExitStack() as stack:
+            if destination_identity is not None:
+                require_store_identity(path, destination_identity)
             reader = stack.enter_context(closing(Store(path, read_only=True))) if dry_run or link_native else None
             if dry_run:
                 directory = stack.enter_context(TemporaryDirectory(prefix="orch-evidence-preview-"))
                 preview = Path(directory) / "preview.db"
                 connection = sqlite3.connect(preview)
             else:
-                connection = connect_existing(path, read_only=False)
+                connection = connect_existing(path, read_only=False, timeout=timeout)
             conn = stack.enter_context(closing(connection))
             conn.row_factory = sqlite3.Row
+            if destination_identity is not None:
+                require_store_identity(path, destination_identity)
             if dry_run:
                 reader.conn.execute("BEGIN")
                 result["schema_version"] = reader.schema_version()
@@ -239,15 +273,16 @@ def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=Fals
                 if link_native:
                     reader.conn.execute("BEGIN")
                 try:
-                    for doc, origin in records(source):
+                    for doc, origin in supplied():
                         id_ = doc.get("id") or doc.get("observation")
                         if doc["kind"] == collection.KIND:
                             namespaces.add(doc["source"])
                             if doc["checkpoint"] or (doc["record"] or doc["requested"])["finished_at"] is None:
                                 result["provisional"] += 1
                                 continue
-                            native = _native_link(reader, doc) if link_native else None
-                            new = _insert_observation(conn, doc, origin, received, native)
+                            native = native_link(reader, doc) if link_native else None
+                            new = _insert_observation(conn, doc, origin, received, native,
+                                                      check_native=link_native)
                             group = "observations"
                         else:
                             new = _insert_label(conn, doc, origin, received)
@@ -256,6 +291,8 @@ def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=Fals
                             namespaces.add(namespace)
                             group = "labels"
                         result[group]["new" if new else "duplicate"] += 1
+                    if destination_identity is not None:
+                        require_store_identity(path, destination_identity)
                 finally:
                     # A read transaction on a rollback-journal Store blocks the write commit.
                     if reader is not None:
@@ -265,13 +302,20 @@ def import_evidence(path: Path, source: Path, *, dry_run=False, link_native=Fals
     except (ValueError, LookupError, TypeError, AttributeError, OverflowError, RecursionError):
         result["problem"] = {"status": "rejected", "reason": "evidence or database validation failed",
                              "identity": id_ if requested.is_hash(id_) else None}
+    except StorePathChanged:
+        result["problem"] = {"status": "failed", "reason": "destination_changed", "identity": None}
     except (OSError, sqlite3.Error) as exc:
-        result["problem"] = {"status": "failed", "reason": type(exc).__name__, "identity": None}
+        code = getattr(exc, "sqlite_errorname", None)
+        reason = "database_busy" if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc) else (
+            code or type(exc).__name__)
+        result["problem"] = {"status": "failed", "reason": reason, "identity": None}
     result["sources"] = sorted(namespaces)
     if result["problem"]:
         result["status"] = "rolled_back"
     result["committed"] = {group: result[group]["new"] if result["status"] == "committed" else 0
                            for group in ("observations", "labels")}
+    if any(result["committed"].values()):
+        result["receipt_at"] = received
     return result
 
 
