@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from copy import deepcopy
 from dataclasses import asdict, replace
 from decimal import Decimal
 from math import isfinite
@@ -119,6 +121,8 @@ class ShadowRouter:
     def __init__(self, snapshot: Registry | None, cfg: Config):
         self.mode = cfg.router if cfg.router == "rules" else "shadow"
         self.cold_start = cfg.cold_start if cfg.router == "shadow" and not cfg.adaptive_shadow else None
+        self.performance = None
+        self.performance_cfg = cfg if cfg.performance_shadow is not None else None
         self.snapshot = snapshot
         self.snapshot_hash = snapshot.content_hash if snapshot else None
         self.models = snapshot.as_dict()["models"] if snapshot else []
@@ -265,6 +269,24 @@ class ShadowRouter:
                 advice = {"version": COLD_START_VERSION, "status": "observer_error", "dispatch_changed": False}
                 checksum = _digest(advice)
             record.update(cold_start=advice, cold_start_sha256=checksum)
+        if self.performance is not None and context.get("subrole") == "worker":
+            from .performance_shadow import VERSION as PERFORMANCE_VERSION
+            from .performance_shadow import _baseline_binding
+
+            start = time.perf_counter_ns()
+            try:
+                advice = self.performance.observe(self.performance_cfg, self.snapshot, deepcopy(record), task,
+                                                  ranking, requirements)
+                encoding = time.perf_counter_ns()
+                encode(advice)
+                advice["encoding_us"] = (time.perf_counter_ns() - encoding) / 1000
+                advice["observer_us"] = (time.perf_counter_ns() - start) / 1000
+                checksum = _digest(advice)
+            except Exception:  # noqa: BLE001 - advisory failure must preserve the baseline
+                advice = {"version": PERFORMANCE_VERSION, "dispatch_changed": False,
+                          "baseline_sha256": _baseline_binding(record), "result": {"status": "observer_error"}}
+                checksum = _digest(advice)
+            record.update(performance_shadow=advice, performance_shadow_sha256=checksum)
         if adaptive_policy is not None:
             apply_adaptive(record, self.frozen, adaptive_policy, ranking)
         return record

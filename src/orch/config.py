@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .cold_start import ColdStartPolicy
+    from .performance_shadow import Selection
     from .topology_advisor import TopologyPolicy
 
 from .modes import DEFAULT_MODE, MODES
@@ -123,6 +124,7 @@ class Config:
     adaptive_policy: str | None = None
     adaptive_fallback: str = "abstain"
     cold_start: ColdStartPolicy | None = None
+    performance_shadow: Selection | None = None
     topology_advice: TopologyPolicy | None = None
     topology_explicit: bool = False
     agents_explicit: bool = False
@@ -135,6 +137,8 @@ class Config:
                 or self.adaptive_policy is not None or self.adaptive_fallback != "abstain")
 
     def __post_init__(self) -> None:
+        if self.performance_shadow is not None and (self.router != "shadow" or self.adaptive_shadow):
+            raise ValueError("performance advice requires non-adaptive --router shadow")
         if self.cold_start is not None and (self.router != "shadow" or self.adaptive_shadow):
             raise ValueError("cold-start advice requires --router shadow without adaptive options")
         if self.router == "adaptive":
