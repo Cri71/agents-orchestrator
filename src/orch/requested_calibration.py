@@ -159,8 +159,17 @@ def _summary(rows, families, as_of, policy, *, role=None, materialised=False):
                                          for r in selected]),
         )
         resources = result["resources"]
+        censored_by_metric = {"execution_ms": result["censored_execution"]}
+        if role is None:
+            worker_censored = sum(any(
+                a["role"] == "worker" and a["started"] is not False and a["timing"] == "censored"
+                for a in row["attempts"]
+            ) for row in selected)
+            censored_by_metric["worker_execution_ms"] = worker_censored
+            if worker_censored:
+                resources["worker_execution_ms"]["censored"] = worker_censored
         for name, values in resources.items():
-            censored = result["censored_execution"] if name == "execution_ms" else 0
+            censored = censored_by_metric.get(name, 0)
             values["availability"] = "measured" if values["n"] else "censored" if censored else "unavailable"
         if role is None:
             result["wall_ms"]["availability"] = ("measured" if result["wall_ms"]["n"] else

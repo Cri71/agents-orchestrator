@@ -384,3 +384,89 @@ def test_zero_verified_deliveries_keeps_cost_and_efficiency_undefined():
     assert ratio["numerator_known_subtotal"] == "0.04"
     assert ratio["successes"] == 0 and ratio["estimate"] is None
     assert ratio["interval"] is None and ratio["availability"] == "undefined"
+
+
+def timed_attempt(role, timing, *, id_="1"):
+    attempt = {**invocation(), "id": id_, "role": role}
+    if timing in ("censored", "never_started"):
+        attempt.update(timing="censored", started=timing != "never_started",
+                       process_status="timeout", invocation_status="failed",
+                       confirmed=None, usage=None, cost_usd=None, accepted=False)
+    elif timing == "unknown":
+        attempt.update(timing="unknown", wall_ms=None)
+    elif timing == "failed":
+        attempt.update(status="failed", accepted=False)
+    return attempt
+
+
+@pytest.mark.parametrize(("runs", "availability", "measured", "censored"), [
+    ([([("worker", "censored")], {})], "censored", 0, 1),
+    ([([("planner", "censored")], {})], "unavailable", 0, 0),
+    ([([("reviewer", "censored")], {})], "unavailable", 0, 0),
+    ([([("planner", "censored"), ("worker", "censored"), ("reviewer", "censored")], {})], "censored", 0, 1),
+    ([([("worker", "measured")], {}), ([("worker", "censored")], {})], "measured", 1, 1),
+    ([([("worker", "measured")], {})], "measured", 1, 0),
+    ([([("worker", "unknown")], {})], "unavailable", 0, 0),
+    ([([], {"execution": "admission_abstention", "abstentions": 1})], "unavailable", 0, 0),
+    ([([("worker", "failed")], {"execution": "task_failure"})], "measured", 1, 0),
+    ([([("worker", "censored"), ("worker", "measured")], {"retries": 1})], "censored", 0, 1),
+    ([([("worker", "measured"), ("worker", "unknown")], {})], "unavailable", 0, 0),
+    ([([("worker", "never_started")], {})], "unavailable", 0, 0),
+    ([([("planner", "censored"), ("worker", "measured"), ("reviewer", "censored")], {})], "measured", 1, 0),
+], ids=[
+    "worker-only", "planner-only", "reviewer-only", "mixed-roles", "mixed-cohort", "complete",
+    "missing", "abstention", "timed-failure", "recovered-retry", "multiple-workers", "not-started",
+    "worker-measured-other-roles-censored",
+])
+def test_worker_execution_censoring(runs, availability, measured, censored):
+    rows = []
+    for index, (attempts, fields) in enumerate(runs):
+        row = observation(f"run-{index}")
+        row.update(fields, attempts=[timed_attempt(role, timing, id_=str(i))
+                                     for i, (role, timing) in enumerate(attempts)])
+        rows.append(row)
+    doc = generate(freeze(*(document(row) for row in rows)))
+    assigned = next(c for c in doc["estimates"].values() if c["key"]["group"] == "assigned_strategy")
+    worker = assigned["resources"]["worker_execution_ms"]
+    assert worker["availability"] == availability
+    assert worker.get("censored", 0) == censored
+    assert worker["n"] == measured
+    assert worker["missing"] == len(runs) - measured
+    assert worker["coverage"] == measured / len(runs)
+    assert worker["p50"]["estimate"] == (50 if measured else None)
+
+
+@pytest.mark.parametrize(("censored_families", "status"), [
+    (1, "ready"), (6, "insufficient_comparable_evidence"),
+])
+def test_worker_censoring_round_trip_and_projection(tmp_path, censored_families, status):
+    rows, bindings, record, _ = synthetic_ready()
+    for i in range(censored_families):
+        # Retain verified profile attribution to exercise latency coverage specifically.
+        rows[2 * i]["attempts"][0].update(timing="censored", wall_ms=None)
+    doc = generate(freeze(*(document(row) for row in rows)))
+    path = tmp_path / "snapshot.json"
+    materialised.publish(path, doc)
+    restored = materialised.load(path, doc["sha256"])
+    assert restored == doc
+    assigned = next(c for c in restored["estimates"].values()
+                    if c["key"]["group"] == "assigned_strategy" and c["key"]["strategy"] == "A")
+    worker = assigned["resources"]["worker_execution_ms"]
+    assert worker["availability"] == "measured"
+    assert worker["censored"] == censored_families
+    assert worker["missing"] == censored_families
+    item = comparison(restored)
+    latency = item["metrics"][0]["worker_latency_ms"]
+    assert item["matched_training"] == 24
+    assert latency["coverage"] == (24 - censored_families) / 24
+    assert latency["missing"] == censored_families
+    review = materialised.review_binding(restored, item["comparison_sha256"], "approve")
+    adapter = materialised.MaterialisedLookup(path, doc["sha256"], bindings, review=review,
+                                              trusted_review=review["sha256"])
+    projection = lookup(adapter, record)
+    assert projection.status == status
+    if status == "ready":
+        assert dict(projection.evidence)[LOW].latency_ms[0].value == latency["p50"]["estimate"] > 0
+    else:
+        assert not projection.evidence
+        assert "insufficient_latency_coverage_or_precision" in projection.gate_reasons
