@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from .planner import DIFFICULTIES, SIZES, TASK_TYPES
 from .profiles import AgentProfile
@@ -255,10 +255,23 @@ class CalibrationSnapshot:
     until: float
 
 
-class EvidenceLookup(Protocol):
+class PortableEvidenceLookup(Protocol):
     """Supply a frozen evidence snapshot. Approval is an independent advisor input."""
 
     def snapshot(self) -> CalibrationSnapshot: ...
+
+
+@runtime_checkable
+class IndexedEvidenceLookup(Protocol):
+    """Supply a projection through an already validated, independently reviewed index."""
+
+    @property
+    def review_digest(self) -> str | None: ...
+
+    def lookup(self, record, task, baseline, *, bindings=None) -> HistoricalProjection: ...
+
+
+EvidenceLookup = PortableEvidenceLookup | IndexedEvidenceLookup
 
 
 def _preferred(snapshot, baseline, assessment, task, policy, requirements):

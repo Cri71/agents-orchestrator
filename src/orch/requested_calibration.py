@@ -50,7 +50,10 @@ def family_index(rows):
 
     def root(node):
         while node in parent:
-            node = parent[node]
+            ancestor = parent[node]
+            if ancestor in parent:
+                parent[node] = parent[ancestor]
+            node = ancestor
         return node
 
     for row in rows:

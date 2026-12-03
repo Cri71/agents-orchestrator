@@ -19,6 +19,7 @@ from orch import evidence_db, materialised
 from orch.calibration import canonical, digest
 from orch.cli import main
 from orch.cold_start import task_features
+from orch.cold_start_evidence import project
 from orch.evidence_archive import Archive, sealed
 from orch.requested_calibration import FRESHNESS_SECONDS
 from orch.requested_evidence import artifact
@@ -102,7 +103,12 @@ def test_ready_reviewed_projection_is_bounded_and_fails_closed(tmp_path, monkeyp
     assert doc["live_eligible"] is False
     path = tmp_path / "snapshot.json"
     materialised.publish(path, doc)
-    assert lookup(materialised.MaterialisedLookup(path, doc["sha256"], bindings), record).status == "review_required"
+    unreviewed = materialised.MaterialisedLookup(path, doc["sha256"], bindings)
+    assert lookup(unreviewed, record).status == "review_required"
+    baseline = replay_ranking(record["candidates"], record["policy"])
+    features = task_features(record["context"])
+    assert project(unreviewed, doc["report_sha256"], bindings, record, features, baseline).status == (
+        "invalid_or_unreviewed_snapshot")
     ref = comparison(doc)["comparison_sha256"]
     review = materialised.review_binding(doc, ref, "approve")
     for incorrect in (None, "0" * 64):
@@ -118,6 +124,14 @@ def test_ready_reviewed_projection_is_bounded_and_fails_closed(tmp_path, monkeyp
     denied = materialised.MaterialisedLookup(path, doc["sha256"], bindings, review=rejected,
                                              trusted_review=rejected["sha256"])
     assert lookup(denied, record).status == "rejected"
+    assert lookup(adapter, {**record, "abstained": True}).status == "decision_abstained"
+    alternate = materialised.generate(doc["input"], implementation="2" * 40, cutoff=CUTOFF, until=END)
+    assert alternate["report_sha256"] == doc["report_sha256"]
+    alternate_path = tmp_path / "alternate"
+    materialised.publish(alternate_path, alternate)
+    with pytest.raises(ValueError, match="review binding"):
+        materialised.MaterialisedLookup(alternate_path, alternate["sha256"], bindings, review=review,
+                                        trusted_review=review["sha256"])
     decision_path, registry_path, scope_path, review_path = (tmp_path / n for n in ("decision", "reg", "scope", "review"))
     registry_path.write_text(registry.payload)
     for output, data in ((decision_path, record), (scope_path, bindings), (review_path, review)):
@@ -134,6 +148,12 @@ def test_ready_reviewed_projection_is_bounded_and_fails_closed(tmp_path, monkeyp
     for _ in range(20):
         hit = lookup(adapter, record)
         assert hit.status == "ready" and len(hit.evidence) == 2
+    assert project(adapter, review["sha256"], bindings, record, features, baseline).status == "ready"
+    for scope in (None, {**bindings, "environment": digest("changed environment")}):
+        assert project(adapter, review["sha256"], scope, record, features, baseline).status == (
+            "incompatible_runtime_bindings")
+    assert project(adapter, doc["report_sha256"], bindings, record, features, baseline).status == (
+        "invalid_or_unreviewed_snapshot")
     for changes, status in (
         ({"evaluated_at": END - 1}, "unavailable_at_decision_time"),
         ({"evaluated_at": FRESHNESS_SECONDS + 1500}, "stale_training"),
@@ -230,7 +250,7 @@ import os
 import sys
 from pathlib import Path
 from orch.materialised import publish
-os.link = lambda *_: os._exit(71)
+os.link = lambda *_, **__: os._exit(71)
 publish(Path(sys.argv[1]), {"fixture": True})
 """
     assert subprocess.run([sys.executable, "-c", script, str(path)], check=False, env=dict(os.environ)).returncode == 71
@@ -287,3 +307,80 @@ def test_manual_label_does_not_inflate_readiness():
     doc = generate(freeze(*groups))
     assert comparison(doc)["matched_training"] == comparison(doc)["matched_holdout"] == 0
     assert doc["counts"]["controlled"]["manual_labels"] == 96
+
+
+def test_file_aliases_cannot_select_or_replace_artifacts(tmp_path):
+    directory = tmp_path / "objects"
+    directory.mkdir()
+    artifact_path = directory / "snapshot"
+    materialised.publish(artifact_path, {"fixture": True})
+    link = directory / "hardlink"
+    link.hardlink_to(artifact_path)
+    with pytest.raises(ValueError, match="invalid materialisation file"):
+        materialised.read(artifact_path)
+    with pytest.raises(FileExistsError):
+        materialised.publish(link, {"fixture": True})
+    link.unlink()
+    link.symlink_to(artifact_path)
+    with pytest.raises(OSError):
+        materialised.read(link)
+    with pytest.raises(FileExistsError):
+        materialised.publish(link, {"fixture": True})
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(OSError):
+        materialised.read(alias / artifact_path.name)
+    with pytest.raises(OSError):
+        materialised.publish(alias / "new", {"fixture": True})
+    assert materialised.read(artifact_path) == {"fixture": True}
+
+
+def test_interruption_after_link_recovers_on_retry(tmp_path):
+    path = tmp_path / "snapshot"
+    script = """
+import os
+import sys
+from pathlib import Path
+from orch.materialised import publish
+link = os.link
+def interrupt(*args, **kwargs):
+    link(*args, **kwargs)
+    os._exit(71)
+os.link = interrupt
+publish(Path(sys.argv[1]), {"fixture": True})
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(path)], check=False).returncode == 71
+    assert path.stat().st_nlink == 2
+    materialised.publish(path, {"fixture": True})
+    assert materialised.read(path) == {"fixture": True}
+    assert path.stat().st_nlink == 1
+
+
+def test_file_size_bound_and_unsupported_snapshot_version(tmp_path):
+    doc = generate(freeze(document(observation())))
+    unsupported = sealed({**{k: v for k, v in doc.items() if k != "sha256"},
+                          "kind": "orch_performance_estimates_v100"})
+    path = tmp_path / "snapshot"
+    materialised.publish(path, unsupported)
+    with pytest.raises(ValueError, match="invalid materialisation file"):
+        materialised.read(path, limit=64)
+    with pytest.raises(ValueError, match="unsupported snapshot format"):
+        materialised.load(path, unsupported["sha256"])
+
+
+def test_frozen_file_cannot_include_provisional_controlled_run():
+    row = observation(verdict=None)
+    row.update(finished_at=None, timing="unknown")
+    with pytest.raises(ValueError, match="provisional"):
+        generate(freeze(document(row)))
+
+
+def test_zero_verified_deliveries_keeps_cost_and_efficiency_undefined():
+    failed = observation(verdict="functional_failure")
+    failed.update(execution="task_failure")
+    doc = generate(freeze(document(failed)))
+    estimate = next(c for c in doc["estimates"].values() if c["key"]["group"] == "assigned_strategy")
+    ratio = estimate["cost_per_verified_success"]
+    assert ratio["numerator_known_subtotal"] == "0.04"
+    assert ratio["successes"] == 0 and ratio["estimate"] is None
+    assert ratio["interval"] is None and ratio["availability"] == "undefined"

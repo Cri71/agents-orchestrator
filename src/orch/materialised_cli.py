@@ -5,7 +5,6 @@ import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 
-from . import materialised as estimates
 from . import registry
 from .calibration import digest
 from .cold_start import task_features
@@ -48,6 +47,7 @@ def options(parser):
 
 
 def _replay(args):
+    from . import materialised as estimates
     from .router import VERSION, replay_ranking
 
     decision = read(args.decision)
@@ -58,7 +58,7 @@ def _replay(args):
             "replay requires the recorded decision, policy and original Registry")
     baseline = replay_ranking(decision["candidates"], decision["policy"])
     lookup = estimates.MaterialisedLookup(
-        args.snapshot, args.sha256, read(args.scope), review=read(args.review) if args.review else None,
+        args.snapshot, args.sha256, read(args.scope), review=estimates.read(args.review, limit=64 * 1024) if args.review else None,
         trusted_review=args.trusted_review_sha256,
     )
     return {"projection": asdict(lookup.lookup(decision, task_features(decision["context"]), baseline)),
@@ -66,6 +66,8 @@ def _replay(args):
 
 
 def execute(args):
+    from . import materialised as estimates
+
     command = args.performance_cmd
     if command == "prepare":
         frozen = estimates.prepare(args.db, args.as_of)

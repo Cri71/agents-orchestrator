@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
+from pathlib import Path
 
 from . import evidence_collection as collection
 from . import evidence_db, registry
 from . import requested_calibration as calibration
 from .calibration import Policy, canonical, digest
-from .cold_start import CalibrationSnapshot, EvidenceLookup, HistoricalProjection
+from .cold_start import HistoricalProjection, IndexedEvidenceLookup
 from .cold_start_evidence import _ReviewedArtifact
 from .evidence_archive import sealed, verify
 from .evidence_cli import readiness_report
@@ -28,13 +30,40 @@ REVIEW = "orch_performance_review_v1"
 MAX_BYTES = 1024**3
 
 
-def read(path):
+@contextmanager
+def _directory(path):
+    """Pin the parent directory and reject aliases along the supplied path."""
+    parent = Path(path).absolute().parent
+    require(".." not in parent.parts, "materialisation requires a canonical path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(parent.anchor, flags)
+    try:
+        for part in parent.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_bytes(parent, name, limit):
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_BYTES, "invalid materialisation file")
-        data = stream.read(info.st_size + 1)
-    require(len(data) == info.st_size, "materialisation file changed during read")
+    with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and not before.st_mode & 0o022
+                and before.st_nlink == 1 and 0 < before.st_size <= limit, "invalid materialisation file")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+    require(len(data) == before.st_size == after.st_size and after.st_nlink == 1
+            and before.st_ctime_ns == after.st_ctime_ns, "materialisation file changed during read")
+    return data
+
+
+def read(path, *, limit=MAX_BYTES):
+    with _directory(path) as parent:
+        fcntl.flock(parent, fcntl.LOCK_SH)
+        data = _read_bytes(parent, Path(path).name, limit)
     return json.loads(data, object_pairs_hook=registry._object, parse_constant=registry._constant)
 
 
@@ -45,12 +74,39 @@ def encode(document):
 
 
 def publish(output, document):
-    registry.publish_bytes(encode(document), output, reuse=True)
-    fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    payload = encode(document)
+    name = Path(output).name
+    require(not name.startswith(".performance-"), "reserved materialisation output name")
+    with _directory(output) as parent:
+        info = os.fstat(parent)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
+                "materialisation output directory must be operator-controlled")
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        temporary = ".performance-" + digest(name)
+        # A killed publisher may leave its stage, including a second link to the
+        # committed file. The lock makes cleanup safe before this retry.
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(temporary, flags, 0o600, dir_fd=parent), "wb") as stream:
+            try:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+                try:
+                    os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                except FileExistsError as conflict:
+                    try:
+                        existing = _read_bytes(parent, name, len(payload))
+                    except (OSError, ValueError) as exc:
+                        raise conflict from exc
+                    if existing != payload:
+                        raise
+            finally:
+                os.unlink(temporary, dir_fd=parent)
+        os.fsync(parent)
 
 
 def prepare(database, as_of):
@@ -76,7 +132,8 @@ def _pairs(frozen):
     source_units = set()
     for doc, evaluations in frozen["records"]:
         collection.validate(doc)
-        require(not doc["checkpoint"] and doc["available_at"] < as_of and doc["id"] > last,
+        require(not doc["checkpoint"] and (doc["record"] or doc["requested"])["finished_at"] is not None
+                and doc["available_at"] < as_of and doc["id"] > last,
                 "provisional, duplicate, unordered or future observation")
         last = doc["id"]
         unit = (doc["provenance"], doc["source"], evidence_db._source_unit(doc))
@@ -143,7 +200,7 @@ def _descriptions(pairs, as_of):
 
 def generate(frozen, *, implementation, cutoff, until=None):
     document, _ = _build(frozen, implementation=implementation, cutoff=cutoff, until=until)
-    return document
+    return sealed(document)
 
 
 def _build(frozen, *, implementation, cutoff, until):
@@ -181,7 +238,7 @@ def _build(frozen, *, implementation, cutoff, until):
     estimates = calibration._cohorts(rows, calibration.family_index(rows), as_of, Policy(), materialised=True)
     index = {row["sha256"]: row for row in estimates}
     counts, topology = _descriptions(pairs, as_of)
-    return sealed({
+    return {
         "kind": SNAPSHOT, "implementation": implementation, "input": frozen, "cutoff": cutoff, "until": until,
         "calibration_input_sha256": data["sha256"], "report_sha256": readiness["profile_report_sha256"],
         "policy_sha256": digest(report["policy"]), "readiness": readiness, "assignments": assignments,
@@ -190,16 +247,20 @@ def _build(frozen, *, implementation, cutoff, until):
         "topology": {"status": "insufficient_evidence", "observations": topology,
                      "reason": "requires_independently_reviewed_matched_topology_cohorts"},
         "live_eligible": False,
-    }), data
+    }, data
 
 
 def _validated(document, expected):
     require(is_hash(expected) and document["sha256"] == expected, "selected snapshot digest mismatch")
-    verify(document)
     require(document["kind"] == SNAPSHOT, "unsupported snapshot format")
+    verify(document)
     rebuilt, data = _build(document["input"], implementation=document["implementation"],
                        cutoff=document["cutoff"], until=document["until"])
-    require(rebuilt["sha256"] == expected, "snapshot estimates, bindings or index differ from sealed evidence")
+    # The builder verified the original input and retains that exact object.
+    # Compare the rest canonically so bools and numbers cannot compare equal by coercion.
+    require(canonical({k: v for k, v in rebuilt.items() if k != "input"}) ==
+            canonical({k: v for k, v in document.items() if k not in ("input", "sha256")}),
+            "snapshot estimates, bindings or index differ from sealed evidence")
     return document, data
 
 
@@ -217,14 +278,16 @@ def review_binding(document, comparison, verdict):
                    "policy": document["policy_sha256"], "comparison": comparison, "verdict": verdict})
 
 
-class MaterialisedLookup(EvidenceLookup):
+class MaterialisedLookup(IndexedEvidenceLookup):
     """Validate and index once. Look up only the explicitly reviewed comparison."""
 
     def __init__(self, path, expected, bindings, *, review=None, trusted_review=None):
-        doc, self._data = _validated(read(path), expected)
+        review = deepcopy(review)
+        doc, data = _validated(read(path), expected)
         self.reference = doc["sha256"]
         result = doc["readiness"]["profile_report"]
-        self._projection = _ReviewedArtifact(self._data, result, doc["report_sha256"], bindings)
+        self._projection = _ReviewedArtifact(data, result, doc["report_sha256"], bindings)
+        self._review_digest = None
         self._status = "review_required"
         self._comparison = None
         if review is not None or trusted_review is not None:
@@ -233,14 +296,18 @@ class MaterialisedLookup(EvidenceLookup):
             verify(review)
             binding = review_binding(doc, review["comparison"], review["verdict"])
             require(binding["sha256"] == trusted_review, "review binding mismatch")
-            self._comparison = review["comparison"]
-            self._status = "reviewed" if review["verdict"] == "approve" else "rejected"
+            self._comparison = binding["comparison"]
+            self._status = "reviewed" if binding["verdict"] == "approve" else "rejected"
+            self._review_digest = trusted_review
+            self._projection.comparisons = {self._comparison: self._projection.comparisons[self._comparison]}
+            self._projection.expiration = {self._comparison: self._projection.expiration.get(self._comparison, 0)}
         self._as_of = doc["input"]["as_of"]
 
-    def snapshot(self):
-        return CalibrationSnapshot(deepcopy(self._data), self._projection.review["cutoff"], self._projection.until)
+    @property
+    def review_digest(self):
+        return self._review_digest
 
-    def lookup(self, record, task, baseline):
+    def lookup(self, record, task, baseline, *, bindings=None):
         def result(status, reasons=()):
             return HistoricalProjection(status, reference=self.reference, identity=SNAPSHOT, gate_reasons=reasons)
 
@@ -248,6 +315,10 @@ class MaterialisedLookup(EvidenceLookup):
             return result("missing_evidence", ("no_controlled_comparisons",))
         if self._status != "reviewed":
             return result(self._status)
+        if bindings is not None and bindings != {**self._projection.bindings, "evaluator": self._projection.evaluator}:
+            return result("incompatible_runtime_bindings")
+        if record.get("abstained"):
+            return result("decision_abstained")
         context = record["context"]
         if context.get("context_changes") or record.get("context_changes"):
             return result("incompatible_invocation_context")
@@ -260,8 +331,5 @@ class MaterialisedLookup(EvidenceLookup):
             comparison = self._projection.comparisons[self._comparison]
             return result("insufficient_comparable_evidence", (*comparison["reasons"], "holdout_not_closed"))
         hit = self._projection.lookup(record, task, baseline)
-        if (hit.review and "comparison" in hit.review
-                and hit.review["comparison"]["comparison_sha256"] != self._comparison):
-            return result("incompatible_review_scope")
         return HistoricalProjection(hit.status, hit.evidence, self.reference, SNAPSHOT,
                                     hit.gate_reasons, deepcopy(hit.review))
