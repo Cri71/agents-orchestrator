@@ -3,7 +3,12 @@
 from copy import deepcopy
 
 from .calibration import digest
-from .cold_start import CalibrationSnapshot, HistoricalProjection, task_features
+from .cold_start import (
+    CalibrationSnapshot,
+    HistoricalProjection,
+    IndexedEvidenceLookup,
+    task_features,
+)
 from .profiles import AgentProfile
 from .ranking import MetricEvidence, RankingEvidence
 from .requested_calibration import KIND, report
@@ -14,6 +19,12 @@ def project(source, reviewed_digest, bindings, record, task, baseline):
     if not is_hash(reviewed_digest):
         return HistoricalProjection("review_required")
     try:
+        if isinstance(source, IndexedEvidenceLookup):
+            if reviewed_digest != source.review_digest:
+                return HistoricalProjection("invalid_or_unreviewed_snapshot")
+            if bindings is None:
+                return HistoricalProjection("incompatible_runtime_bindings")
+            return source.lookup(record, task, baseline, bindings=bindings)
         data, review = reviewed_source(source, reviewed_digest)
         return _ReviewedArtifact(data, review, reviewed_digest, bindings).lookup(record, task, baseline)
     except Exception:  # noqa: BLE001

@@ -50,7 +50,10 @@ def family_index(rows):
 
     def root(node):
         while node in parent:
-            node = parent[node]
+            ancestor = parent[node]
+            if ancestor in parent:
+                parent[node] = parent[ancestor]
+            node = ancestor
         return node
 
     for row in rows:
@@ -118,7 +121,7 @@ def _ratios(resources, wall, verdicts, policy, unit):
     return result
 
 
-def _summary(rows, families, as_of, policy, *, role=None):
+def _summary(rows, families, as_of, policy, *, role=None, materialised=False):
     unit = "case_family" if rows[0]["provenance"] == "controlled" else "observed_run"
     selected = list(representatives(rows, families).values())
     metrics = [_resources(r, role) for r in selected]
@@ -149,10 +152,44 @@ def _summary(rows, families, as_of, policy, *, role=None):
             retries=rate([None if r["retries"] is None else r["retries"] > 0 for r in selected]),
             wall_ms=_metric(wall, policy, unit), **_ratios(metrics, wall, delivery, policy, unit),
         )
+    if materialised:
+        result.update(
+            abstentions=rate([None if r["abstentions"] is None else r["abstentions"] > 0 for r in selected]),
+            independent_acceptance=rate([bool(r["label"] and r["label"]["available_at"] < as_of)
+                                         for r in selected]),
+        )
+        resources = result["resources"]
+        censored_by_metric = {"execution_ms": result["censored_execution"]}
+        if role is None:
+            worker_censored = sum(any(
+                a["role"] == "worker" and a["started"] is not False and a["timing"] == "censored"
+                for a in row["attempts"]
+            ) for row in selected)
+            censored_by_metric["worker_execution_ms"] = worker_censored
+            if worker_censored:
+                resources["worker_execution_ms"]["censored"] = worker_censored
+        for name, values in resources.items():
+            censored = censored_by_metric.get(name, 0)
+            values["availability"] = "measured" if values["n"] else "censored" if censored else "unavailable"
+        if role is None:
+            result["wall_ms"]["availability"] = ("measured" if result["wall_ms"]["n"] else
+                                                  "censored" if result["censored_wall"] else "unavailable")
+            for name, values in (("cost_per_verified_success", [r["api_equivalent_usd"] for r in metrics]),
+                                 ("time_ms_per_verified_success", wall),
+                                 ("tokens_per_verified_success", [r["total_tokens"] for r in metrics])):
+                ratio = result[name]
+                known = [v for v in values if v is not None]
+                ratio.update(
+                    numerator_known_subtotal=str(sum(known)) if known else None,
+                    numerator_coverage=len(known) / len(values),
+                    availability=("unavailable" if not ratio["complete"] else
+                                  "undefined" if ratio["estimate"] is None else
+                                  "insufficient_evidence" if ratio["interval"] is None else "measured"),
+                )
     return result
 
 
-def _cohorts(rows, families, as_of, policy):
+def _cohorts(rows, families, as_of, policy, *, materialised=False):
     groups = defaultdict(list)
     definitions = {}
     for row in rows:
@@ -172,7 +209,7 @@ def _cohorts(rows, families, as_of, policy):
             definitions[ref] = key
             groups[ref].append(row)
     return [{"key": definitions[k], "sha256": k, **_summary(
-        rows, families, as_of, policy, role=(definitions[k]["profile"]["role"]
+        rows, families, as_of, policy, materialised=materialised, role=(definitions[k]["profile"]["role"]
                                           if definitions[k]["group"] == "role_resources" else None))}
             for k, rows in sorted(groups.items())]
 
@@ -254,13 +291,12 @@ def _fixed_pairs(training, held, train_families, held_families, cutoff, until, f
     return output
 
 
-def report(artifact, *, cutoff, until=None, freshness_seconds=FRESHNESS_SECONDS):
+def split(artifact, cutoff, until, freshness_seconds):
     require(number(cutoff), "invalid historical cutoff")
     if until is not None:
         require(number(until) and cutoff < until, "holdout end must follow the cutoff")
     require(type(freshness_seconds) is int and 0 < freshness_seconds <= FRESHNESS_SECONDS,
             "freshness must be within 30 days")
-    policy = Policy()
     visible = [r for r in artifact["rows"] if r["finished_at"] is not None and r["available_at"] < cutoff]
     training = [r for r in visible if r["finished_at"] >= cutoff - freshness_seconds]
     later_visible = [r for r in artifact["rows"] if r["available_at"] < until] if until is not None else visible
@@ -268,6 +304,12 @@ def report(artifact, *, cutoff, until=None, freshness_seconds=FRESHNESS_SECONDS)
     seen = {held_families[r["id"]] for r in later_visible if r["started_at"] < cutoff}
     proposed = [r for r in later_visible if r["started_at"] >= cutoff and r["finished_at"] is not None]
     held = [r for r in proposed if held_families[r["id"]] not in seen and r["provenance"] == "controlled"]
+    return visible, training, proposed, held, train_families, held_families
+
+
+def report(artifact, *, cutoff, until=None, freshness_seconds=FRESHNESS_SECONDS):
+    policy = Policy()
+    visible, training, proposed, held, train_families, held_families = split(artifact, cutoff, until, freshness_seconds)
     comparisons = _fixed_pairs(training, held, train_families, held_families, cutoff, until, freshness_seconds, policy)
     return {"kind": KIND, "evidence_sha256": artifact["sha256"], "cutoff": cutoff, "holdout_end": until,
             "freshness_seconds": freshness_seconds, "policy": asdict(policy), "training_rows": len(training),

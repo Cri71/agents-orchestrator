@@ -215,9 +215,11 @@ def build_parser() -> argparse.ArgumentParser:
     model_commands = models.add_subparsers(dest="models_cmd", required=True)
     from .evidence_cli import options as evidence_options
     from .evidence_db_cli import options as evidence_db_options
+    from .materialised_cli import options as performance_options
 
     evidence_options(model_commands.add_parser("archive", help="collect and reconcile portable evidence"))
     evidence_db_options(model_commands.add_parser("evidence-db", help="inspect and import persistent evidence offline"))
+    performance_options(model_commands.add_parser("performance", help="materialise and review performance offline"))
     listing = model_commands.add_parser("list", help="list registry models (does not enable them)")
     listing.add_argument("--registry", type=Path, help="registry JSON (default: active or bundled snapshot)")
     listing.add_argument("--json", action="store_true", help="print the complete snapshot as JSON")
@@ -480,6 +482,10 @@ def cmd_models(args: argparse.Namespace) -> int:
         return run(args)
     if args.models_cmd == "evidence-db":
         from .evidence_db_cli import run
+
+        return run(args)
+    if args.models_cmd == "performance":
+        from .materialised_cli import run
 
         return run(args)
     if args.models_cmd == "requested-profile":
