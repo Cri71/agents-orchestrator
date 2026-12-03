@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter_ns
@@ -77,7 +78,7 @@ def _may_qualify(candidate):
 
 def checked_advice(record):
     advice = record.get("performance_shadow")
-    if advice is not None:
+    if "performance_shadow" in record or "performance_shadow_sha256" in record:
         require(isinstance(advice, dict) and advice.get("version") == VERSION
                 and _digest(advice) == record.get("performance_shadow_sha256")
                 and advice.get("baseline_sha256") == _baseline_binding(record)
@@ -88,7 +89,7 @@ def checked_advice(record):
 
 class PerformanceShadow:
     def __init__(self, selection, run_uid):
-        self.selection = selection
+        self.selection = replace(selection, bindings=dict(selection.bindings))
         self.run_uid = run_uid
         self.lookup = None
         self.invocation = None
@@ -97,7 +98,7 @@ class PerformanceShadow:
         try:
             review = materialised.read(selection.review, limit=64 * 1024)
             lookup = materialised.MaterialisedLookup(selection.snapshot, selection.snapshot_sha256,
-                                                    selection.bindings, review=review,
+                                                    self.selection.bindings, review=review,
                                                     trusted_review=selection.review_sha256, descriptive=True)
             self.details = lookup.comparison_details()
             self.lookup = lookup
@@ -122,7 +123,7 @@ class PerformanceShadow:
         except (RoutingUnavailable, OSError, ValueError):
             self.invocation = None
 
-    def _qualified(self, cfg, snapshot, record, requirements):
+    def _qualified(self, cfg, snapshot, record, requirements, timings):
         context = record["context"]
         if (self.invocation is None or self.invocation.account.mode != self.selection.authentication
                 or context.get("read_only") or context["workspace"] != "shared"
@@ -135,7 +136,17 @@ class PerformanceShadow:
                 or {p["cli_version"] for p in profiles} != {context["cli_versions"].get("codex")}
                 or self.invocation.version != context["cli_versions"].get("codex")):
             return [], "incompatible_candidate_scope"
-        if self.invocation.context_changes(cfg):
+        start = perf_counter_ns()
+        try:
+            codex_rules.project_check(cfg.cwd)
+        except RoutingUnavailable as exc:
+            return [], str(exc)
+        finally:
+            timings["receipt_us"] += _elapsed(start)
+        start = perf_counter_ns()
+        changes = self.invocation.context_changes(cfg)
+        timings["receipt_us"] += _elapsed(start)
+        if changes:
             return [], "incompatible_invocation_context"
         # Only the reviewed pair can be qualified. Other admitted profiles must
         # still participate in the ranker, so the adapter can reject a larger pool.
@@ -145,11 +156,18 @@ class PerformanceShadow:
             if profile not in expected or not _may_qualify(candidate):
                 continue
             now = context["evaluated_at"]
+            start = perf_counter_ns()
             check = attestations.shared_compatibility(cfg, snapshot, profile, self.invocation, now)
+            timings["receipt_us"] += _elapsed(start)
             if check["status"] != "attestation_request_verified":
                 return [], check["status"]
-            environment = attestations._shared_environment(snapshot, profile, self.invocation, now, check["receipt"])
+            start = perf_counter_ns()
+            environment = attestations._shared_environment(
+                snapshot, profile, self.invocation, now, check["receipt"],
+                reason="codex_request_verified_for_shadow_comparison",
+            )
             result = evaluate_eligibility(profile, requirements, snapshot, environment)
+            timings["eligibility_us"] += _elapsed(start)
             if result.status == "eligible":
                 qualified.append({"profile": candidate["profile"], "constraint_evaluation": asdict(result)})
         return qualified, "qualified" if len(qualified) == 2 else "incomplete_admission"
@@ -199,7 +217,11 @@ class PerformanceShadow:
             ranking_us += _elapsed(start)
             if dimensions:
                 ranking = asdict(measured)
-                recommendation = asdict(measured.recommended) if measured.recommended else None
+                if measured.reason in dimensions and measured.recommended is not None:
+                    recommendation = asdict(measured.recommended)
+                else:
+                    projection = replace(projection, status=("measured_tie" if measured.reason == "canonical_identity"
+                                                             else "existing_criterion_decided"))
             elif projection.status == "ready":
                 projection = replace(projection, status="no_missing_comparable_dimension")
         return {"status": projection.status, "recommendation": recommendation, "ranking": ranking,
@@ -215,10 +237,11 @@ class PerformanceShadow:
         cold_ranking = cold.get("experimental", {})
         status = self._applicability(snapshot, record)
         qualified = []
+        timings = {"receipt_us": 0.0, "eligibility_us": 0.0}
         if status == "applicable":
-            qualified, status = self._qualified(cfg, snapshot, record, requirements)
-        result = self.measure(record, facts, qualified, status)
-        evidence = self.details if self.lookup is not None else {
+            qualified, status = self._qualified(cfg, snapshot, record, requirements, timings)
+        result = {**self.measure(record, facts, qualified, status), **timings}
+        evidence = deepcopy(self.details) if self.lookup is not None else {
             "snapshot_sha256": self.selection.snapshot_sha256, "review_sha256": self.selection.review_sha256,
         }
         # Detached data only. The Store joins the saved advice to the actual attempt.
@@ -229,7 +252,7 @@ class PerformanceShadow:
             "cold_start": {"recommendation": cold_ranking.get("recommended"), "reason": cold_ranking.get("reason"),
                            "preference_reason": cold.get("preference_reason")},
             "features": cold.get("features"), "evidence": evidence, "qualified_candidates": qualified,
-            "runtime_bindings": self.selection.bindings, "authentication": self.selection.authentication,
+            "runtime_bindings": dict(self.selection.bindings), "authentication": self.selection.authentication,
             "qualification_status": status, "result": result,
             "disagrees_with_baseline": (result["recommendation"] != record["recommendation"]
                                         if result["recommendation"] is not None else None),

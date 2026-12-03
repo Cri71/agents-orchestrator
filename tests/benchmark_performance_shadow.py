@@ -11,13 +11,13 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from pytest import MonkeyPatch
 from test_cold_start import BASE, HIGH, LOW, QUOTE, TASK
 from test_materialised import document, freeze, generate, synthetic_ready
-from test_performance_shadow import context, invocation, receipt
+from test_performance_shadow import context, signed_invocation
 from test_requested_profile import observation
 
-from orch import attestations, materialised
-from orch.config import Config
+from orch import materialised
 from orch.eligibility import Requirement
 from orch.performance_shadow import PerformanceShadow, Selection
 from orch.profiles import AgentProfile
@@ -33,11 +33,12 @@ def elapsed(start):
     return (perf_counter_ns() - start) / 1000
 
 
-def run(size, samples, directory):
+def run(size, samples, directory, patch):
     rows, bindings, _, snapshot = synthetic_ready()
     for row in rows:
-        row["scope"]["workspace"] = "shared"
-        row["attempts"][0]["cli_version"] = "9.8.7"
+        row["scope"].update(workspace="shared", auth="api-key")
+        row["attempts"][0]["cli_version"] = "0.172.0"
+        row["attempts"][0]["wall_ms"] += 50 if row["strategy"] == "B" else 0
     frozen = freeze(*(document(row) for row in rows), *(
         document(observation(f"synthetic-{i}", reg=f"other-{i % 16}")) for i in range(size - len(rows))))
     doc = generate(frozen)
@@ -48,16 +49,17 @@ def run(size, samples, directory):
     review_path = directory / "synthetic-review.json"
     materialised.publish(path, doc)
     materialised.publish(review_path, review)
-    selection = Selection(path, doc["sha256"], review_path, review["sha256"], "subscription", "balanced", bindings)
+    selection = Selection(path, doc["sha256"], review_path, review["sha256"], "api-key", "balanced", bindings)
     del rows, frozen, doc
     load = []
     for _ in range(3):
         observer = PerformanceShadow(selection, "synthetic-benchmark")
         assert observer.status == "reviewed"
         load.append(observer.load_us)
-    observer.invocation = invocation()
-    attestations.shared_compatibility = receipt
-    cfg = Config(router="shadow", performance_shadow=selection)
+    cfg, capability, _ = signed_invocation(directory / "signed-fixture", patch, snapshot)
+    cfg = replace(cfg, router="shadow", performance_shadow=selection)
+    observer.bind(cfg, capability)
+    assert observer.invocation is not None
     on, off = ShadowRouter(snapshot, cfg), ShadowRouter(snapshot, replace(cfg, performance_shadow=None))
     on.performance = observer
     requirements = replace(BASE, workspace=Requirement("shared", "verified_environment"))
@@ -68,9 +70,10 @@ def run(size, samples, directory):
             candidates = [LOW, HIGH, *(AgentProfile("codex", f"synthetic-{i}") for i in range(count - 2))]
             series = {k: [] for k in ("disabled_decision", "enabled_decision", "baseline_ranking", "lookup",
                                       "lookup_per_profile", "advisory_ranking", "encoding", "persistence",
-                                      "incremental_decision")}
+                                      "incremental_decision", "receipt", "eligibility",
+                                      "disabled_persistence", "incremental_with_persistence")}
             for _ in range(samples):
-                args = (candidates, TASK, None, context())
+                args = (candidates, TASK, None, {**context(), "cli_versions": {"codex": "0.172.0"}})
                 kwargs = {"requirements": requirements, "estimates": QUOTE}
                 start = perf_counter_ns()
                 baseline = off.observe(*args, **kwargs)
@@ -87,10 +90,20 @@ def run(size, samples, directory):
                 start = perf_counter_ns()
                 payload = encode(decision)
                 series["encoding"].append(elapsed(start))
+                baseline_payload = encode(baseline)
+                start = perf_counter_ns()
+                store.start_attempt(run_id, None, "worker", "baseline", "codex", LOW.model, LOW.effort,
+                                    LOW.spec, decision_json=baseline_payload)
+                base_write = elapsed(start)
                 start = perf_counter_ns()
                 store.start_attempt(run_id, None, "worker", "slot", "codex", LOW.model, LOW.effort,
                                     LOW.spec, decision_json=payload)
-                series["persistence"].append(elapsed(start))
+                write = elapsed(start)
+                series["disabled_persistence"].append(base_write)
+                series["persistence"].append(write)
+                series["incremental_with_persistence"].append(enabled + write - disabled - base_write)
+                series["receipt"].append(advice["result"]["receipt_us"])
+                series["eligibility"].append(advice["result"]["eligibility_us"])
                 lookup = advice["result"]["lookup_us"]
                 series["lookup"].append(lookup)
                 series["lookup_per_profile"].append(lookup / 2)
@@ -109,5 +122,5 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
-    with TemporaryDirectory(dir=args.directory, prefix="synthetic-shadow-") as work:
-        print(json.dumps(run(args.observations, args.samples, Path(work)), sort_keys=True))
+    with TemporaryDirectory(dir=args.directory, prefix="synthetic-shadow-") as work, MonkeyPatch.context() as patch:
+        print(json.dumps(run(args.observations, args.samples, Path(work), patch), sort_keys=True))

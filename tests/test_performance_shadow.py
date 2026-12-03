@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import closing
 from copy import deepcopy
@@ -9,6 +10,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
+from test_codex_attestation import setup as codex_setup
 from test_cold_start import BASE, CONTEXT, HIGH, LOW, QUOTE, TASK
 from test_evidence_collection import make_archive
 from test_materialised import END, document, freeze, generate, synthetic_ready
@@ -36,13 +38,14 @@ from orch.store import Store
 NOW = END + 10
 
 
-def fixture(tmp_path, *, winner=LOW, category="fix", n=24, version="9.8.7", verdict="approve"):
+def fixture(tmp_path, *, winner=LOW, category="fix", n=24, version="9.8.7", verdict="approve",
+            authentication="subscription"):
     rows, bindings, _, snapshot = synthetic_ready(n)
     for row in rows:
-        row["scope"]["workspace"] = "shared"
+        row["scope"].update(workspace="shared", auth=authentication)
         row["task"]["type"] = category
         row["attempts"][0].update(cli_version=version,
-                                  wall_ms=20 if row["attempts"][0]["requested"]["effort"] == winner.effort else 100)
+                                  wall_ms=20 if winner is None or row["attempts"][0]["requested"]["effort"] == winner.effort else 100)
     doc = generate(freeze(*(document(row) for row in rows)))
     item, = doc["readiness"]["profile_report"]["comparisons"]
     selected = materialised.review_binding(doc, item["comparison_sha256"], verdict)
@@ -51,7 +54,7 @@ def fixture(tmp_path, *, winner=LOW, category="fix", n=24, version="9.8.7", verd
     materialised.publish(snapshot_path, doc)
     materialised.publish(review_path, selected)
     selection = Selection(snapshot_path, doc["sha256"], review_path, selected["sha256"],
-                          "subscription", "balanced", bindings)
+                          authentication, "balanced", bindings)
     manifest = tmp_path / "selection.json"
     materialised.publish(manifest, {"kind": performance_shadow.SELECTION, **asdict(selection),
                                     "snapshot": snapshot_path.name, "review": review_path.name})
@@ -169,17 +172,21 @@ def test_tampering_replacement_and_advisory_exception(tmp_path, cfg, monkeypatch
     with pytest.raises(ValueError, match="decision binding"):
         checked_advice(altered)
 
-    def corrupt_then_fail(cfg, snapshot, record, *args):
+    def corrupt_then_fail(cfg, snapshot, record, task, *args):
         record["candidates"].clear()
+        cfg.model = "synthetic-overwrite"
+        task.type = "docs"
         raise RuntimeError("simulated failure")
 
     monkeypatch.setattr(router.performance, "observe", corrupt_then_fail)
     result = route(router)
     assert checked_advice(result)["result"]["status"] == "observer_error"
     assert result["candidates"] == decision["candidates"]
+    assert router.performance_cfg.model is None and TASK.type == "fix"
 
 
-async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatch, capsys):
+@pytest.mark.parametrize("failure", [None, "lookup", "write"])
+async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatch, capsys, failure):
     snapshot, selection, manifest = fixture(tmp_path)
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(snapshot.payload)
@@ -190,6 +197,20 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
     monkeypatch.setattr(attestations, "compatibility", lambda *args, **kw: {"status": "synthetic_unknown"})
     monkeypatch.setattr(attestations, "shared_compatibility", receipt)
     monkeypatch.setattr(PerformanceShadow, "bind", lambda self, *args: setattr(self, "invocation", invocation()))
+    if failure == "write":
+        insert = Store._insert_routing_decision
+
+        def reject_advice(self, run_id, task_id, role, payload, created):
+            if "performance_shadow" in json.loads(payload):
+                raise sqlite3.OperationalError("synthetic advice persistence failure")
+            return insert(self, run_id, task_id, role, payload, created)
+
+        monkeypatch.setattr(Store, "_insert_routing_decision", reject_advice)
+    if failure == "lookup":
+        def fail_lookup(*args, **kwargs):
+            raise RuntimeError("synthetic index failure")
+
+        monkeypatch.setattr(materialised.MaterialisedLookup, "lookup", fail_lookup)
 
     async def cli_versions(self):
         return {"codex": "9.8.7", "claude": "9.8.7"}
@@ -245,14 +266,19 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                              [(t["key"], t["status"], t["output"], t["attempts"]) for t in store.tasks(run)]))
             decisions = [store.routing_decision(a["routing_decision_id"]) for a in attempts]
             workers = [d for d in decisions if d["role"] == "worker"]
-            assert all(("performance_shadow" in d) == (enabled and d["role"] == "worker") for d in decisions)
+            assert all(("performance_shadow" in d) == (enabled and d["role"] == "worker" and failure != "write") for d in decisions)
             with Archive(archive_path) as archive, closing(Store(target, read_only=True)) as evidence:
                 observation, = observations(archive)
                 assert list(pairs(evidence.conn)) == [(observation, None)]
                 assert labels(evidence.conn, observation["id"]) == []
                 assert "performance_shadow" not in json.dumps(observation)
                 outcomes[-1] += (observation["record"],)
-            if enabled:
+            if enabled and failure == "write":
+                assert any("recorded baseline decision" in line for line in sup.logs)
+                assert all(d["actual"]["attempt_id"] for d in decisions)
+            elif enabled and failure == "lookup":
+                assert all(checked_advice(d)["result"]["recommendation"] is None for d in workers)
+            elif enabled:
                 advice = [checked_advice(d) for d in workers]
                 assert all(a["result"]["recommendation"] == asdict(LOW) for a in advice)
                 assert any(d["actual"]["effort"] == HIGH.effort for d in workers)
@@ -263,6 +289,21 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                 assert main([*command, "--selection", str(manifest), "--registry", str(registry_path)]) == 0
                 result = json.loads(capsys.readouterr().out)
                 assert result["counterfactual"]["recommendation"] == asdict(LOW)
+                hints = tmp_path / "conflicting-hints.json"
+                hints.write_text('{"difficulty":"hard"}')
+                assert main([*command, "--selection", str(manifest), "--registry", str(registry_path),
+                             "--hints", str(hints)]) == 0
+                conflicting = json.loads(capsys.readouterr().out)
+                assert conflicting["features"]["difficulty"] == result["features"]["difficulty"]
+                assert conflicting["counterfactual"]["recommendation"] is None
+                drift = snapshot.as_dict()
+                drift["generated_at"] = "2026-11-17T15:22:00Z"
+                other_registry = tmp_path / "changed-registry.json"
+                other_registry.write_text(performance_shadow.registry.parse(drift).payload)
+                assert main([*command, "--selection", str(manifest), "--registry", str(other_registry)]) == 2
+                capsys.readouterr()
+                assert main(command) == 0
+                assert json.loads(capsys.readouterr().out)["decision"] == result["decision"]
     assert traces[0] == traces[1]
     assert outcomes[0] == outcomes[1]
 
@@ -309,3 +350,55 @@ def test_concurrent_lookups_reuse_validated_snapshot(tmp_path, cfg, monkeypatch)
     with ThreadPoolExecutor(4) as executor:
         outcomes = list(executor.map(lambda _: checked_advice(route(router))["result"]["recommendation"], range(20)))
     assert outcomes == [asdict(HIGH)] * 20
+
+
+def signed_invocation(tmp_path, patch, snapshot):
+    """Create scoped, signed synthetic receipts without running any verification command."""
+    tmp_path.mkdir()
+    cfg, _, binary, receipt_dir = codex_setup.__wrapped__(tmp_path, patch)
+    capability = codex_capability.inspect(cfg)  # fake CLI --version and --help only
+    assert capability.reason == "supported"
+    invocation = performance_shadow.codex_rules.Invocation(
+        capability, performance_shadow.codex_account.resolve(cfg, capability, "api-key"),
+    )
+    patch.setattr(attestations, "time", SimpleNamespace(time=lambda: NOW - 1, monotonic=time.monotonic))
+    with attestations._storage(cfg, create=True) as (directory, fd, seal):
+        for profile in (LOW, HIGH):
+            binding = attestations._shared_binding(cfg, profile, invocation,
+                                                   attestations._projection(snapshot, profile), seal)
+            attestations._publish(directory, fd, seal, attestations._shared_name(profile, "api-key"), binding,
+                                  snapshot, None, NOW - 1, {"fixture": "synthetic; no verification call"})
+    assert not binary.with_suffix(".called").exists()
+    return cfg, capability, receipt_dir
+
+
+def test_signed_receipts_recheck_project_scope_and_revocation(tmp_path, monkeypatch):
+    snapshot, selection, _ = fixture(tmp_path, version="0.172.0", authentication="api-key")
+    cfg, capability, receipt_dir = signed_invocation(tmp_path / "signed-fixture", monkeypatch, snapshot)
+    router = ShadowRouter(snapshot, replace(cfg, router="shadow", performance_shadow=selection))
+    router.performance = PerformanceShadow(selection, "synthetic-signed-receipt-test")
+    router.performance.bind(router.performance_cfg, capability)
+    ctx = {**context(), "cli_versions": {"codex": "0.172.0"}}
+    assert checked_advice(route(router, ctx))["result"]["status"] == "ready"
+    config = cfg.cwd / ".codex"
+    config.mkdir()
+    assert checked_advice(route(router, ctx))["result"]["status"] == "codex_project_configuration_unverified"
+    config.rmdir()
+    (receipt_dir / "codex-v2" / attestations._shared_name(LOW, "api-key")).unlink()
+    assert checked_advice(route(router, ctx))["result"]["status"] == "attestation_missing"
+
+
+def test_tied_measurements_and_detached_telemetry(tmp_path, cfg, monkeypatch):
+    snapshot, selection, _ = fixture(tmp_path, winner=None)
+    router = configured(cfg, snapshot, selection, monkeypatch)
+    record = route(router)
+    advice = checked_advice(record)
+    assert advice["result"]["status"] == "measured_tie"
+    assert advice["result"]["ranking"]["reason"] == "canonical_identity"
+    assert advice["result"]["recommendation"] is None
+    advice["evidence"]["matched"]["ready_for_offline_projection"] = False
+    advice["runtime_bindings"].clear()
+    assert checked_advice(route(router))["result"]["status"] == "measured_tie"
+    del record["performance_shadow"]
+    with pytest.raises(ValueError, match="decision binding"):
+        checked_advice(record)

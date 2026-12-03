@@ -420,7 +420,8 @@ def shared_evidence(cfg, snapshot, profile, invocation, now):
             codex_rules.quote(snapshot, cfg, profile))
 
 
-def _shared_environment(snapshot, profile, invocation, now, receipt):
+def _shared_environment(snapshot, profile, invocation, now, receipt, *,
+                        reason="codex_request_verified_operator_authorized"):
     from .eligibility import Environment, LocalEvidence, LocalScope
 
     local = LocalScope("codex", receipt["binding_digest"], invocation.version, "edit-sandbox", "shared")
@@ -432,4 +433,4 @@ def _shared_environment(snapshot, profile, invocation, now, receipt):
                              efforts=(profile.effort,))
     return Environment(now, scope=local, cli_version=invocation.version,
                        permission=local.permission, workspace=local.workspace, evidence=(evidence,),
-                       invocation_check=("supported", "codex_request_verified_operator_authorized"))
+                       invocation_check=("supported", reason))

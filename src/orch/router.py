@@ -275,8 +275,8 @@ class ShadowRouter:
 
             start = time.perf_counter_ns()
             try:
-                advice = self.performance.observe(self.performance_cfg, self.snapshot, deepcopy(record), task,
-                                                  ranking, requirements)
+                advice = self.performance.observe(deepcopy(self.performance_cfg), self.snapshot, deepcopy(record),
+                                                  deepcopy(task), ranking, requirements)
                 encoding = time.perf_counter_ns()
                 encode(advice)
                 advice["encoding_us"] = (time.perf_counter_ns() - encoding) / 1000

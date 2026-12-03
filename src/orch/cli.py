@@ -979,7 +979,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         store = Store(args.db or default_db_path(), read_only=True)
         try:
             decision = store.routing_decision(args.decision_id)
-            if decision and "performance_shadow" in decision:
+            if decision and ("performance_shadow" in decision or "performance_shadow_sha256" in decision):
                 from .performance_shadow import checked_advice
 
                 checked_advice(decision)

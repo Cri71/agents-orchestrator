@@ -1063,6 +1063,20 @@ class Supervisor:
                 try:
                     attempt_id = self.store.start_attempt(*args, decision_json=decision, **extra)
                 except sqlite3.Error as exc:
+                    if self._shadow.performance is not None:
+                        from .router import encode
+
+                        baseline = json.loads(decision)
+                        if baseline.pop("performance_shadow", None) is not None:
+                            baseline.pop("performance_shadow_sha256", None)
+                            try:
+                                attempt_id = self.store.start_attempt(*args, decision_json=encode(baseline), **extra)
+                            except sqlite3.Error:
+                                pass
+                            else:
+                                self.log("performance Shadow write failed; recorded baseline decision")
+                                slot.attempt_id = attempt_id
+                                return attempt_id
                     self.log(f"shadow decision write failed ({type(exc).__name__}); recording attempt alone")
                 else:
                     slot.attempt_id = attempt_id
