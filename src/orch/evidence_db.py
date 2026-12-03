@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import evidence_collection as collection
+from . import registry
 from . import requested_evidence as requested
 from .calibration import canonical, digest
 from .evidence_archive import Archive
@@ -25,6 +26,11 @@ from .store import (
 
 FILTERS = ("id", "source", "local_run_id", "provenance", "backend", "model", "effort", "task_category",
            "topology", "outcome")
+
+VALIDATED_RECORDS_SQL = """SELECT o.*, a.payload_json AS label_json, a.sha256 AS label_sha256,
+        a.verdict, a.available_at AS label_available_at
+        FROM evidence_observations o LEFT JOIN evidence_acceptance a ON a.observation_id=o.id
+        ORDER BY o.id, a.available_at, a.sha256"""
 
 
 class ImportProblem(ValueError):
@@ -101,13 +107,15 @@ def _validate_projection(row, doc):
 
 
 def _load_observation(row):
-    doc = collection.validate(json.loads(row["payload_json"]))
+    doc = collection.validate(json.loads(row["payload_json"], object_pairs_hook=registry._object,
+                                         parse_constant=registry._constant))
     _validate_projection(row, doc)
     return doc
 
 
 def _load_label(row, doc):
-    label = collection.validate_label(doc, json.loads(row["payload_json"]))
+    label = collection.validate_label(doc, json.loads(row["payload_json"], object_pairs_hook=registry._object,
+                                         parse_constant=registry._constant))
     if (label["sha256"], label["result"]["verdict"], label["result"]["available_at"]) != (
             row["sha256"], row["verdict"], row["available_at"]):
         raise ValueError("stored acceptance identity mismatch")
@@ -371,29 +379,34 @@ def _labels(conn, doc):
 
 def pairs(conn, *, as_of=None):
     """Revalidate payloads before using them as report inputs."""
+    for doc, evaluations in validated_records(conn):
+        yield doc, preferred_label(evaluations, as_of)
+
+
+def preferred_label(evaluations, as_of=None):
+    visible = (label for label in evaluations if as_of is None or label["result"]["available_at"] < as_of)
+    return min(visible, key=lambda label: (label["provenance"] == "manual_operator",
+                                          label["result"]["available_at"], label["sha256"]), default=None)
+
+
+def validated_records(conn):
+    """Read observations and all compatible evaluations from the caller's read transaction."""
     require_schema(conn)
-    rows = conn.execute("""SELECT o.*, a.payload_json AS label_json, a.sha256 AS label_sha256,
-        a.verdict, a.available_at AS label_available_at
-        FROM evidence_observations o LEFT JOIN evidence_acceptance a ON a.observation_id=o.id
-        ORDER BY o.id, a.available_at, a.sha256""")
+    rows = conn.execute(VALIDATED_RECORDS_SQL)
     for _, group in groupby(rows, lambda r: r["id"]):
         first = next(group)
         doc = _load_observation(first)
-        best, evaluations = None, {}
+        evaluations, by_provenance = [], {}
         for row in chain((first,), group):
             if row["label_json"] is None:
                 continue
             label = _load_label({"payload_json": row["label_json"], "sha256": row["label_sha256"],
                                  "verdict": row["verdict"], "available_at": row["label_available_at"]}, doc)
-            for previous in evaluations.values():
+            for previous in by_provenance.values():
                 requested.require(_compatible_label(previous, label), "stored acceptance evaluations conflict")
-            evaluations.setdefault(label["provenance"], label)
-            if as_of is not None and label["result"]["available_at"] >= as_of:
-                continue
-            if best is None or best["provenance"] == "manual_operator" and (
-                    label["provenance"] == "independent_attestation"):
-                best = label
-        yield doc, best
+            by_provenance.setdefault(label["provenance"], label)
+            evaluations.append(label)
+        yield doc, evaluations
 
 
 def parity(conn, archive, *, cutoff, until):
