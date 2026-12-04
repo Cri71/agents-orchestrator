@@ -305,19 +305,8 @@ def _preferred(snapshot, baseline, assessment, task, policy, requirements):
     return next(r.profile for r in baseline.ordered if r.profile.effort == effort), "operator_effort_preference"
 
 
-def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = None, lookup: EvidenceLookup | None = None,
-           reviewed_digest: str | None = None, scope_bindings: dict | None = None):
-    baseline = baseline if baseline is not None else replay_ranking(record["candidates"], record["policy"])
-    assessment = assess(task)
-    requirements = record["context"].get("requirements", {})
-    projection = HistoricalProjection("not_supplied")
-    if lookup is not None:
-        from .cold_start_evidence import project
-
-        if snapshot is None or snapshot.content_hash != baseline.registry_hash:
-            projection = HistoricalProjection("incompatible_registry")
-        else:
-            projection = project(lookup, reviewed_digest, scope_bindings, record, task, baseline)
+def rank_projection(record, baseline, projection):
+    """Supplement only missing comparable metrics, after hard admission."""
     evidence = dict(projection.evidence) if projection.status == "ready" else {}
     candidates, measured = record["candidates"], baseline
     # A supplemental metric must not displace an already comparable performance criterion.
@@ -338,6 +327,23 @@ def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = N
         candidates = enriched
         measured = replay_ranking(candidates, record["policy"])
     projected_dimensions = tuple(dim for dim in measured.compared_dimensions if dim in missing)
+    return projection, candidates, measured, projected_dimensions
+
+
+def advise(record, snapshot, policy, task, *, baseline: RankingResult | None = None, lookup: EvidenceLookup | None = None,
+           reviewed_digest: str | None = None, scope_bindings: dict | None = None):
+    baseline = baseline if baseline is not None else replay_ranking(record["candidates"], record["policy"])
+    assessment = assess(task)
+    requirements = record["context"].get("requirements", {})
+    projection = HistoricalProjection("not_supplied")
+    if lookup is not None:
+        from .cold_start_evidence import project
+
+        if snapshot is None or snapshot.content_hash != baseline.registry_hash:
+            projection = HistoricalProjection("incompatible_registry")
+        else:
+            projection = project(lookup, reviewed_digest, scope_bindings, record, task, baseline)
+    projection, candidates, measured, projected_dimensions = rank_projection(record, baseline, projection)
     preferred, reason = _preferred(snapshot, measured, assessment, task, policy, requirements)
     experimental = (replay_ranking(candidates, record["policy"], cold_start_preferred=preferred)
                     if preferred is not None else measured)

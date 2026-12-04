@@ -150,7 +150,7 @@ class Supervisor:
         self.started = time.time()
         cfg_dict = {k: v for k, v in asdict(self.cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
-                                 "cold_start", "topology_advice", "topology_explicit", "agents_explicit",
+                                 "cold_start", "performance_shadow", "topology_advice", "topology_explicit", "agents_explicit",
                                  "evidence_archive", "evidence_db")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
@@ -207,6 +207,9 @@ class Supervisor:
                 from .codex_capability import inspect
 
                 self._shadow_codex = await asyncio.to_thread(inspect, self.cfg)
+            if (self.cfg.router == "shadow" and not self.cfg.adaptive_shadow
+                    and self.cfg.performance_shadow is not None and self._shadow is not None):
+                self._prepare_performance_shadow(cfg_dict)
             self._shadow_cli_versions = cli_versions
             self.store.update_run(self.run_id, cli_versions=json.dumps(cli_versions))
             if workspace == "worktree":
@@ -373,6 +376,21 @@ class Supervisor:
             if self.cfg.router == "rules":
                 raise
             self.log(f"shadow policy unavailable ({type(exc).__name__}); continuing")
+
+    def _prepare_performance_shadow(self, config):
+        from uuid import uuid4
+
+        from .performance_shadow import PerformanceShadow
+
+        try:
+            uid = config.get("_evidence_collection", {}).get("uid") or uuid4().hex
+            observer = PerformanceShadow(self.cfg.performance_shadow, uid)
+            observer.bind(self.cfg, self._shadow_codex)
+            self._shadow.performance = observer
+            self.log(f"performance Shadow {observer.status}")
+        except Exception as exc:  # noqa: BLE001
+            # The optional observer cannot stop a run.
+            self.log(f"performance Shadow unavailable ({type(exc).__name__}); continuing")
 
     def _prepare_adaptive_shadow(self, workspace: str) -> None:
         from .adaptive import run_policy
@@ -1045,6 +1063,20 @@ class Supervisor:
                 try:
                     attempt_id = self.store.start_attempt(*args, decision_json=decision, **extra)
                 except sqlite3.Error as exc:
+                    if self._shadow.performance is not None:
+                        from .router import encode
+
+                        baseline = json.loads(decision)
+                        if baseline.pop("performance_shadow", None) is not None:
+                            baseline.pop("performance_shadow_sha256", None)
+                            try:
+                                attempt_id = self.store.start_attempt(*args, decision_json=encode(baseline), **extra)
+                            except sqlite3.Error:
+                                pass
+                            else:
+                                self.log("performance Shadow write failed; recorded baseline decision")
+                                slot.attempt_id = attempt_id
+                                return attempt_id
                     self.log(f"shadow decision write failed ({type(exc).__name__}); recording attempt alone")
                 else:
                     slot.attempt_id = attempt_id

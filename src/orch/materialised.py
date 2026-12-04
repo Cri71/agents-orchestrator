@@ -281,7 +281,7 @@ def review_binding(document, comparison, verdict):
 class MaterialisedLookup(IndexedEvidenceLookup):
     """Validate and index once. Look up only the explicitly reviewed comparison."""
 
-    def __init__(self, path, expected, bindings, *, review=None, trusted_review=None):
+    def __init__(self, path, expected, bindings, *, review=None, trusted_review=None, descriptive=False):
         review = deepcopy(review)
         doc, data = _validated(read(path), expected)
         self.reference = doc["sha256"]
@@ -302,6 +302,36 @@ class MaterialisedLookup(IndexedEvidenceLookup):
             self._projection.comparisons = {self._comparison: self._projection.comparisons[self._comparison]}
             self._projection.expiration = {self._comparison: self._projection.expiration.get(self._comparison, 0)}
         self._as_of = doc["input"]["as_of"]
+
+        self._metadata = {
+            "snapshot_sha256": self.reference, "report_sha256": doc["report_sha256"],
+            "statistical_policy_sha256": doc["policy_sha256"], "review_sha256": self._review_digest,
+            "status": self._status, "evidence_cutoff": self._as_of, "training_cutoff": result["cutoff"],
+            "holdout_end": result["holdout_end"], "comparison": self._comparison,
+            "topology_performance": doc["topology"]["status"],
+        }
+        self._comparison_details = self._projection.comparisons.get(self._comparison)
+        self._descriptive = []
+        if descriptive and self._comparison_details:
+            profiles = self._comparison_details["profiles"]
+            for estimate in doc["estimates"].values():
+                key = estimate["key"]
+                if (key["provenance"] == "controlled" and key["group"] == "requested_profile"
+                        and key["strategy"] in ("A", "B") and key["profile"] in profiles
+                        and digest([key["scope"], key["task"], bindings["evaluator"]]) == self._comparison
+                        and all(row["evaluator"] == bindings["evaluator"] for row in data["rows"]
+                                if row["provenance"] == "controlled"
+                                and row["scope"] == key["scope"] and row["task"] == key["task"])):
+                    self._descriptive.append(estimate)
+
+    def comparison_details(self):
+        """Return detached telemetry, limited to the selected comparison."""
+        details = self._comparison_details
+        return deepcopy({
+            **self._metadata, "matched": details,
+            "expires_at": self._projection.expiration.get(self._comparison),
+            "descriptive_profile_cohorts": self._descriptive,
+        })
 
     @property
     def review_digest(self):

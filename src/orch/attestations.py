@@ -406,7 +406,7 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
 
 def shared_evidence(cfg, snapshot, profile, invocation, now):
     from .admission import CostEvidence
-    from .eligibility import Environment, LocalEvidence, LocalScope
+    from .eligibility import Environment
 
     if profile not in cfg.codex_request_profiles:
         check = {"status": "codex_request_verification_not_authorized"}
@@ -416,7 +416,14 @@ def shared_evidence(cfg, snapshot, profile, invocation, now):
     if reason != "attestation_request_verified":
         return (Environment(now, invocation_check=("unsupported", reason)),
                 CostEvidence(None, "estimate", reason))
-    receipt = check["receipt"]
+    return (_shared_environment(snapshot, profile, invocation, now, check["receipt"]),
+            codex_rules.quote(snapshot, cfg, profile))
+
+
+def _shared_environment(snapshot, profile, invocation, now, receipt, *,
+                        reason="codex_request_verified_operator_authorized"):
+    from .eligibility import Environment, LocalEvidence, LocalScope
+
     local = LocalScope("codex", receipt["binding_digest"], invocation.version, "edit-sandbox", "shared")
     model, = snapshot.records(profile.model)
     evidence = LocalEvidence((model["provider"], model["model_id"], model["version"]), local,
@@ -424,7 +431,6 @@ def shared_evidence(cfg, snapshot, profile, invocation, now):
                              backend_compatible=True,
                              capabilities=tuple((name, True) for name in TEXT),
                              efforts=(profile.effort,))
-    return (Environment(now, scope=local, cli_version=invocation.version,
-                        permission=local.permission, workspace=local.workspace, evidence=(evidence,),
-                        invocation_check=("supported", "codex_request_verified_operator_authorized")),
-            codex_rules.quote(snapshot, cfg, profile))
+    return Environment(now, scope=local, cli_version=invocation.version,
+                       permission=local.permission, workspace=local.workspace, evidence=(evidence,),
+                       invocation_check=("supported", reason))
