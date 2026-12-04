@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixture_environment import isolate_fixture_environment
 
 from orch.config import Config
 from orch.profiles import AgentProfile
@@ -14,7 +15,8 @@ CLAUDE = AgentProfile("claude")
 CODEX = AgentProfile("codex")
 
 
-def pytest_configure():
+def pytest_configure(config):
+    isolate_fixture_environment(config.add_cleanup)
     if sys.platform != "linux" or sys.version_info[:2] != (3, 10):
         return
     if not hasattr(os, "pidfd_open"):

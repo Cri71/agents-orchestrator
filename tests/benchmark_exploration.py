@@ -1,12 +1,14 @@
 """Measure offline policy stages with frozen synthetic baseline decisions."""
 
 import argparse
+import atexit
 import json
 import math
 from collections import defaultdict
 from statistics import median
 from time import perf_counter_ns
 
+from fixture_environment import isolate_fixture_environment
 from test_exploration import SAFETY, UID, baseline, config
 
 from orch import exploration as policy
@@ -42,6 +44,7 @@ def measure(size, repetitions):
 
 
 if __name__ == "__main__":
+    isolate_fixture_environment(atexit.register)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repetitions", type=int, default=80)
     parser.add_argument("pools", nargs="*", type=int, default=[2, 10, 50, 100, 500])
