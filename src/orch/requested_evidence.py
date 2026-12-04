@@ -30,14 +30,15 @@ CONTEXT_CODES = {"account_or_workspace_binding", "credential_state", "executable
                  "workspace_scope", "sandbox_launcher", "registry_facts", "managed_configuration"}
 
 
-def read(path: Path) -> dict:
+def read(path: Path, *, parse_float=None) -> dict:
     limit = 32 * 1024 * 1024
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, "unsupported requested-profile input")
         raw = stream.read(limit + 1)
     require(len(raw) <= limit, "requested-profile input is too large")
-    value = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant)
+    value = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant,
+                       parse_float=parse_float)
     require(isinstance(value, dict), "expected a JSON object")
     return value
 

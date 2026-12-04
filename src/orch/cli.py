@@ -314,6 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
     routing_show = routing_commands.add_parser("show")
+    from .exploration_cli import options as exploration_options
+
+    exploration_options(routing_commands.add_parser("exploration", help="inspect offline exploration proposals"))
     performance = routing_commands.add_parser("performance", help="inspect saved performance Shadow advice")
     performance.add_argument("decision_id", type=int)
     performance.add_argument("--selection", type=Path, help="explicit alternate reviewed selection for counterfactual replay")
@@ -898,6 +901,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "exploration":
+        from .exploration_cli import run
+
+        return run(args)
     if args.routing_cmd == "performance":
         from .performance_shadow import inspect
 
