@@ -87,6 +87,35 @@ def evaluate(record, *, safety=SAFETY, settings=None):
     return policy.evaluate(record, settings or config(record), execution_uid=UID, task_safety=safety)
 
 
+@pytest.mark.parametrize("damage", ["contradictory", "malformed", "candidate_pin", "unknown_version"])
+def test_inconsistent_saved_eligibility_cannot_gain_probability(damage):
+    record = baseline(2)
+    alternative = next(c for c in record["candidates"] if c["profile"] != record["recommendation"])
+    spec = AgentProfile(**alternative["profile"]).spec
+    eligibility = alternative["constraint_evaluation"]
+    check = next(c for c in eligibility["constraints"] if c["name"] == "text_input")
+    if damage == "contradictory":
+        eligibility["constraints"] += ({**check, "status": "unsupported", "mandatory": False},)
+    elif damage == "malformed":
+        check["mandatory"] = None
+    elif damage == "candidate_pin":
+        eligibility["constraints"] += ({**check, "name": "pin"},)
+    else:
+        eligibility["policy_version"] = True
+    proposal = evaluate(record)
+    assert proposal["selection_mode"] == "exploration_suppressed"
+    assert proposal["distribution"]["probabilities"][spec] == "0"
+    assert proposal["proposal_propensity"] == "1"
+
+
+def test_conflicting_explicit_invocation_requirements_suppress_exploration():
+    record = baseline(2)
+    record["context"]["requirements"]["workspace"] = asdict(Requirement("worktree", "explicit", False))
+    proposal = evaluate(record)
+    assert proposal["pool"]["reason"] == "invocation_scope_incompatible"
+    assert proposal["proposal_propensity"] == "1"
+
+
 def test_disabled_and_zero():
     record = baseline()
     for cfg, mode, reason in ((policy.Config(), "disabled", "policy_disabled"),

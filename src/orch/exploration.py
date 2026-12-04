@@ -17,6 +17,7 @@ from .admission import (
     evaluate_budget_admission,
 )
 from .cold_start import TaskHints, apply_hints, replay_features, task_features
+from .eligibility import VERSION as ELIGIBILITY_VERSION
 from .execution_facts import identifier
 from .performance_shadow import checked_advice
 from .profiles import AgentProfile, parse_spec
@@ -174,6 +175,12 @@ def _validate_baseline(frozen):
 def _hard_exclusions(candidate, ranked, registry_hash, requirements, review, state, policy):
     eligibility, budget = candidate["constraint_evaluation"], candidate["budget_admission"]
     checks = eligibility["constraints"]
+    if (type(eligibility["policy_version"]) is not int
+            or eligibility["policy_version"] != ELIGIBILITY_VERSION
+            or not all(identifier(c["name"]) and identifier(c["reason"])
+                       and type(c["mandatory"]) is bool and c["status"] in ("supported", "unsupported", "unknown")
+                       for c in checks)):
+        return ["invalid_eligibility_checks"]
     reasons = {c["reason"] for c in checks if c["mandatory"] and c["status"] != "supported"}
     if candidate["eligibility"] != "eligible" or eligibility["status"] != "eligible":
         reasons.add("hard_eligibility_not_affirmative")
@@ -201,6 +208,10 @@ def _hard_exclusions(candidate, ranked, registry_hash, requirements, review, sta
         mandatory.add("effort")
     if mandatory - {c["name"] for c in checks if c["status"] == "supported"}:
         reasons.add("required_eligibility_check_missing")
+    if any(c["name"] in mandatory and c["status"] != "supported" for c in checks):
+        reasons.add("required_eligibility_not_affirmative")
+    if requirements.get("pin") is None and any(c["name"] == "pin" for c in checks):
+        reasons.add("inconsistent_profile_pin")
     reserves = budget["required_reserves"]
     if (review and reserves["review"] != "required"
             or reserves["review"] == "required"
@@ -253,7 +264,9 @@ def _task_suppression(identity, context, safety, risk, baseline):
         return "task_execution_restrictions_unverified"
     if ((context.get("workspace"), context.get("permission_profile"), context.get("read_only"))
             != ("shared", "edit-sandbox", False)
-            or context.get("tool_policy_hash") is not None):
+            or context.get("tool_policy_hash") is not None
+            or any(requirements.get(name) is not None and requirements[name]["value"] != context.get(field)
+                   for name, field in (("workspace", "workspace"), ("permission", "permission_profile")))):
         return "invocation_scope_incompatible"
     return _invocation_exclusions(baseline, context)
 
