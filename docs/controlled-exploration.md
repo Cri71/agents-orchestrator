@@ -95,6 +95,26 @@ During preliminary concurrent verification, a test process inherited `ORCH_EVIDE
 
 For fixture verification, start with a clean environment and disposable HOME, then allow only values required by the tests. Keep evidence publication and ingestion unset except in tests that explicitly supply disposable destinations. Place execution fixtures under the ordinary WSL temporary directory so their settings ancestry and isolation match production adapter requirements.
 
+## Simulation and regression verification
+
+The seeded simulation covered epsilon 0, 0.01, 0.05, 0.10 and 0.20 on pools of 2, 3, 5, 10, 50 and 100 candidates. It used 100,000 draws per positive-epsilon cell and 1,000 per zero-epsilon cell. All checks passed for baseline mass, alternative uniformity, zero-mass exclusions, canonical candidate order, and sampled propensity. The test uses a union-bounded Bernstein tolerance for individual frequencies and a separate conditional uniformity check across alternatives. At epsilon 0.10 with 100 candidates, the baseline was chosen 90,038 times and the 99 alternatives were chosen 74 to 132 times each.
+
+The benchmark used 80 timed repetitions after five warmups on Python 3.13 in WSL. Median / p90 are in milliseconds. Complete evaluation includes the freeze and record digest. Replay measures validation of the decoded record.
+
+| Candidates | Freeze | Filter | Probabilities | Sample | Record | JSON | Replay | Complete |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.238 / 0.275 | 0.149 / 0.193 | 0.017 / 0.022 | 0.007 / 0.010 | 0.094 / 0.110 | 0.072 / 0.078 | 0.391 / 0.474 | 0.539 / 0.622 |
+| 10 | 0.738 / 0.966 | 0.404 / 0.457 | 0.030 / 0.036 | 0.008 / 0.010 | 0.257 / 0.309 | 0.214 / 0.278 | 0.992 / 1.269 | 1.492 / 1.752 |
+| 50 | 3.203 / 3.549 | 1.600 / 1.865 | 0.096 / 0.111 | 0.010 / 0.014 | 1.048 / 1.153 | 0.906 / 1.034 | 3.875 / 4.435 | 6.125 / 6.750 |
+| 100 | 7.073 / 8.509 | 3.353 / 4.197 | 0.187 / 0.225 | 0.015 / 0.018 | 2.389 / 2.967 | 2.011 / 2.580 | 8.562 / 10.343 | 13.595 / 16.604 |
+| 500 | 40.922 / 52.223 | 20.021 / 25.802 | 0.800 / 1.161 | 0.018 / 0.025 | 14.096 / 19.036 | 12.711 / 16.974 | 53.482 / 62.767 | 79.356 / 97.040 |
+
+Reproduce the measurement with `PYTHONPATH=src python tests/benchmark_exploration.py`. Freezing sorts candidates once and copies the recorded decision. Filtering, probability construction and encoding scale with the saved inputs. The evaluator issues no Store or evidence queries.
+
+The full Python 3.10 and 3.13 suites each passed 1,076 tests in ordinary WSL. The installed Python 3.14 wheel passed 320 focused tests and 179 additional routing, topology and evidence tests. These runs included the required Bubblewrap fixtures and had zero skips. The CLI sentinel checks that Off, Shadow and Rules reach the run boundary without loading the exploration policy. Existing differential fake-agent tests exercise dispatch, retry, Reviewer, budget, archive and ingestion parity. Compilation, wheel build, clean-install dependency checks and CLI smoke tests passed on all three interpreters. Ruff reported the same 95 diagnostics as merged main.
+
+Preliminary runs in the managed sandbox encountered Bubblewrap trust errors. Temporary test directories below the real home directory picked up project configuration and failed existing Claude and Codex scope checks. Runs overlapping source edits failed existing tests that require a known implementation revision for evidence projection. The final WSL reruns used system temporary directories and disposable evidence settings. Post-verification read-only comparisons confirmed identical production execution Store contents and no further changes to the archive or evidence database after containment.
+
 ## Phase 9B and 9C
 
 **9B Shadow.** Use the execution UID and stable decision identity allocated at persistence, with the actual baseline inputs after hard eligibility, admission and rank. Expose an explicit opt-in, and retain hypothetical probabilities, proposal propensity, eligible-pool size and suppression reasons to measure coverage. When existing Shadow has advisory-only qualifications or lacks a hard-admitted pool, report that limitation. Keep actual dispatch and evidence attribution independent of the proposal. Follow Phase 8D's transaction and advisory-failure recovery boundaries.
