@@ -441,6 +441,14 @@ def digest_document(plan):
     return hashlib.sha256(payload).hexdigest()
 
 
+def execution_protocol(run, cfg):
+    """Hash execution settings without per-run identities or private telemetry."""
+    return digest({"prompts": run["prompts_hash"], "prior": run["predictions"], "run_configuration": {
+        k: v for k, v in cfg.items()
+        if k not in ("cwd", "db_path", "registry_path", "bench_id") and not k.startswith("_")
+    }})
+
+
 def capture(store, run_id, source, implementation, environment, available, *, deliverable=None, evaluator=None):
     """Read one real run with its pinned Registry and Codex request facts."""
     from .store import EXECUTION_SCHEMA_VERSIONS
@@ -508,10 +516,7 @@ def capture(store, run_id, source, implementation, environment, available, *, de
                  and all(t["status"] == "done" and workers[t["id"]]["id"] == str(t["accepted_attempt_id"])
                          for t in tasks)
                  and (not cfg.get("review") or ("reviewer" in special and cfg.get("_review_finished_at") is not None)))
-    protocol = digest({"prompts": run["prompts_hash"], "prior": run["predictions"], "run_configuration": {
-        k: v for k, v in cfg.items()
-        if k not in ("cwd", "db_path", "registry_path", "bench_id") and not k.startswith("_")
-    }})
+    protocol = execution_protocol(run, cfg)
     outcome = execution(run["status"], abstentions, terminal, success=("done",), completed=completed)
     row = {
         "provenance": "observational", "source": source, "unit": str(run_id), "original_id": str(run_id),

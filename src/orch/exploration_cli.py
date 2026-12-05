@@ -23,6 +23,12 @@ def options(parser):
     shadow.add_argument("--exclude-profile", action="append", default=[], help="exclude from a counterfactual pool")
     coverage = commands.add_parser("coverage", help="report exact Shadow opportunities and proposals")
     coverage.add_argument("--run-id", type=int)
+    coverage.add_argument("--live", action="store_true", help="report actual live assignment decisions")
+    plan = commands.add_parser("plan-review", help="compute exact approval bindings from reviewed Planner JSON")
+    plan.add_argument("input", type=Path)
+    plan.add_argument("--cwd", type=Path, required=True)
+    plan.add_argument("--goal", required=True)
+    plan.add_argument("--max-tasks", type=int, default=20)
     coverage.add_argument("--profile", action="append", default=[], help="requested profile to include even if absent")
     coverage.add_argument("--evidence-db", type=Path, help="trusted, provenance-screened evidence Store for linkage")
     for command in (config, evaluate, counterfactual):
@@ -41,7 +47,7 @@ def run(args):
     from dataclasses import asdict
 
     from . import exploration
-    from .requested_evidence import read
+    from .requested_evidence import read, require
     from .router import encode
 
     try:
@@ -50,6 +56,18 @@ def run(args):
         config = exploration.Config(**read(path, parse_float=_exact_number)) if path is not None else None
         if command in ("shadow", "coverage"):
             result = _recorded(args)
+        elif command == "plan-review":
+            from . import gitutil
+            from .exploration_live import plan_binding, workspace_snapshot
+            from .exploration_shadow import task_binding
+            from .planner import parse_plan
+
+            plan = parse_plan(encode(read(args.input)), args.max_tasks)
+            base = gitutil.head_commit(args.cwd)
+            workspace = workspace_snapshot(args.cwd, base)
+            require(workspace is not None, "workspace cannot be bound to live approval")
+            result = {"plan_sha256": plan_binding(args.goal, plan, args.cwd, base, workspace=workspace),
+                      "tasks": {task.key: task_binding(args.goal, task, args.cwd, base) for task in plan}}
         elif command == "config":
             result = asdict(config or exploration.Config())
         elif command == "evaluate":
@@ -84,14 +102,15 @@ def _recorded(args):
         store = resources.enter_context(closing(Store(args.db or default_db_path(), read_only=True)))
         store.conn.execute("BEGIN")
         if args.exploration_cmd == "coverage":
-            from .exploration_report import report
+            from .exploration_report import live_report, report
 
             profiles = exploration.Config(allow_profiles=args.profile).allow_profiles
             evidence = None
             if args.evidence_db is not None:
                 evidence = resources.enter_context(closing(connect_existing(args.evidence_db, read_only=True)))
                 evidence.execute("BEGIN")
-            return report(store, run_id=args.run_id, requested=profiles, evidence=evidence)
+            coverage = live_report if args.live else report
+            return coverage(store, run_id=args.run_id, requested=profiles, evidence=evidence)
         decision = store.routing_decision(args.decision_id)
         require(decision is not None, "no such routing decision")
         advice = checked_advice(decision)

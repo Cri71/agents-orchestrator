@@ -94,11 +94,12 @@ def _filesystem(root, account, executable):
 class Backend(CodexBackend):
     bounded_cleanup = strict_json = True
 
-    def __init__(self, cfg, invocation, root, cwd):
+    def __init__(self, cfg, invocation, root, cwd, *, before_launch=None):
         super().__init__(replace(cfg, codex_bin=str(invocation.capability.path)))
         self.invocation = invocation
         self.root = root
         self.cwd = cwd
+        self.before_launch = before_launch
         self.environment = invocation.account.environment(root)
         self.phase = 0
         self.bad_stream = False
@@ -124,7 +125,10 @@ class Backend(CodexBackend):
         argv = [self.cfg.codex_bin, *arguments(self.cfg, profile, account.mode),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
-        return account.launch(self.root, argv)
+        command = account.launch(self.root, argv)
+        if self.before_launch is not None:
+            self.before_launch()
+        return command
 
     def handle(self, obj, state, result):
         kind = obj.get("type")

@@ -43,6 +43,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cold-start", metavar="default|FILE", help="record experimental cold-start advice in shadow")
     p.add_argument("--performance-shadow", type=Path, metavar="SELECTION",
                    help="record reviewed performance advice in non-adaptive Shadow")
+    p.add_argument("--exploration-live", type=Path, metavar="SELECTION",
+                   help="explicitly allow bounded Worker assignments with Codex Rules")
     p.add_argument("--exploration-shadow", type=Path, metavar="SELECTION",
                    help="record exploration proposals with non-adaptive Shadow or Rules")
     p.add_argument("--calibration", type=Path, help="freeze an explicit Phase 4B artifact for adaptive shadow")
@@ -449,6 +451,19 @@ def main(argv: list[str] | None = None) -> int:
             or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"):
         print("orch run: --cold-start requires non-adaptive --router shadow", file=sys.stderr)
         return 2
+    if args.cmd == "run" and args.exploration_live is not None:
+        from .exploration_live import Selection
+
+        try:
+            if (args.router != "rules" or args.scheduler != "shadow"
+                    or args.exploration_shadow is not None or args.performance_shadow is not None):
+                raise ValueError
+            args.exploration_live = Selection.read(args.exploration_live)
+            if args.exploration_live.interactive and (not args.no_tui or not sys.stdin.isatty()):
+                raise ValueError
+        except (OSError, ValueError, TypeError, LookupError, ArithmeticError, RecursionError):
+            print("orch run: invalid --exploration-live selection or incompatible routing options", file=sys.stderr)
+            return 2
     if args.cmd == "run" and args.exploration_shadow is not None:
         from .exploration_shadow import Selection
 
@@ -846,6 +861,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             cold_start=cold_start,
             performance_shadow=args.performance_shadow,
             exploration_shadow=args.exploration_shadow,
+            exploration_live=args.exploration_live,
             calibration_path=args.calibration,
             adaptive_protocol=args.adaptive_protocol,
             adaptive_policy=args.adaptive_policy,
@@ -864,7 +880,10 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         return 2
     if cfg.topology == "solo" and (args.agents or 1) > 1:
         console.print("[yellow]--topology solo uses one agent; the extra slots are unused[/yellow]")
-    required_backends = {"claude"} if cfg.router == "rules" else {*cfg.backends, cfg.planner.backend}
+    if cfg.exploration_live is not None:
+        required_backends = {"codex"}
+    else:
+        required_backends = {"claude"} if cfg.router == "rules" else {*cfg.backends, cfg.planner.backend}
     missing = [b for b in required_backends
                if not shutil.which(cfg.claude_bin if b == "claude" else cfg.codex_bin)]
     if missing:
@@ -1009,6 +1028,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 from .exploration_shadow import checked_advice
 
                 checked_advice(decision)
+            if decision and ("exploration_live" in decision or "exploration_live_sha256" in decision):
+                from .exploration_live import attribution, checked_assignment
+
+                decision["exploration_outcome"] = attribution(decision, checked_assignment(decision))
         finally:
             store.close()
     except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, RecursionError):
