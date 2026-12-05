@@ -338,6 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
     verify_access.add_argument("--auth", choices=("api-key", "subscription"), help="required for Codex verification")
+    verify_access.add_argument("--qualify-runtime", metavar="CONTRACT",
+                               help="confirm the exact reviewed runtime contract for a newer shared-edit verifier")
     verify_access.add_argument("--scope", choices=("disposable-read-only", "shared-edit"),
                                help="verification scope (default: shared-edit for subscription)")
     verify_access.add_argument("--registry", type=Path)
@@ -971,6 +973,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 raise ValueError("--agent must specify one exact profile")
             profile, = profiles
             scope = args.scope or ("shared-edit" if args.auth == "subscription" else "disposable-read-only")
+            if args.qualify_runtime is not None and (profile.backend != "codex" or scope != "shared-edit"):
+                raise ValueError("--qualify-runtime requires Codex shared-edit verification")
             if profile.backend == "codex":
                 if scope == "shared-edit":
                     diagnostics = codex_rules.verification_diagnostics()
@@ -992,7 +996,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 verifier = attestations.verify
                 if diagnostics is not None:
                     verifier = attestations.verify_shared
-                    options["diagnostics"] = diagnostics
+                    options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime)
                 outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd, **options))
             else:
                 if args.auth or args.scope:
@@ -1077,10 +1081,11 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                           **{field: model["published"].get(field) for field in model_fields}}
                          for model in snapshot.as_dict()["models"] if model["provider"] == "openai"
                          and model.get("published", {}).get("codex_cli_listed")]
+            now = time.time()
             report = {**capability.public(), "registry_hash": snapshot.content_hash,
                       "published_models": published,
-                      "profiles": [{"profile": p.spec, **(
-                          attestations.shared_compatibility(cfg, snapshot, p, invocation, time.time())
+                      "profiles": [{"profile": p.spec, **attestations.profile_preflight(cfg, snapshot, p, now), **(
+                          attestations.shared_compatibility(cfg, snapshot, p, invocation, now)
                           if invocation else {"status": auth_status} if auth_status else
                           attestations.compatibility(cfg, snapshot, p, capability))}
                           for p in profiles]}

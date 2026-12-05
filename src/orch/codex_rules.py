@@ -57,6 +57,7 @@ class Invocation:
     def require_current(self, cfg):
         if changes := self.context_changes(cfg):
             raise InvocationContextChanged(changes)
+        codex.require_scope(self.capability, self.account.mode, "shared-edit")
 
 
 def project_check(cwd: Path):
@@ -67,16 +68,22 @@ def project_check(cwd: Path):
             raise RoutingUnavailable("codex_project_configuration_unverified")
 
 
-def arguments(cfg, profile, mode):
-    args = CodexBackend(cfg).command("", profile, read_only=False)[1:-1]
-    i = args.index("--sandbox")
-    del args[i:i + 2]
+def shared_options(mode, contract=None):
     options = list(codex.OPTIONS)
     for setting in ("features.shell_tool=false", "features.unified_exec=false"):
         i = options.index(setting)
         del options[i - 1:i + 1]
-    return args + options + ["-c", 'default_permissions="orch"'] + (
-        list(LOGIN) if mode == "subscription" else [])
+    if contract is not None:
+        for override in contract.shared_overrides:
+            options += ["-c", override]
+    return options + ["-c", 'default_permissions="orch"'] + (list(LOGIN) if mode == "subscription" else [])
+
+
+def arguments(cfg, profile, mode, contract=None):
+    args = CodexBackend(cfg).command("", profile, read_only=False)[1:-1]
+    i = args.index("--sandbox")
+    del args[i:i + 2]
+    return args + shared_options(mode, contract)
 
 
 def _denied_paths(root, account):
@@ -103,6 +110,7 @@ class Backend(CodexBackend):
         self.environment = invocation.account.environment(root)
         self.phase = 0
         self.bad_stream = False
+        self.stream_rejection = None
         self.observed_edits = dict.fromkeys(TOOL_STATUSES, 0)
         self.edits = dict.fromkeys(TOOL_STATUSES, 0)
         self.edit_statuses = {kind: {} for kind in TOOL_STATUSES}
@@ -122,7 +130,7 @@ class Backend(CodexBackend):
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
         filesystem = _filesystem(self.root, account, self.invocation.capability.path)
-        argv = [self.cfg.codex_bin, *arguments(self.cfg, profile, account.mode),
+        argv = [self.cfg.codex_bin, *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
         command = account.launch(self.root, argv)
@@ -130,17 +138,22 @@ class Backend(CodexBackend):
             self.before_launch()
         return command
 
+    def _reject(self, category, result):
+        self.bad_stream = True
+        if self.stream_rejection is None:
+            self.stream_rejection = {"category": category, "position": result.events, "stage": self.phase}
+
     def handle(self, obj, state, result):
         kind = obj.get("type")
         if {"model", "model_version", "reasoning_effort"} & obj.keys():
-            self.bad_stream = True
+            self._reject("unexpected_identity_field", result)
             return
         if kind == "thread.started" and self.phase == 0:
             session = obj.get("thread_id")
             if isinstance(session, str) and codex.THREAD_ID.fullmatch(session):
                 self.phase = 1
             else:
-                self.bad_stream = True
+                self._reject("invalid_root_thread", result)
                 return
         elif kind == "turn.started" and self.phase == 1:
             self.phase = 2
@@ -151,15 +164,22 @@ class Backend(CodexBackend):
             if any(count(usage.get(key)) is None for key in USAGE_KEYS[:2]) or any(
                 key in usage and count(usage[key]) is None for key in USAGE_KEYS[2:]
             ):
-                self.bad_stream = True
+                self._reject("invalid_terminal_usage", result)
                 result.facts.truncated()
                 return
             self.phase = 3
         elif kind in ("item.started", "item.updated", "item.completed") and self.phase == 2:
             item = mapping(obj.get("item"))
-            if item.get("type") == "error":
-                self.bad_stream = True
-            item_type = item.get("type")
+            if not item or not isinstance(item.get("type"), str):
+                self._reject("invalid_item", result)
+                return
+            item_type = item["type"]
+            contract = self.invocation.capability.contract
+            if contract and contract.shared_item_types and item_type not in contract.shared_item_types:
+                self._reject("unknown_item_type", result)
+                return
+            if item_type == "error":
+                self._reject("error_item", result)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:
@@ -167,13 +187,16 @@ class Backend(CodexBackend):
                 if kind == "item.completed":
                     self._completed_tool(item_type, item)
         elif kind in ("turn.failed", "error"):
+            self._reject("terminal_failure", result)
             error = mapping(obj.get("error"))
             message = error.get("message", obj.get("message", ""))
             if isinstance(message, str):
                 self.auth_failed = any(marker in message.lower() for marker in ("401", "unauthorized",
                                                                                "authentication", "sign in"))
         else:
-            self.bad_stream = True
+            category = ("invalid_order" if kind in ("thread.started", "turn.started", "turn.completed",
+                                                   "item.started", "item.updated", "item.completed") else "unknown_event")
+            self._reject(category, result)
             return
         super().handle(obj, state, result)
 
@@ -234,6 +257,8 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
     report = verification_diagnostics() if diagnostics is None else diagnostics
     checks, reasons = report["checks"], report["reasons"]
     report["cli_version"] = invocation.version
+    contract = invocation.capability.contract
+    report["runtime_contract"] = contract.identifier if contract else None
     with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory, ExitStack() as stack:
         root = Path(directory)
         cwd = root / "project"
@@ -264,6 +289,14 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             reasons.append("codex_verification_usage_limit" if usage_limit_error(result)
                            else "codex_verification_incomplete")
         checks["structured_stream_valid"] = not backend.bad_stream and backend.phase == 3
+        rejection = backend.stream_rejection
+        if result.error == "invalid_structured_output":
+            checks["structured_stream_valid"] = False
+            rejection = {"category": "invalid_jsonl", "position": result.events + 1, "stage": backend.phase}
+        elif rejection is None and backend.phase != 3:
+            rejection = {"category": "missing_terminal_completion", "position": result.events, "stage": backend.phase}
+        if rejection is not None:
+            report["observations"]["stream_rejection"] = rejection
         try:
             configured, digest = backend.configured(result, profile, checks=checks)
         except RoutingUnavailable as exc:
