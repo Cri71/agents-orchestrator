@@ -155,15 +155,17 @@ def report(store, *, run_id=None, requested=(), evidence=None):
         requested_models = {spec: parse_spec(spec)[0].model for spec in requested}
         registered = {None: set()}
         # Include Worker attempts whose optional observation could not be
-        # produced, plus Rules abstentions which have no linked attempt.
+        # produced and Rules abstentions for real tasks. Startup admission
+        # can abstain with the Worker role before the run has any tasks.
         ids = store.conn.execute(
             """WITH enabled AS (
                    SELECT id FROM runs
                    WHERE (? IS NULL OR id = ?) AND json_valid(config_json)
-                       AND json_extract(config_json, '$.exploration_shadow_enabled') = 1
+                       AND (json_type(config_json, '$._exploration_shadow_run') = 'object'
+                            OR json_extract(config_json, '$.exploration_shadow_enabled') = 1)
                )
                SELECT d.id AS decision_id, NULL AS attempt_id FROM routing_decisions d
-               JOIN enabled r ON r.id = d.run_id WHERE d.role = 'worker'
+               JOIN enabled r ON r.id = d.run_id WHERE d.role = 'worker' AND d.task_id IS NOT NULL
                UNION ALL
                SELECT NULL, a.id FROM attempts a JOIN enabled r ON r.id = a.run_id
                WHERE a.role = 'worker' AND a.routing_decision_id IS NULL

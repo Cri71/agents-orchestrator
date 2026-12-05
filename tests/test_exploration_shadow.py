@@ -154,7 +154,11 @@ async def test_rules_dag_retries_exact_distribution_and_execution_parity(
             assert [d["actual"]["attempt_no"] for d in workers if d["task_id"] == workers[0]["task_id"]] == [1, 2]
             assert all(d["actual"]["process_started"] for d in workers)
             actual = report(store, run_id=run, requested=["claude:missing:medium"])["overall"]
-            assert actual["worker_decisions"] == 4
+            assert (actual["worker_decisions"], actual["worker_tasks"], actual["retry_attempts"]) == (4, 3, 1)
+            assert actual["abstentions"] == actual["unobserved"] == 0
+            assert actual["expected_exploration_assignments"] == str(2 * Fraction(str(epsilon)))
+            assert actual["sampled_hypothetical_exploration"] == int(bool(epsilon))
+            assert sum(p["actual_process_starts"] for p in actual["profiles"].values()) == 4
             assert actual["missing_or_conflicting_risk"] == 0
             assert actual["profiles"]["claude:missing:medium"]["eligibility_opportunities"] == 0
             assert actual["profiles"][A.spec]["eligible_zero_exploration_probability"] >= (epsilon == 0)
@@ -276,6 +280,8 @@ async def test_recover_observation_without_replacing_rules(live, store, monkeypa
         workers = [r for r in selected(store, sup.run_id) if r["role"] == "worker"]
         assert all(exploration_shadow.checked_advice(r)["attempt_id"] for r in workers)
         assert all(r["actual"]["status"] == "cancelled" for r in workers)
+        assert summary["worker_decisions"] == summary["worker_tasks"] == len(workers)
+        assert summary["unobserved"] == summary["abstentions"] == summary["retry_attempts"] == 0
     else:
         assert sup.phase == "done"
         assert summary["observer_errors" if failure == "observer" else "unobserved"] == summary["worker_decisions"]
@@ -454,3 +460,61 @@ async def test_independent_acceptance_attributed_to_single_executed_worker(live,
             assert coverage["profiles"][high.spec]["actual_process_starts"] == 1
             assert coverage["profiles"][low.spec]["actual_process_starts"] == 0
             assert coverage["profiles"][low.spec]["sampled_hypothetical_exploration"] == 1
+
+
+async def test_coverage_excludes_rules_preflight_but_keeps_task_abstentions(live, store, monkeypatch):  # noqa: F811
+    from orch import live_routing
+
+    cfg, _, _ = live
+    config = replace(cfg, exploration_shadow=settings(0, cfg.cwd))
+    plan = json.dumps({"tasks": json.loads(PLAN)["tasks"][:1]})
+    phase = "startup"
+
+    async def fake_agent(backend, profile, prompt, *args, **kwargs):
+        assert phase != "startup"
+        if phase == "expired" and "You are the planner" in prompt:
+            monkeypatch.setattr(live_routing, "VALID_FOR", 0)
+        result = AgentResult(status="ok", text=plan if "You are the planner" in prompt else "FINAL: done",
+                             model_resolved=profile.model, cost_usd=.4 if phase == "budget" else .25)
+        result.facts.process_started = True
+        return result
+
+    monkeypatch.setattr(supervisor, "run_agent", fake_agent)
+    startup = await supervisor.Supervisor(config, store).run(GOAL)
+    preflight, = store.routing_abstentions(startup)
+    assert store.routing_decision(preflight)["task_id"] is None
+    assert not store.tasks(startup) and not store.attempts(startup)
+
+    def summary(run_id=None):
+        result = report(store, run_id=run_id)
+        overall = result["overall"]
+        starts = sum(row["actual_process_starts"] for row in overall["profiles"].values())
+        keys = ("worker_decisions", "worker_tasks", "abstentions", "suppressed", "unobserved")
+        return (*[overall[k] for k in keys], starts, overall["expected_exploration_assignments"],
+                overall["sampled_hypothetical_exploration"])
+
+    assert summary(startup) == (0, 0, 0, 0, 0, 0, "0", 0)
+    assert not report(store, run_id=startup)["strata"]
+    assert summary() == summary(startup)
+    await enroll(live)
+    phase = "expired"
+    validity = live_routing.VALID_FOR
+    expired = await supervisor.Supervisor(config, store).run(GOAL)
+    monkeypatch.setattr(live_routing, "VALID_FOR", validity)
+    phase = "budget"
+    budget = await supervisor.Supervisor(replace(config, max_cost=1), store).run(GOAL)
+    phase = "normal"
+    for run in (expired, budget):
+        abstention, = store.routing_abstentions(run)
+        observed = store.routing_decision(abstention)
+        assert observed["task_id"] and observed["actual"] is None
+        assert exploration_shadow.checked_advice(observed)["proposal"]["selection_mode"] == "abstention"
+        assert summary(run) == (1, 1, 1, 0, 0, 0, "0", 0)
+
+    valid = await supervisor.Supervisor(config, store).run(GOAL)
+    assert summary(valid) == (1, 1, 0, 1, 0, 1, "0", 0)
+    store.conn.execute("""CREATE TRIGGER refuse_advice BEFORE UPDATE ON routing_decisions
+                       BEGIN SELECT RAISE(ABORT, 'disposable advice write failure'); END""")
+    missing = await supervisor.Supervisor(config, store).run(GOAL)
+    assert summary(missing) == (1, 1, 0, 0, 1, 1, "0", 0)
+    assert summary() == (4, 4, 2, 1, 1, 2, "0", 0)

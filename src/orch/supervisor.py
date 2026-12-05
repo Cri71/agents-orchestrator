@@ -178,8 +178,8 @@ class Supervisor:
 
             policy = self.cfg.exploration_shadow.policy
             self._exploration_uid = cfg_dict.get("_evidence_collection", {}).get("uid") or uuid4().hex
-            cfg_dict["exploration_shadow_enabled"] = True
-            cfg_dict["exploration_shadow_run"] = {
+            # Private run metadata is retained for replay and excluded from the execution protocol.
+            cfg_dict["_exploration_shadow_run"] = {
                 "execution_uid": self._exploration_uid,
                 "policy_sha256": _digest([POLICY, asdict(policy)]),
                 "allow_profiles": policy.allow_profiles,
@@ -260,7 +260,7 @@ class Supervisor:
                 from .exploration_shadow import task_review
 
                 try:
-                    cfg_dict["exploration_shadow_run"]["task_bindings"] = {
+                    cfg_dict["_exploration_shadow_run"]["task_bindings"] = {
                         str(t.id): task_review(self.cfg.exploration_shadow, self.goal, t.planned,
                                                self.cfg.cwd, self.base_commit) for t in self.tasks.values()
                     }

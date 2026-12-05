@@ -319,7 +319,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3), (4, _
 
 
 def exploration_run(config: dict, registry_hash: str | None, task_id: int | None) -> dict:
-    binding = config.get("exploration_shadow_run", {})
+    binding = config.get("_exploration_shadow_run", config.get("exploration_shadow_run", {}))
     evidence = config.get("_evidence_collection", {})
     return {**{key: binding[key] for key in ("execution_uid", "policy_sha256", "allow_profiles") if key in binding},
             "task_binding": binding.get("task_bindings", {}).get(str(task_id)),
@@ -1045,14 +1045,16 @@ class Store:
                       a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason, a.attempt_no,
                       a.run_id AS attempt_run_id, a.task_id AS attempt_task_id, a.role AS attempt_role,
                       CASE WHEN json_valid(r.config_json)
-                           AND json_extract(r.config_json, '$.exploration_shadow_enabled') = 1
+                           AND (json_type(r.config_json, '$._exploration_shadow_run') = 'object'
+                                OR json_extract(r.config_json, '$.exploration_shadow_enabled') = 1)
                            THEN r.config_json END AS exploration_config,
                       rs.content_hash AS pinned_registry_hash,
                       CASE WHEN json_extract(d.decision_json, '$.router_version') = 4
                                 OR json_type(d.decision_json, '$.exploration_shadow') IS NOT NULL
                                 OR json_extract(d.decision_json, '$.context.identity_policy') = 'request_verified'
                                 OR CASE WHEN json_valid(r.config_json)
-                                   THEN json_extract(r.config_json, '$.exploration_shadow_enabled') = 1 END
+                                   THEN json_type(r.config_json, '$._exploration_shadow_run') = 'object'
+                                        OR json_extract(r.config_json, '$.exploration_shadow_enabled') = 1 END
                            THEN a.result_json END AS execution_facts
                FROM routing_decisions d JOIN runs r ON r.id = d.run_id
                LEFT JOIN model_registry_snapshots rs ON rs.id = r.registry_snapshot_id
