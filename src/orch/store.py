@@ -743,6 +743,13 @@ class Store:
                 raise sqlite3.OperationalError("live exploration claim was not persisted")
         return decision_id
 
+    def live_claim_uses_standard_writes(self):
+        return self.conn.execute(
+            """SELECT 1 FROM (SELECT type,tbl_name FROM sqlite_master
+                               UNION ALL SELECT type,tbl_name FROM sqlite_temp_master)
+               WHERE type='trigger' AND tbl_name IN ('routing_decisions','attempts','tasks') LIMIT 1"""
+        ).fetchone() is None
+
     def authorise_live_claim(self, decision_id, attempt_id, assignment_digest, status, reason, changes):
         from .router import _digest, encode
 
@@ -1155,8 +1162,9 @@ class Store:
                               observed_effort=None if request_verified else effort)
             if live:
                 usage = mapping(facts.get("usage"))
-                actual.update(exploration_usage={k: usage.get(k) for k in
-                              ("input_tokens", "output_tokens", "cache_read_input_tokens")},
+                actual.update(exploration_usage={"input_tokens": usage.get("input_tokens"),
+                                                  "output_tokens": usage.get("output_tokens"),
+                                                  "cache_read_input_tokens": usage.get("cache_read_tokens")},
                               exploration_wall_ms=row["wall_ms"],
                               exploration_outcome=facts.get("exploration_live"))
             if exploration:
@@ -1174,7 +1182,8 @@ class Store:
             equivalent = request.get("api_equivalent_usd")
             if row["status"] != "running":
                 state = "reconciled" if row["cost_usd"] is not None or equivalent is not None else (
-                    "released" if row["retry_reason"] == "live_context_changed" else "released_cost_unknown")
+                    "released" if row["retry_reason"] == "live_context_changed"
+                    or live and (actual or {}).get("process_started") is False else "released_cost_unknown")
             else:
                 state = "active_or_interrupted"
             reserve.update(id=row["attempt_id"], state=state, cost_usd=row["cost_usd"],

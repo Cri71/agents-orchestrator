@@ -88,6 +88,7 @@ class TaskState:
     files_changed: list[str] | None = None  # from git, in worktree mode
     attempt_started: float | None = None  # start of the running attempt
     sched: dict | None = None  # prediction and scheduler decision for the next attempt
+    live_reviewed_start: bool = False
 
     @property
     def key(self) -> str:
@@ -132,6 +133,7 @@ class Supervisor:
         self._exploration_uid: str | None = None
         self._live_uid: str | None = None
         self._live_selection = cfg.exploration_live
+        self._live_workspace_initial = self._live_workspace_expected = None
         self._live_assignments = 0
         self._live_reserved = Decimal(0)
         self._live_generation = 0
@@ -263,12 +265,17 @@ class Supervisor:
                 self.log(f"topology {reason}")
             if self.topology == "solo":
                 self._solo_slot(plan[0])
+            if self._live_selection is not None:
+                from .exploration_live import workspace_snapshot
+
+                self._live_workspace_initial = self._live_workspace_expected = workspace_snapshot(
+                    self.cfg.cwd, self.base_commit)
             if self._live_selection is not None and self._live_selection.interactive:
                 from .exploration_live import review_plan
 
                 try:
-                    self._live_selection = review_plan(self._live_selection, self.goal, plan, self.cfg.cwd,
-                                                       self.base_commit)
+                    self._live_selection = await review_plan(self._live_selection, self.goal, plan, self.cfg.cwd,
+                                                             self.base_commit)
                 except (OSError, ValueError, TypeError, ArithmeticError) as exc:
                     self.log(f"live task review unavailable ({type(exc).__name__}); using Rules")
                 cfg_dict["_exploration_live"]["plan_sha256"] = self._live_selection.plan_sha256
@@ -951,6 +958,11 @@ class Supervisor:
         return None if untried_busy or not idle else idle[0]
 
     async def _work(self, task: TaskState, slot: SlotState) -> AgentResult:
+        task.live_reviewed_start = False
+        if self._live_uid is not None:
+            for other in self.tasks.values():
+                if other.status == "running":
+                    other.live_reviewed_start = False
         task.attempts += 1
         task.status, task.agent, task.backend = "running", slot.name, slot.backend
         task.tried_agents.add(slot.name)
@@ -1069,6 +1081,8 @@ class Supervisor:
             task.output = res.text
             self.store.update_task(task.id, accepted_attempt_id=task.ok_attempt_id)
             self._finish_task(task, "done")
+            if self._live_workspace_expected is not None:
+                self._record_reviewed_workspace_changes(task)
             self.log(f"{task.key} done by {slot.name} in {res.wall_ms / 1000:.1f}s, "
                      f"{res.total_tokens:,} tokens")
             return
@@ -1432,23 +1446,41 @@ class Supervisor:
             claimed = self._pick_live_rules_slot(task, pool, decision, scope)
             if claimed is not None:
                 return claimed
+            decision = {**decision, "exploration_live_fallback": "claim_unavailable"}
         compatible = [s for s in (fresh or slots) if asdict(s.profile) == recommendation]
         slot = self._pick_slot(task, compatible)
         if slot is not None:
             self._reserve_route(slot, decision, scope)
         return slot
 
+    def _record_reviewed_workspace_changes(self, task):
+        from .exploration_live import workspace_snapshot
+
+        if (not task.live_reviewed_start or not task.planned.files
+                or any(t.status == "running" for t in self.tasks.values())):
+            return
+        current = workspace_snapshot(self.cfg.cwd, self.base_commit)
+        if current is None:
+            return
+        expected = self._live_workspace_expected
+        changed = {file for file in current.keys() | expected.keys() if current.get(file) != expected.get(file)}
+        if changed <= set(task.planned.files):
+            self._live_workspace_expected = current
+
     def _live_review(self, task):
-        from .exploration_live import plan_binding
+        from .exploration_live import plan_binding, workspace_snapshot
         from .exploration_shadow import task_binding
 
         selection = self._live_selection
         binding = task_binding(self.goal, task.planned, self.cfg.cwd, self.base_commit)
         actual_plan = plan_binding(self.goal, [t.planned for t in self.tasks.values()],
-                                   self.cfg.cwd, self.base_commit)
+                                   self.cfg.cwd, self.base_commit, workspace=self._live_workspace_initial)
         if (actual_plan != selection.plan_sha256 or time.time() >= selection.expires_at
                 or gitutil.head_commit(self.cfg.cwd) != self.base_commit):
             return binding, {}, "plan_review_changed_or_expired"
+        if (self._live_workspace_expected is None
+                or workspace_snapshot(self.cfg.cwd, self.base_commit) != self._live_workspace_expected):
+            return binding, {}, "reviewed_workspace_changed"
         return binding, dict(selection.review.task_safety.get(binding, {})), None
 
     def _pick_live_rules_slot(self, task, pool, decision, scope):
@@ -1473,6 +1505,11 @@ class Supervisor:
             nonlocal route, selected
             assignment = assign(decision, identity, selection=self._live_selection, uid=self._live_uid,
                                 binding=binding, safety=safety, state=state)
+            assignment["support_slots"] = {
+                p: self._free_slot(task, by_profile[p]).name
+                for p, weight in assignment["distribution"]["probabilities"].items() if weight != "0"
+            }
+            assignment["ordinary_store"] = self.store.live_claim_uses_standard_writes()
             selected = by_profile[assignment["selected_profile"]]
             route = {**decision, "exploration_live": assignment, "exploration_live_sha256": _digest(assignment)}
             slot = self._free_slot(task, selected)
@@ -1495,6 +1532,7 @@ class Supervisor:
         return slot
 
     def _revalidate_live_claim(self, slot, task, attempt_id):
+        from .exploration import _risk, task_features
         from .exploration_live import authorisation
 
         saved = slot.route["exploration_live"]
@@ -1503,16 +1541,33 @@ class Supervisor:
         check, scope = self._rules_decision("worker", slot, task,
                                             pool=[s for s in self.slots if s.profile.spec in support])
         binding, safety, blocked = self._live_review(task)
+        slots = {s.name: s for s in self.slots}
+        support_current = (
+            set(saved.get("support_slots", {})) == {
+                p for p, mass in saved["distribution"]["probabilities"].items() if mass != "0"
+            } and all(name in slots and slots[name].profile.spec == p
+                      and (slots[name] is slot or slots[name].status == "idle")
+                      for p, name in saved.get("support_slots", {}).items())
+        )
         status = authorisation(
             slot.route, check, same_scope=scope == slot.invocation,
             owns_reservation=slot.attempt_id == attempt_id and slot.status == "busy"
             and slot.reserved == slot.route["reservation"]["estimated_usd"],
-            stationary=(saved["state_at_draw"]["generation"] == self._live_generation
+            stationary=(support_current and saved.get("ordinary_store") is True
+                        and self.store.live_claim_uses_standard_writes()
+                        and saved["state_at_draw"]["generation"] == self._live_generation
                         and check["context"].get("budget_state") == slot.route["context"].get("budget_state")),
             approved=blocked is None and binding == saved["binding"] and safety == saved["frozen"]["task_safety"],
         )
         self.store.authorise_live_claim(slot.live_claim_id, attempt_id, slot.route["exploration_live_sha256"],
                                         status, check["reason"], check.get("context_changes", []))
+        task.live_reviewed_start = (
+            status in ("identity_mapping", "uncertified_action_mapping", "unqualified_baseline")
+            and not any(t is not task and t.status == "running" for t in self.tasks.values())
+            and blocked is None and _risk(task_features(check["context"]), safety)[1] == "low_reversible"
+            and safety.get("ownership_cleared") is True and safety.get("requires_abstention") is False
+            and safety.get("exact_model_required") is False
+        )
         return status, check.get("context_changes", [])
 
     def _shadow_reviewer_pool(self) -> list[AgentProfile]:
@@ -1553,17 +1608,20 @@ class Supervisor:
         context_changes = []
         equivalent = None
         live_status = None
+        def before_live_launch():
+            nonlocal live_status, context_changes
+            from .live_routing import RoutingUnavailable
+
+            try:
+                live_status, context_changes = self._revalidate_live_claim(slot, task, attempt_id)
+            except (sqlite3.Error, ValueError, TypeError, LookupError):
+                live_status = "live_authorisation_unavailable"
+            if live_status in ("selected_context_changed", "review_changed", "live_authorisation_unavailable"):
+                raise RoutingUnavailable("live_context_changed")
+
         try:
             backend = make_backend(profile.backend, self.cfg)
-            if rules and slot.live_claim_id is not None:
-                try:
-                    status, context_changes = self._revalidate_live_claim(slot, task, attempt_id)
-                except (sqlite3.Error, ValueError, TypeError, LookupError):
-                    status = "live_authorisation_unavailable"
-                live_status = status
-                if status in ("selected_context_changed", "review_changed", "live_authorisation_unavailable"):
-                    res.status, res.error = "failed", "live_context_changed"
-                    return res
+            if slot.live_claim_id is not None:
                 scope = slot.invocation
             elif rules:
                 # Revalidate the claimed profile against current account/evidence
@@ -1591,7 +1649,8 @@ class Supervisor:
                 from .live_routing import RoutingUnavailable
 
                 with TemporaryDirectory(prefix="orch-codex-run-", dir="/tmp") as directory:
-                    backend = Backend(self.cfg, scope, Path(directory), attempt_cwd)
+                    backend = Backend(self.cfg, scope, Path(directory), attempt_cwd,
+                                      before_launch=before_live_launch if slot.live_claim_id is not None else None)
                     call_started = True
                     try:
                         res = await run_agent(backend, profile, prompt, attempt_cwd, self.cfg.task_timeout,
@@ -1599,7 +1658,7 @@ class Supervisor:
                     except RoutingUnavailable as exc:
                         call_started = False
                         res.status, res.error = "failed", str(exc)
-                        context_changes = list(getattr(exc, "changes", ()))
+                        context_changes = list(getattr(exc, "changes", ())) or context_changes
                     except (ValueError, TypeError, OSError, RecursionError):
                         res.status, res.error = "failed", "codex_execution_stream_invalid"
                     if res.facts.process_started is False:
@@ -1691,7 +1750,11 @@ class Supervisor:
                 for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
                     metrics[name] = None
             reason = None if res.ok else res.status
-            if rules and not call_started:
+            if slot.live_claim_id is not None and not call_started:
+                reason = ("cancelled" if res.status == "cancelled" else
+                          "codex_spawn_failed" if res.facts.process_status == "spawn_failed" else
+                          "live_context_changed")
+            elif rules and not call_started:
                 reason = "live_context_changed"
             elif rules and (res.error in ("observed_model_unknown", "observed_model_mismatch")
                             or self._rules_codex and res.error and res.error.startswith("codex_")):

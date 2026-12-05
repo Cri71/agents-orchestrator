@@ -1,8 +1,13 @@
 """Bounded Worker selection using the existing Rules admission and Phase 9A sampler."""
 
 import json
+import os
+import stat
+import subprocess
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
 from secrets import randbits
 
 from . import exploration, registry
@@ -16,8 +21,64 @@ VERSION = 1
 RECORD = "orch_exploration_live_v1"
 
 
-def plan_binding(goal, plan, cwd, base_commit=None):
-    return _digest([str(cwd.resolve()), base_commit, goal, [asdict(task) for task in plan]])
+def workspace_snapshot(cwd, base_commit):
+    """Fingerprint the bounded source workspace without following links."""
+    root = cwd.resolve()
+    try:
+        if base_commit is not None:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=2,
+            ).stdout
+            files = {os.fsdecode(name) for name in listed.split(b"\0") if name}
+        else:
+            def walk_error(error):
+                raise error
+
+            files = set()
+            scanned = 0
+            for parent, directories, names in os.walk(root, onerror=walk_error, followlinks=False):
+                scanned += len(directories) + len(names)
+                if scanned > 4096:
+                    return None
+                files.update(str((Path(parent) / name).relative_to(root))
+                             for name in names + directories if not (Path(parent) / name).is_dir()
+                             or (Path(parent) / name).is_symlink())
+        if len(files) > 4096:
+            return None
+        remaining = 32 * 1024 * 1024
+        snapshot = {}
+        for name in sorted(files):
+            file = root / name
+            if not file.parent.resolve().is_relative_to(root):
+                return None
+            try:
+                mode = file.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                snapshot[name] = ["link", _digest(os.readlink(file))]
+            elif stat.S_ISREG(mode):
+                with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > remaining:
+                        return None
+                    data = stream.read(info.st_size + 1)
+                    if len(data) != info.st_size:
+                        return None
+                remaining -= len(data)
+                snapshot[name] = [mode & 0o777, sha256(data).hexdigest()]
+            else:
+                return None
+        return snapshot
+    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+def plan_binding(goal, plan, cwd, base_commit=None, *, workspace=...):
+    if workspace is ...:
+        workspace = workspace_snapshot(cwd, base_commit)
+    return _digest([str(cwd.resolve()), base_commit, goal, [asdict(task) for task in plan], _digest(workspace)])
 
 
 @dataclass(frozen=True)
@@ -63,13 +124,14 @@ class Selection:
         del policy["seed"]
         return {"kind": RECORD, "policy": policy, "max_assignments": self.max_assignments,
                 "max_reserved_usd": self.max_reserved_usd, "retry": "rules_only",
-                "dispatch_guard": "universal_or_unknown_v1"}
+                "dispatch_guard": "universal_or_unknown_v2"}
 
 
 
-def review_plan(selection, goal, plan, cwd, base_commit):
+async def review_plan(selection, goal, plan, cwd, base_commit):
     """Read independent task facts from the operator terminal before any Worker claim."""
-    import select
+    import asyncio
+    import os
     import sys
     import time
 
@@ -82,12 +144,29 @@ def review_plan(selection, goal, plan, cwd, base_commit):
     print("After independent review, enter one JSON line with plan_sha256 and task_safety, or press Enter to decline.",
           file=sys.stderr, flush=True)
     remaining = min(600, max(0, selection.expires_at - time.time()))
-    if not select.select([sys.stdin], [], [], remaining)[0]:
+    loop = asyncio.get_running_loop()
+    line = loop.create_future()
+    fd = sys.stdin.fileno()
+
+    def read_line():
+        try:
+            if not line.done():
+                line.set_result(os.read(fd, 65537))
+        except OSError as exc:
+            line.set_exception(exc)
+        finally:
+            loop.remove_reader(fd)
+
+    loop.add_reader(fd, read_line)
+    try:
+        raw = await asyncio.wait_for(line, remaining)
+    except asyncio.TimeoutError:
         return selection
-    line = sys.stdin.readline(65537)
-    if not line.strip() or len(line) > 65536 or time.time() >= selection.expires_at:
+    finally:
+        loop.remove_reader(fd)
+    if not raw.strip() or not raw.endswith(b"\n") or len(raw) > 65536 or time.time() >= selection.expires_at:
         return selection
-    review = json.loads(line, object_pairs_hook=registry._object, parse_constant=registry._constant)
+    review = json.loads(raw, object_pairs_hook=registry._object, parse_constant=registry._constant)
     fields(review, "plan_sha256 task_safety", "invalid operator review")
     require(review["plan_sha256"] == digest and isinstance(review["task_safety"], dict)
             and review["task_safety"].keys() <= tasks.keys(), "review differs from the accepted plan")
@@ -124,6 +203,9 @@ def distribution(frozen, policy, protocol, state):
             pool["reason"] = reason
     if pool["eligible_alternatives"]:
         pool["reason"] = "eligible_worker_and_admitted_alternatives"
+    elif state["suppression"] in ("plan_review_changed_or_expired", "reviewed_workspace_changed"):
+        if pool["reason"] in ("unknown_task_risk", "task_execution_restrictions_unverified"):
+            pool["reason"] = state["suppression"]
     elif pool["selection_mode"] == "exploitation" and policy.epsilon:
         pool["selection_mode"] = "exploration_suppressed"
     return pool, exploration._distribution(pool, policy)
@@ -224,6 +306,14 @@ def checked_assignment(record):
                 and saved["count_consumed"] == int(explored) and saved["exploration_assignment"] is explored
                 and saved["reserved_usd"] == reserved,
                 "inconsistent live exploration selection")
+        if "support_slots" in saved:
+            slots = saved["support_slots"]
+            require(type(saved["ordinary_store"]) is bool
+                    and set(slots) == {p for p, mass in probabilities["probabilities"].items() if mass != "0"}
+                    and all(isinstance(slot, str) and slot for slot in slots.values())
+                    and len(set(slots.values())) == len(slots)
+                    and (actual not in slots or slots[actual] == record["selection"]["slot"]),
+                    "invalid live exploration support slots")
         return saved
     except (TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise ValueError("invalid live exploration record") from exc
@@ -239,6 +329,12 @@ def attribution(record, saved):
                 and _digest(journal) == record.get("exploration_authorization_sha256"),
                 "invalid live authorisation binding")
         authorization = journal["status"]
+    allowed_to_launch = {"identity_mapping", "uncertified_action_mapping", "review_changed_baseline",
+                         "unqualified_baseline"}
+    require(actual.get("process_started") is not True or authorization in allowed_to_launch,
+            "started live attempt lacks dispatch authorisation")
+    require(not saved["exploration_assignment"] or authorization not in (
+        "review_changed_baseline", "unqualified_baseline"), "invalid exploratory authorisation")
     computed = outcome_facts(saved, authorization, actual.get("process_started"))
     stored = actual.get("exploration_outcome")
     if stored is not None and authorization is not None:

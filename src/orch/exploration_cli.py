@@ -47,7 +47,7 @@ def run(args):
     from dataclasses import asdict
 
     from . import exploration
-    from .requested_evidence import read
+    from .requested_evidence import read, require
     from .router import encode
 
     try:
@@ -58,13 +58,15 @@ def run(args):
             result = _recorded(args)
         elif command == "plan-review":
             from . import gitutil
-            from .exploration_live import plan_binding
+            from .exploration_live import plan_binding, workspace_snapshot
             from .exploration_shadow import task_binding
             from .planner import parse_plan
 
             plan = parse_plan(encode(read(args.input)), args.max_tasks)
             base = gitutil.head_commit(args.cwd)
-            result = {"plan_sha256": plan_binding(args.goal, plan, args.cwd, base),
+            workspace = workspace_snapshot(args.cwd, base)
+            require(workspace is not None, "workspace cannot be bound to live approval")
+            result = {"plan_sha256": plan_binding(args.goal, plan, args.cwd, base, workspace=workspace),
                       "tasks": {task.key: task_binding(args.goal, task, args.cwd, base) for task in plan}}
         elif command == "config":
             result = asdict(config or exploration.Config())
