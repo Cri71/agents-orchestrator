@@ -59,10 +59,15 @@ def seed(uid, select_alternative):
 @pytest.mark.parametrize("case", ["alternative", "baseline", "zero", "high_risk", "resource", "count",
                                   "unknown_risk", "pin", "plan_changed", "rejected", "persistence",
                                   "concurrent_resource", "retry", "cancel", "interactive",
-                                  "independent_pass", "independent_failure", "independent_unknown"])
+                                  "independent_pass", "independent_failure", "independent_unknown",
+                                  "selected_baseline_lost", "unselected_baseline_lost", "unselected_alternative_lost",
+                                  "launch_failure", "authorization_failure", "candidate_write_failure",
+                                  "workspace_changed", "expired_review"])
 async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, case):
     cfg, snapshot, binary = qualifying
     await enroll(cfg, snapshot, A, B)
+    if case == "unselected_alternative_lost":
+        cfg = replace(cfg, reviewer=B)
     total = 2 if case in ("count", "concurrent_resource") else 1
     if total == 2:
         cfg = replace(cfg, agents=4)
@@ -76,29 +81,38 @@ async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, 
     monkeypatch.setattr(evidence_collection, "uuid4", lambda: SimpleNamespace(hex="fake-live-uid"))
     monkeypatch.setattr(supervisor.gitutil, "orch_commit", lambda: "b" * 40)
     uid = digest("fake-live-uid")
-    review = selection(cfg, tasks, seed(uid, case != "baseline"), epsilon=0 if case == "zero" else .20,
+    baseline_draw = case in ("baseline", "selected_baseline_lost", "unselected_alternative_lost")
+    review = selection(cfg, tasks, seed(uid, not baseline_draw), epsilon=0 if case == "zero" else .20,
                        budget=.000001 if case == "resource" else .25,
                        limit=2 if case == "concurrent_resource" else 1,
                        safety={**SAFETY, "consequence": "high"} if case == "high_risk" else
                        {} if case == "unknown_risk" else SAFETY)
     if case == "plan_changed":
         review = replace(review, plan_sha256="f" * 64)
+    if case == "expired_review":
+        review = replace(review, expires_at=time.time() - 1)
     if case == "interactive":
         approved = review
         review = replace(review, review=exploration_shadow.Selection(review.review.policy, {}),
                          plan_sha256=None, interactive=True)
 
-        def reviewed(selection, goal, actual_plan, cwd, base_commit):
+        async def reviewed(selection, goal, actual_plan, cwd, base_commit):
             assert exploration_live.plan_binding(goal, actual_plan, cwd, base_commit) == approved.plan_sha256
             assert not [c for c in calls(binary) if c["role"] == "worker"]
             return approved
 
         monkeypatch.setattr(exploration_live, "review_plan", reviewed)
-    if case == "persistence":
-        store.conn.execute("""CREATE TRIGGER reject_claim BEFORE UPDATE ON routing_decisions
-                           BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
-    if case == "rejected":
+    if case in ("persistence", "candidate_write_failure", "authorization_failure"):
+        predicate = {
+            "persistence": "1",
+            "candidate_write_failure": f"json_extract(NEW.decision_json, '$.selection.profile.effort')='{A.effort}'",
+            "authorization_failure": "json_type(NEW.decision_json, '$.exploration_authorization') IS NOT NULL",
+        }[case]
+        store.conn.execute(f"""CREATE TRIGGER reject_claim BEFORE UPDATE ON routing_decisions
+                            WHEN {predicate} BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+    if case in ("rejected", "selected_baseline_lost", "unselected_baseline_lost", "unselected_alternative_lost"):
         original = supervisor.Supervisor._revalidate_live_claim
+        lost = A if case in ("rejected", "unselected_alternative_lost") else B
 
         def lost_receipt(self, slot, task, attempt_id):
             from orch import attestations
@@ -108,12 +122,31 @@ async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, 
 
                 def changed(cfg, snapshot, profile, invocation, now):
                     env, quote = verify(cfg, snapshot, profile, invocation, now)
-                    return (replace(env, evidence=()), quote) if profile == A else (env, quote)
+                    return (replace(env, evidence=()), quote) if profile == lost else (env, quote)
 
                 patch.setattr(attestations, "shared_evidence", changed)
                 return original(self, slot, task, attempt_id)
 
         monkeypatch.setattr(supervisor.Supervisor, "_revalidate_live_claim", lost_receipt)
+    if case == "launch_failure":
+        from orch import agents
+
+        spawn = agents.asyncio.create_subprocess_exec
+
+        async def fail_worker(*argv, **kwargs):
+            if "Your task (t" in argv[-1]:
+                raise PermissionError("fixture spawn failure")
+            return await spawn(*argv, **kwargs)
+
+        monkeypatch.setattr(agents.asyncio, "create_subprocess_exec", fail_worker)
+    if case == "workspace_changed":
+        pick = supervisor.Supervisor._pick_live_rules_slot
+
+        def edited(self, task, pool, decision, scope):
+            (cfg.cwd / "unreviewed.py").write_text("fixture = True\n")
+            return pick(self, task, pool, decision, scope)
+
+        monkeypatch.setattr(supervisor.Supervisor, "_pick_live_rules_slot", edited)
     if case == "retry":
         from orch.checks import CheckResult
 
@@ -150,30 +183,48 @@ async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, 
         assert not any(c["role"] == "worker" for c in calls(binary))
         return
     run = await result.run(GOAL)
-    assert result.phase == ("failed" if case == "rejected" else "done"), list(result.logs)
+    no_launch = case in ("rejected", "selected_baseline_lost", "launch_failure", "authorization_failure")
+    assert result.phase == ("failed" if no_launch else "done"), list(result.logs)
     invocations = [c for c in calls(binary) if c["role"] in ("planner", "worker", "reviewer")]
-    assert all(c["model"] == A.model and c["effort"] == A.effort for c in invocations if c["role"] != "worker")
+    protected = {"planner": cfg.planner, "reviewer": cfg.reviewer}
+    assert all((c["model"], c["effort"]) == (protected[c["role"]].model, protected[c["role"]].effort)
+               for c in invocations if c["role"] != "worker")
     workers = [a for a in store.attempts(run) if a["role"] == "worker"]
     first = store.routing_decision(workers[0]["routing_decision_id"])
-    if case == "persistence":
+    if case in ("persistence", "candidate_write_failure"):
         assert "exploration_live" not in first
         assert first["actual"]["effort"] == B.effort
+        assert store.conn.execute("SELECT count(*) FROM routing_decisions WHERE role='worker'").fetchone()[0] == 1
+        from orch.exploration_report import live_report
+
+        assert live_report(store, run_id=run)["overall"]["fallbacks"] == 1
         return
     saved = exploration_live.checked_assignment(first)
     outcome = exploration_live.attribution(first, saved)
     independent = case.startswith("independent_")
     sampled_alternative = independent or case in (
-        "alternative", "count", "concurrent_resource", "rejected", "retry", "interactive")
+        "alternative", "count", "concurrent_resource", "rejected", "retry", "interactive",
+        "unselected_baseline_lost", "launch_failure", "authorization_failure")
     assert saved["exploration_assignment"] is sampled_alternative
     assert first["selection"]["profile"]["effort"] == (A.effort if sampled_alternative else B.effort)
-    if case == "rejected":
+    if no_launch:
         assert outcome["actual_action_propensity"] is None
-        assert outcome["authorization"] == "selected_context_changed"
+        assert outcome["authorization"] == (None if case == "authorization_failure" else
+                                              "identity_mapping" if case == "launch_failure" else
+                                              "selected_context_changed")
+        assert workers[0]["retry_reason"] == ("codex_spawn_failed" if case == "launch_failure" else
+                                               "live_context_changed")
         assert not [c for c in invocations if c["role"] == "worker"]
+    elif case in ("unselected_baseline_lost", "unselected_alternative_lost"):
+        assert outcome["authorization"] == "uncertified_action_mapping"
+        assert outcome["process_started"] is True and outcome["actual_action_propensity"] is None
     else:
         assert outcome["actual_action_propensity"] == ("1/5" if sampled_alternative else
                                                        "4/5" if case == "baseline" else "1")
         assert outcome["process_started"] is True
+    if case in ("expired_review", "workspace_changed"):
+        assert saved["state_at_draw"]["suppression"] == ("reviewed_workspace_changed" if case == "workspace_changed"
+                                                         else "plan_review_changed_or_expired")
     assert result._live_assignments == int(sampled_alternative)
     if total == 2:
         other = store.routing_decision(workers[1]["routing_decision_id"])
@@ -203,7 +254,7 @@ async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, 
         assert next(r["exploration_live"]["explored"] for r in doc["record"]["routing"]
                     if r["role"] == "worker") is sampled_alternative
         actual = next(a for a in doc["record"]["attempts"] if a["role"] == "worker")
-        assert actual["confirmed"] == (None if case == "rejected" else actual["requested"])
+        assert actual["confirmed"] == (None if no_launch else actual["requested"])
         if case == "alternative" or independent:
             from orch.exploration_report import live_report
 
@@ -216,6 +267,25 @@ async def test_live_worker_assignment(qualifying, store, tmp_path, monkeypatch, 
             assert evidence_summary["profiles"][A.spec]["independent_delivery_passes"] == (case == "independent_pass")
             assert evidence_summary["profiles"][B.spec]["independent_acceptance"] == 0
             assert evidence_summary["profiles"][B.spec]["starts"] == 0
+            assert evidence_summary["profiles"][A.spec]["cache_read_input_tokens"] == 5
+            assert evidence_summary["process_starts"] == evidence_summary["completed_invocations"] == 1
+    if case == "alternative":
+        from copy import deepcopy
+
+        from orch.execution_facts import KEY
+
+        for alteration in ({"version": 2}, {"actual_action_propensity": None}):
+            malformed = deepcopy(doc)
+            malformed.pop("sha256")
+            next(row["exploration_live"] for row in malformed["record"]["routing"]
+                 if "exploration_live" in row).update(alteration)
+            with pytest.raises(ValueError, match="contradictory live assignment"):
+                evidence_collection.validate(evidence_collection.sealed(malformed))
+        stored = json.loads(workers[0]["result_json"])
+        stored[KEY]["exploration_live"]["actual_action_propensity"] = "1/2"
+        store.update_attempt(workers[0]["id"], result_json=json.dumps(stored))
+        with Archive(archive) as published, pytest.raises(ValueError, match="invalid live action propensity"):
+            evidence_collection.capture(store, run, published)
 
 
 @pytest.mark.parametrize("epsilon", [0, .05, .10, .20])
@@ -329,3 +399,65 @@ def test_live_cli_with_codex_only(qualifying, tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert main(["--db", str(database), "routing", "exploration", "coverage", "--live", "--run-id", "1"]) == 0
     assert json.loads(capsys.readouterr().out)["overall"]["exact_propensity"] == 1
+
+
+@pytest.mark.parametrize("owned", [True, False])
+async def test_live_approval_tracks_reviewed_dependent_edits(qualifying, store, monkeypatch, owned):
+    cfg, snapshot, binary = qualifying
+    await enroll(cfg, snapshot, A, B)
+    tasks = [{**TASK, "files": ["source.py"]},
+             {**TASK, "id": "t2", "title": "Task 2", "depends_on": ["t1"], "files": ["result.py"]}]
+    (cfg.cwd / "source.py").write_text("initial = True\n")
+    approved = selection(cfg, tasks, 42, limit=2, budget=.8)
+    plan = supervisor.Supervisor._plan
+
+    async def fixture_plan(self):
+        await plan(self)
+        return parse_plan(json.dumps({"tasks": tasks}), 20)
+
+    monkeypatch.setattr(supervisor.Supervisor, "_plan", fixture_plan)
+    run_agent = supervisor.run_agent
+
+    async def edit_after_worker(backend, profile, prompt, cwd, *args, **kwargs):
+        result = await run_agent(backend, profile, prompt, cwd, *args, **kwargs)
+        if "Your task (t1:" in prompt:
+            (cwd / ("source.py" if owned else "other.py")).write_text("changed = True\n")
+        return result
+
+    monkeypatch.setattr(supervisor, "run_agent", edit_after_worker)
+    run = supervisor.Supervisor(replace(cfg, exploration_live=approved), store)
+    run_id = await run.run(GOAL)
+    assert run.phase == "done", list(run.logs)
+    assert [c["task"] for c in calls(binary) if c["role"] == "worker"] == ["t1", "t2"]
+    first, dependent = [exploration_live.checked_assignment(store.routing_decision(a["routing_decision_id"]))
+                        for a in store.attempts(run_id) if a["role"] == "worker"]
+    assert first["distribution"]["effective_epsilon"] == "1/5"
+    assert dependent["distribution"]["effective_epsilon"] == ("1/5" if owned else "0")
+    assert dependent["state_at_draw"]["suppression"] == (None if owned else "reviewed_workspace_changed")
+
+
+async def test_terminal_plan_review_can_be_declined_and_cancelled(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import sys
+
+    primary, terminal = os.openpty()
+    with os.fdopen(terminal) as stdin:
+        try:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            plan = parse_plan(json.dumps({"tasks": [TASK]}), 20)
+            review = exploration_shadow.Selection(
+                exploration.Config(enabled=True, epsilon=.1, seed=42, allow_profiles=(A.spec,)), {})
+            selection = exploration_live.Selection(review, None, time.time() + 10, 1, .25, interactive=True)
+            review_task = asyncio.create_task(exploration_live.review_plan(selection, GOAL, plan, tmp_path, None))
+            await asyncio.sleep(0)
+            assert not review_task.done()
+            os.write(primary, b"\n")
+            assert await asyncio.wait_for(review_task, 1) is selection
+            review_task = asyncio.create_task(exploration_live.review_plan(selection, GOAL, plan, tmp_path, None))
+            await asyncio.sleep(0)
+            review_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await review_task
+        finally:
+            os.close(primary)

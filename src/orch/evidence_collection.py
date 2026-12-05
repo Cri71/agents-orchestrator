@@ -218,16 +218,23 @@ def validate(doc):
                                        and a["auth"] in ("subscription", "api-key") and a["auth"] == record["auth"]
                                        and not a["context_changes"] and not requested.context_failure(a["reason"]))
                                   for a in record["attempts"]), "contradictory execution record")
-        started_routes = {a["routing"] for a in record["attempts"]
-                          if a["role"] == "worker" and a["started"] is True}
+        routed_attempts = {}
+        for attempt in record["attempts"]:
+            if attempt["routing"] is not None:
+                routed_attempts.setdefault(attempt["routing"], []).append(attempt)
         for route in record["routing"]:
             live = route.get("exploration_live")
             if live is not None:
-                requested.require(route["role"] == "worker" and live["version"] == 1
+                linked = routed_attempts.get(route["id"], [])
+                exact = live["propensity_status"] == "exact_authorised_assignment"
+                requested.require(route["role"] == "worker" and route["task"] in task_ids and live["version"] == 1
                                   and live["policy_sha256"] and live["assignment_sha256"]
-                                  and (live["actual_action_propensity"] is None or (
-                                      route["id"] in started_routes and live["authorization"] == "identity_mapping"
-                                      and live["propensity_status"] == "exact_authorised_assignment")),
+                                  and type(live["explored"]) is bool and len(linked) <= 1
+                                  and all(a["role"] == "worker" and a["task"] == route["task"]
+                                          and a["requested"]["backend"] == "codex" for a in linked)
+                                  and exact == (live["actual_action_propensity"] is not None)
+                                  and (not exact or (linked and linked[0]["started"] is True
+                                      and live["authorization"] == "identity_mapping")),
                                   "contradictory live assignment projection")
     if doc["requested"] is not None:
         row = requested.validate_row(doc["requested"])
@@ -367,12 +374,22 @@ def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
                                   (run["registry_snapshot_id"],)).fetchone()
     stored_attempts = store.attempts(run_id)
     attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in stored_attempts]
-    live_outcomes = {}
-    if "exploration_live_policy" in cfg:
-        for row in stored_attempts:
-            facts = mapping(mapping(json.loads(row["result_json"] or "{}")).get(KEY))
-            if mapping(facts.get("process")).get("started") is True:
-                live_outcomes[row["routing_decision_id"]] = facts.get("exploration_live")
+    routing = []
+    for row in store.conn.execute(
+            """SELECT id,task_id,role,decision_json,
+                      json_type(decision_json,'$.exploration_live') AS live
+               FROM routing_decisions WHERE run_id=? ORDER BY sequence_no""",
+            (run_id,)):
+        outcome = None
+        if row["live"] is not None:
+            from .exploration_live import attribution, checked_assignment
+
+            decision = store.routing_decision(row["id"])
+            assignment = checked_assignment(decision)
+            requested.require(assignment is not None and assignment["protocol"] == cfg.get("exploration_live_policy"),
+                              "live assignment does not match execution protocol")
+            outcome = attribution(decision, assignment)
+        routing.append(_routing(row, outcome))
     topology = mapping(cfg.get("topology_advice"))
     def stage(name):
         entry = mapping(topology.get(name))
@@ -404,9 +421,7 @@ def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
                                 "files": len(paths) if (paths := json.loads(t["files"] or "[]")) else None}}
                   for t in tasks],
         "attempts": attempts,
-        "routing": [_routing(r, live_outcomes.get(r["id"])) for r in store.conn.execute(
-            "SELECT id,task_id,role,decision_json FROM routing_decisions WHERE run_id=? ORDER BY sequence_no",
-            (run_id,))],
+        "routing": routing,
         "checks": [{"attempt": c["attempt_id"], "wall_ms": c["wall_ms"], "kind": c["kind"],
                     "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
     })

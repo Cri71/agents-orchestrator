@@ -20,6 +20,10 @@ from orch.store import Store
 
 
 def run(directory, size, repetitions):
+    project = directory / f"project-{size}"
+    project.mkdir()
+    for index in range(16):
+        (project / f"fixture-{index}.py").write_text("value = 1\n" * 64)
     decision = baseline(size)
     decision["context"]["review_attestations"] = {}
     policy = config(decision, .10)
@@ -57,11 +61,17 @@ def run(directory, size, repetitions):
             measure("disabled_attempt", store.start_attempt, run_id, task, "worker", "slot",
                     **baseline_profile, decision_json=payload)
             start = perf_counter_ns()
+            workspace = measure("workspace_binding", exploration_live.workspace_snapshot, project, None)
 
             route = {}
 
             def build(identity, route=route):
                 assignment = selection_for(identity)
+                assignment["ordinary_store"] = store.live_claim_uses_standard_writes()
+                assignment["support_slots"] = {
+                    p: "slot" if p == assignment["selected_profile"] else p
+                    for p, mass in assignment["distribution"]["probabilities"].items() if mass != "0"
+                }
                 profile = exploration_live.candidates(decision)[assignment["selected_profile"]]["profile"]
                 route.update(decision, exploration_live=assignment, exploration_live_sha256=_digest(assignment),
                              selection={"profile": profile, "slot": "slot"})
@@ -70,8 +80,10 @@ def run(directory, size, repetitions):
             claim = measure("claim_including_persistence", store.record_live_claim, run_id, task, build)
             attempt = measure("attempt_link", store.start_attempt, run_id, task, "worker", "slot",
                               **route["selection"]["profile"], decision_id=claim)
+            unchanged = measure("workspace_revalidation", exploration_live.workspace_snapshot, project, None) == workspace
             status = measure("frozen_revalidation", exploration_live.authorisation, route, decision,
-                             same_scope=True, owns_reservation=True, stationary=True, approved=True)
+                             same_scope=True, owns_reservation=True,
+                             stationary=store.live_claim_uses_standard_writes(), approved=unchanged)
             measure("authorization_write", store.authorise_live_claim, claim, attempt,
                     route["exploration_live_sha256"], status, "fixture", [])
             series["live_total"].append((perf_counter_ns() - start) / 1000)

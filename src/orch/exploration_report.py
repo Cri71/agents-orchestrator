@@ -218,15 +218,18 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
     from .router import _digest
 
     def totals():
-        return {"worker_decisions": 0, "sufficient_context": 0, "eligible": 0, "suppressed": 0,
+        return {"worker_decisions": 0, "tasks": set(), "attempts": 0, "retries": 0,
+                "process_starts": 0, "completed_invocations": 0, "failed_invocations": 0,
+                "failed_starts": 0, "unknown_starts": 0, "sufficient_context": 0, "eligible": 0, "suppressed": 0,
                 "abstentions": 0, "missing_assignment": 0, "expected_alternatives": Fraction(0),
-                "sampled_alternatives": 0, "reserved_alternatives": 0, "authorized_alternatives": 0,
+                "claims": 0, "sampled_alternatives": 0, "reserved_alternatives": 0, "authorized_alternatives": 0,
                 "started_alternatives": 0, "fallbacks": 0, "cancelled": 0, "failed_alternatives": 0,
                 "exact_propensity": 0, "unknown_propensity": 0, "assignments_consumed": 0,
                 "reserved_usd": Fraction(0), "reasons": Counter(), "profiles": defaultdict(_profile_counts)}
 
     def add(result, decision, saved, observed, allowlist, registry_models):
         result["worker_decisions"] += 1
+        result["tasks"].add(decision["task_id"])
         actual = decision.get("actual") or {}
         present = {_spec(c["profile"]) for c in decision.get("candidates", ())}
         for name in set(allowlist) | set(requested) | present:
@@ -238,8 +241,17 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
             not actual and decision.get("task_status") == "cancelled")
         if actual:
             profile = result["profiles"][_spec(actual)]
-            profile["starts"] += actual.get("process_started") is True
-            profile["missing_start"] += actual.get("process_started") is None
+            started = actual.get("process_started")
+            result["attempts"] += 1
+            result["retries"] += (actual.get("attempt_no") or 1) > 1
+            result["process_starts"] += started is True
+            result["unknown_starts"] += started is None
+            result["failed_starts"] += started is False and actual.get("status") != "cancelled"
+            invocation = (actual.get("codex_request") or {}).get("status")
+            result["completed_invocations"] += started is True and invocation == "ok"
+            result["failed_invocations"] += started is True and invocation not in (None, "ok", "cancelled", "running")
+            profile["starts"] += started is True
+            profile["missing_start"] += started is None
             if observed:
                 attempt, labels = observed
                 profile["genuine_outcomes"] += 1
@@ -254,7 +266,7 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
                     profile[name] += usage[name]
                 elif actual.get("process_started") is True:
                     profile[f"missing_{name}"] += 1
-            if actual.get("exploration_wall_ms") is not None:
+            if started is True and actual.get("exploration_wall_ms") is not None:
                 profile["wall_ms"] += actual["exploration_wall_ms"]
             local_cost = (actual.get("codex_request") or {}).get("api_equivalent_usd")
             if local_cost is not None:
@@ -262,8 +274,11 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
             elif actual.get("process_started") is True:
                 profile["missing_api_equivalent_usd"] += 1
         if saved is None:
-            result["missing_assignment"] += not bool(decision.get("abstained"))
+            fallback = decision.get("exploration_live_fallback") == "claim_unavailable"
+            result["fallbacks"] += fallback
+            result["missing_assignment"] += not (fallback or decision.get("abstained"))
             return
+        result["claims"] += 1
         pool, probabilities = saved["pool"], saved["distribution"]
         explored = saved["exploration_assignment"]
         outcome = attribution(decision, saved)
@@ -357,7 +372,8 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
         return {k: str(v) if isinstance(v, Fraction) else v for k, v in values.items()}
 
     def finish(values):
-        return exact({**values, "profiles": {name: exact(row) for name, row in sorted(values["profiles"].items())}})
+        return exact({**values, "tasks": len(values["tasks"]),
+                      "profiles": {name: exact(row) for name, row in sorted(values["profiles"].items())}})
 
     keys = ("protocol", "registry", "policy", "type", "difficulty", "size", "authentication", "cli_versions")
     return {"kind": "orch_exploration_live_coverage_v1", "evidence_checked": evidence is not None,
