@@ -174,6 +174,7 @@ class Supervisor:
         cfg_dict["_review_started_at"] = None
         cfg_dict["_review_finished_at"] = None
         cfg_dict["_execution_boundary_complete"] = None
+        initial_interactive_config = None
         self.base_commit = gitutil.head_commit(self.cfg.cwd)
         workspace = self.workspace_mode(self.cfg)
         if self.cfg.evidence_archive is not None:
@@ -205,6 +206,9 @@ class Supervisor:
             cfg_dict["_exploration_live"] = {"execution_uid": self._live_uid, "seed": live.review.policy.seed,
                                              "policy_sha256": _digest(live.protocol()),
                                              "seed_source": live.seed_source, "plan_sha256": live.plan_sha256}
+            if live.interactive:
+                cfg_dict["_exploration_live"]["interactive"] = True
+                initial_interactive_config = cfg_dict.copy()
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -271,14 +275,31 @@ class Supervisor:
                 self._live_workspace_initial = self._live_workspace_expected = workspace_snapshot(
                     self.cfg.cwd, self.base_commit)
             if self._live_selection is not None and self._live_selection.interactive:
-                from .exploration_live import review_plan
+                from .exploration_live import plan_binding, review_plan
+                from .router import _digest
 
                 try:
-                    self._live_selection = await review_plan(self._live_selection, self.goal, plan, self.cfg.cwd,
-                                                             self.base_commit)
+                    reviewed = await review_plan(self._live_selection, self.goal, plan, self.cfg.cwd, self.base_commit)
+                    if reviewed.interactive:
+                        self.log("live task review declined or expired; using Rules")
+                    elif (self._live_workspace_initial is None or time.time() >= reviewed.expires_at
+                          or reviewed.plan_sha256 != plan_binding(self.goal, plan, self.cfg.cwd, self.base_commit,
+                                                                 workspace=self._live_workspace_initial)):
+                        self.log("live task review no longer matches the accepted plan; using Rules")
+                    else:
+                        pending = cfg_dict["_exploration_live"]
+                        binding = {**pending, "plan_sha256": reviewed.plan_sha256,
+                                   "review_expires_at": reviewed.expires_at,
+                                   "task_reviews": {key: _digest(dict(facts))
+                                                    for key, facts in reviewed.review.task_safety.items()}}
+                        self.store.commit_live_review(self.run_id, pending, binding)
+                        self._live_selection = reviewed
+                except sqlite3.Error as exc:
+                    self.log(f"live task review persistence unavailable ({type(exc).__name__}); using Rules")
                 except (OSError, ValueError, TypeError, ArithmeticError) as exc:
                     self.log(f"live task review unavailable ({type(exc).__name__}); using Rules")
-                cfg_dict["_exploration_live"]["plan_sha256"] = self._live_selection.plan_sha256
+                if self._live_selection.interactive:
+                    self._live_selection = self._live_uid = self._live_workspace_expected = None
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
@@ -355,10 +376,15 @@ class Supervisor:
                 except Exception as exc:
                     self.log(f"workspace cleanup failed: {exc}")
             self.finished = time.time()
+            if initial_interactive_config is None:
+                config_write = {"config_json": json.dumps(cfg_dict, default=str)}
+            else:
+                # The committed approval is Store-owned. Patch only fields this run changed.
+                config_write = {"config_updates": {key: value for key, value in cfg_dict.items()
+                                                    if initial_interactive_config.get(key) != value}}
             self.store.update_run(self.run_id, status=self.phase,
                                   final_output=self.final_output, finished_at=self.finished,
-                                  config_json=json.dumps(cfg_dict, default=str),
-                                  budget_stop=self._budget_report() if self.budget_stop else None)
+                                  budget_stop=self._budget_report() if self.budget_stop else None, **config_write)
             try:
                 finish_run_metrics(self.store, self.run_id, len(self.slots),
                                    self.pred_critical_path_ms)
@@ -1505,6 +1531,8 @@ class Supervisor:
             nonlocal route, selected
             assignment = assign(decision, identity, selection=self._live_selection, uid=self._live_uid,
                                 binding=binding, safety=safety, state=state)
+            if self.cfg.exploration_live.interactive:
+                assignment["approval_mode"] = "interactive"
             assignment["support_slots"] = {
                 p: self._free_slot(task, by_profile[p]).name
                 for p, weight in assignment["distribution"]["probabilities"].items() if weight != "0"

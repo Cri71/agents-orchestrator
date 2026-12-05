@@ -461,3 +461,334 @@ async def test_terminal_plan_review_can_be_declined_and_cancelled(tmp_path, monk
                 await review_task
         finally:
             os.close(primary)
+
+
+@pytest.fixture
+def interactive_case(qualifying, store, tmp_path, monkeypatch, request):
+    import os
+    import sys
+
+    cfg, snapshot, binary = qualifying
+    archive = tmp_path / "interactive-archive"
+    evidence = tmp_path / "interactive-evidence.db"
+    with Archive(archive, initialize="observational"):
+        pass
+    Store(evidence).close()
+    monkeypatch.setattr(evidence_collection, "uuid4", lambda: SimpleNamespace(hex="interactive-fixture"))
+    monkeypatch.setattr(supervisor.gitutil, "orch_commit", lambda: "b" * 40)
+    approved = selection(cfg, [TASK], seed(digest("interactive-fixture"), True))
+    interactive = replace(approved, review=exploration_shadow.Selection(approved.review.policy, {}),
+                          plan_sha256=None, interactive=True)
+    case = getattr(request, "param", None)
+    response = {"plan_sha256": approved.plan_sha256,
+                "task_safety": {k: dict(v) for k, v in approved.review.task_safety.items()}}
+    if case == "wrong_digest":
+        response["plan_sha256"] = "f" * 64
+    if case == "missing_approval":
+        response["task_safety"] = {}
+    if case == "risk_abstention":
+        next(iter(response["task_safety"].values()))["requires_abstention"] = True
+    if case == "expired":
+        interactive = replace(interactive, expires_at=time.time() - 1)
+    primary, terminal = os.openpty()
+    with closing(os.fdopen(primary, "wb", buffering=0)) as keyboard, os.fdopen(terminal) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        keyboard.write(("\n" if case == "decline" else json.dumps(response) + "\n").encode())
+        cfg = replace(cfg, exploration_live=interactive, evidence_archive=archive, evidence_db=evidence)
+        yield cfg, snapshot, binary, approved
+
+
+async def test_interactive_claim_is_inspectable_before_run_finishes(interactive_case, store, capsys):
+    import asyncio
+    import sqlite3
+    from copy import deepcopy
+    from pathlib import Path
+
+    from orch.cli import main
+    from orch.requested_evidence import execution_protocol
+
+    cfg, snapshot, binary, approved = interactive_case
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1, mode="hold")
+    database = Path(store.conn.execute("PRAGMA database_list").fetchone()["file"])
+    runner = supervisor.Supervisor(cfg, store)
+    work = asyncio.create_task(runner.run(GOAL))
+    try:
+        async def wait_for_worker():
+            while not any(call["role"] == "worker" for call in calls(binary)):
+                assert not work.done(), list(runner.logs)
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(wait_for_worker(), 4)
+        with closing(Store(database, read_only=True)) as reader:
+            run = reader.run(runner.run_id)
+            assert run["finished_at"] is None
+            decision, = [reader.routing_decision(a["routing_decision_id"])
+                         for a in reader.attempts(runner.run_id) if a["role"] == "worker"]
+            saved = exploration_live.checked_assignment(decision)
+            binding = json.loads(run["config_json"])["_exploration_live"]
+            assert binding["interactive"] is True and saved["approval_mode"] == "interactive"
+            assert binding["review_expires_at"] == saved["review_expires_at"] == approved.expires_at
+            assert saved["plan_sha256"] == binding["plan_sha256"]
+            assert saved["plan_sha256"] == approved.plan_sha256
+            assert saved["distribution"]["effective_epsilon"] == "1/5"
+            config = json.loads(run["config_json"])
+            assert execution_protocol(run, config) == execution_protocol(
+                run, {**config, "_exploration_live": {**binding, "plan_sha256": None}})
+        with closing(Store(database)) as writer:
+            writer.update_run(runner.run_id, config_updates={"_fixture_metadata": {"preserve": True}})
+            with pytest.raises(sqlite3.OperationalError, match="approval was not persisted"):
+                writer.commit_live_review(runner.run_id, binding, binding)
+            tampered = deepcopy(binding)
+            tampered["task_reviews"][saved["binding"]] = "f" * 64
+            writer.update_run(runner.run_id, config_updates={"_exploration_live": tampered})
+            try:
+                with pytest.raises(ValueError, match="task approval binding mismatch"):
+                    exploration_live.checked_assignment(writer.routing_decision(decision["id"]))
+            finally:
+                writer.update_run(runner.run_id, config_updates={"_exploration_live": binding})
+        assert main(["--db", str(database), "routing", "show", str(decision["id"])]) == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["exploration_outcome"]["actual_action_propensity"] is None
+        assert main(["--db", str(database), "routing", "exploration", "coverage",
+                     "--live", "--run-id", str(runner.run_id)]) == 0
+        coverage = json.loads(capsys.readouterr().out)["overall"]
+        assert coverage["claims"] == coverage["authorized_alternatives"] == 1
+        assert coverage["completed_invocations"] == coverage["process_starts"] == 0
+    finally:
+        binary.with_suffix(".release").touch()
+        await asyncio.wait_for(work, 8)
+    assert runner.phase == "done"
+    final = json.loads(store.run(runner.run_id)["config_json"])
+    assert final["_exploration_live"] == binding
+    assert final["_fixture_metadata"] == {"preserve": True}
+
+
+@pytest.mark.parametrize("interactive_case", ["decline", "wrong_digest", "missing_approval", "expired",
+                                              "risk_abstention", "changed_scope", "changed_dependency",
+                                              "changed_revision"], indirect=True)
+async def test_interactive_invalid_or_inapplicable_approval_uses_baseline(interactive_case, store, monkeypatch,
+                                                                       request):
+    cfg, snapshot, binary, _ = interactive_case
+    await enroll(cfg, snapshot, A, B)
+    case = request.node.callspec.params["interactive_case"]
+    scenario(binary, tasks=2 if case == "changed_dependency" else 1)
+    if case in ("changed_scope", "changed_dependency"):
+        plan = supervisor.Supervisor._plan
+
+        async def changed(self):
+            actual = await plan(self)
+            if case == "changed_scope":
+                actual[0].prompt += " altered scope"
+            else:
+                actual[1].depends_on = [actual[0].key]
+            return actual
+
+        monkeypatch.setattr(supervisor.Supervisor, "_plan", changed)
+    if case == "changed_revision":
+        monkeypatch.setattr(supervisor.gitutil, "head_commit", lambda cwd: "f" * 40)
+    runner = supervisor.Supervisor(cfg, store)
+    run_id = await runner.run(GOAL)
+    assert runner.phase == "done"
+    worker_calls = [call for call in calls(binary) if call["role"] == "worker"]
+    assert worker_calls and all(call["model"] == B.model for call in worker_calls)
+    for attempt in store.attempts(run_id):
+        if attempt["role"] == "worker":
+            decision = store.routing_decision(attempt["routing_decision_id"])
+            saved = exploration_live.checked_assignment(decision)
+            if case == "risk_abstention":
+                assert saved["pool"]["reason"] == "task_risk_policy_abstention"
+                assert saved["distribution"]["effective_epsilon"] == "0"
+            else:
+                assert saved is None
+    config = json.loads(store.run(run_id)["config_json"])["_exploration_live"]
+    assert (config["plan_sha256"] is not None) is (case == "risk_abstention")
+    assert runner._live_assignments == 0
+
+
+@pytest.mark.parametrize("failure", ["rollback", "acknowledgement_lost", "cancel_after_commit"])
+async def test_interactive_approval_persistence_failure(interactive_case, store, monkeypatch, failure):
+    import asyncio
+    import sqlite3
+
+    cfg, snapshot, binary, approved = interactive_case
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    if failure == "rollback":
+        store.conn.execute("""CREATE TRIGGER reject_review BEFORE UPDATE OF config_json ON runs
+                              WHEN json_type(NEW.config_json, '$._exploration_live.task_reviews')='object'
+                              BEGIN SELECT RAISE(ABORT, 'private fixture diagnostic'); END""")
+    else:
+        commit = store.commit_live_review
+
+        def lost_result(*args):
+            commit(*args)
+            if failure == "cancel_after_commit":
+                raise asyncio.CancelledError
+            raise sqlite3.OperationalError("private fixture diagnostic")
+
+        monkeypatch.setattr(store, "commit_live_review", lost_result)
+    runner = supervisor.Supervisor(cfg, store)
+    if failure == "cancel_after_commit":
+        with pytest.raises(asyncio.CancelledError):
+            await runner.run(GOAL)
+    else:
+        await runner.run(GOAL)
+        assert runner.phase == "done"
+        assert any("live task review persistence unavailable" in line for line in runner.logs)
+        assert not any("private fixture diagnostic" in line for line in runner.logs)
+    run_id = runner.run_id
+    config = json.loads(store.run(run_id)["config_json"])["_exploration_live"]
+    assert config["plan_sha256"] == (None if failure == "rollback" else approved.plan_sha256)
+    assert ("task_reviews" in config) is (failure != "rollback")
+    assert [(row["model"], row["effort"]) for row in calls(binary) if row["role"] == "worker"] == (
+        [] if failure == "cancel_after_commit" else [(B.model, B.effort)])
+    assert runner._live_assignments == 0
+    assert not store.conn.execute(
+        "SELECT 1 FROM routing_decisions WHERE json_type(decision_json, '$.exploration_live') IS NOT NULL"
+    ).fetchall()
+
+
+@pytest.mark.parametrize("boundary", ["record_live_claim", "authorise_live_claim"])
+async def test_store_rejects_stale_interactive_binding(interactive_case, store, monkeypatch, boundary):
+    cfg, snapshot, binary, _ = interactive_case
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    original = getattr(store, boundary)
+
+    def changed(*args):
+        approval = json.loads(store.run(1)["config_json"])["_exploration_live"]
+        store.update_run(1, config_updates={"_exploration_live": {**approval, "plan_sha256": "f" * 64}})
+        return original(*args)
+
+    monkeypatch.setattr(store, boundary, changed)
+    runner = supervisor.Supervisor(cfg, store)
+    await runner.run(GOAL)
+    chosen = [call["model"] for call in calls(binary) if call["role"] == "worker"]
+    if boundary == "record_live_claim":
+        assert chosen == [B.model]
+        assert runner.phase == "done" and runner._live_assignments == 0
+        assert store.conn.execute(
+            "SELECT count(*) FROM routing_decisions WHERE role='worker' AND task_id IS NOT NULL"
+        ).fetchone()[0] == 1
+    else:
+        assert not chosen
+        assert runner.phase == "failed" and runner._live_assignments == 1
+        worker, = [a for a in store.attempts(1) if a["role"] == "worker"]
+        record = store.routing_decision(worker["routing_decision_id"])
+        assert "exploration_authorization" not in record
+        assert worker["retry_reason"] == "live_context_changed"
+
+
+@pytest.mark.parametrize("boundary", ["before_review_write", "inside_review_write", "after_review_commit",
+                                      "after_worker_claim", "after_authorization", "after_finalization"])
+async def test_interactive_approval_abrupt_exit(interactive_case, store, tmp_path, monkeypatch, request, capsys,
+                                                boundary):
+    import asyncio
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from orch.cli import main
+    from orch.evidence_ingestion import ingest, reconcile
+
+    exit_code = 73
+    marker = os.environ.get("ORCH_TEST_APPROVAL_CRASH")
+    if marker:
+        cfg, snapshot, binary, approved = interactive_case
+        database = store.conn.execute("PRAGMA database_list").fetchone()["file"]
+        Path(marker).write_text(json.dumps({"db": database, "binary": str(binary), "digest": approved.plan_sha256,
+                                            "archive": str(cfg.evidence_archive), "evidence": str(cfg.evidence_db)}))
+        await enroll(cfg, snapshot, A, B)
+        scenario(binary, tasks=1)
+
+        def stop():
+            os._exit(exit_code)
+
+        if boundary == "inside_review_write":
+            store.conn.create_function("fixture_stop", 0, stop)
+            store.conn.execute("""CREATE TEMP TRIGGER crash_review AFTER UPDATE OF config_json ON runs
+                                  WHEN json_type(NEW.config_json, '$._exploration_live.task_reviews')='object'
+                                  BEGIN SELECT fixture_stop(); END""")
+        else:
+            method = {"before_review_write": "commit_live_review", "after_review_commit": "commit_live_review",
+                      "after_worker_claim": "record_live_claim", "after_authorization": "authorise_live_claim",
+                      "after_finalization": "update_run"}[boundary]
+            original = getattr(store, method)
+
+            def interrupt(*args, **kwargs):
+                if boundary == "before_review_write":
+                    stop()
+                outcome = original(*args, **kwargs)
+                if boundary != "after_finalization" or kwargs.get("finished_at") is not None:
+                    stop()
+                return outcome
+
+            monkeypatch.setattr(store, method, interrupt)
+        await supervisor.Supervisor(cfg, store).run(GOAL)
+        pytest.fail("crash boundary was not reached")
+
+    location = tmp_path / "child.json"
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "pytest", "-q", request.node.nodeid, "--basetemp", str(tmp_path / "child"),
+        cwd=request.config.rootpath, env={**os.environ, "ORCH_TEST_APPROVAL_CRASH": str(location)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    try:
+        output, _ = await asyncio.wait_for(child.communicate(), 45)
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert child.returncode == exit_code, output.decode(errors="replace")
+    paths = json.loads(location.read_text())
+    database, archive_path, evidence_path, binary = map(Path, (
+        paths["db"], paths["archive"], paths["evidence"], paths["binary"]))
+    committed = boundary not in ("before_review_write", "inside_review_write")
+    claimed = boundary in ("after_worker_claim", "after_authorization", "after_finalization")
+    finalized = boundary == "after_finalization"
+    with closing(Store(database, read_only=True)) as reader, Archive(archive_path) as archive:
+        run_id = 1
+        run = reader.run(run_id)
+        assert (run["finished_at"] is not None) is finalized
+        config = json.loads(run["config_json"])["_exploration_live"]
+        assert config["plan_sha256"] == (paths["digest"] if committed else None)
+        assert ("task_reviews" in config) is committed
+        claims = reader.conn.execute(
+            "SELECT id FROM routing_decisions WHERE json_type(decision_json,'$.exploration_live')='object'").fetchall()
+        assert len(claims) == int(claimed)
+        if claimed:
+            decision_id = claims[0]["id"]
+            record = reader.routing_decision(decision_id)
+            assert exploration_live.checked_assignment(record)["plan_sha256"] == paths["digest"]
+            assert (record["actual"] is None) is (boundary == "after_worker_claim")
+            assert main(["--db", str(database), "routing", "show", str(decision_id)]) == 0
+            outcome = json.loads(capsys.readouterr().out)["exploration_outcome"]
+            assert outcome["process_started"] is (True if finalized else None)
+            assert outcome["actual_action_propensity"] == ("1/5" if finalized else None)
+        assert main(["--db", str(database), "routing", "exploration", "coverage", "--live", "--run-id", "1"]) == 0
+        coverage = json.loads(capsys.readouterr().out)["overall"]
+        assert coverage["claims"] == coverage["assignments_consumed"] == int(claimed)
+        assert coverage["completed_invocations"] == int(finalized)
+        assert coverage["unknown_starts"] == int(boundary == "after_authorization")
+        assert [call["model"] for call in calls(binary) if call["role"] == "worker"] == (
+            [A.model] if finalized else [])
+        assert list(archive.names()) == ["archive.json"]
+        if finalized:
+            status, identity = evidence_collection.capture(reader, run_id, archive)
+            assert status == "published"
+            assert evidence_collection.capture(reader, run_id, archive) == ("duplicate", identity)
+            assert ingest(archive, identity, evidence_path)["committed"]["observations"] == 1
+            assert ingest(archive, identity, evidence_path)["status"] == "identical"
+            assert reconcile(archive, evidence_path, apply=False)["counts"] == {"identical": 1}
+        else:
+            assert evidence_collection.capture(reader, run_id, archive) == ("pending", None)
+            assert list(archive.names()) == ["archive.json"]
+    if claimed:
+        with closing(Store(database)) as writer:
+            fresh = writer.create_run("unrelated fixture", str(tmp_path), {})
+            with pytest.raises(ValueError, match="invalid live exploration claim"):
+                writer.start_attempt(fresh, record["task_id"], "worker", record["selection"]["slot"],
+                                     **record["selection"]["profile"], decision_id=decision_id)
+            assert not writer.attempts(fresh)

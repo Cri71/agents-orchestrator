@@ -264,6 +264,27 @@ def authorisation(route, check, *, same_scope, owns_reservation, stationary, app
     return "identity_mapping" if assignment["proposal_candidate"] is not None else "unqualified_baseline"
 
 
+def check_run_binding(run, saved):
+    identity = saved["frozen"]["identity"]
+    fields = ("seed", "policy_sha256", "plan_sha256")
+    require(run.get("execution_uid", identity["execution_uid"]) == identity["execution_uid"]
+            and all(run.get(key, saved[key]) == saved[key] for key in fields),
+            "live exploration run binding mismatch")
+    if run.get("interactive") is True or saved.get("approval_mode") == "interactive":
+        require(run.get("interactive") is True and saved.get("approval_mode") == "interactive"
+                and run.get("execution_uid") == identity["execution_uid"]
+                and all(key in run for key in fields) and run.get("seed_source") == saved["seed_source"]
+                and is_hash(run.get("plan_sha256"))
+                and run.get("review_expires_at") == saved["review_expires_at"],
+                "live exploration interactive approval binding mismatch")
+        reviews = run.get("task_reviews")
+        safety = saved["frozen"]["task_safety"]
+        require(isinstance(reviews, dict) and reviews
+                and (not safety and saved["distribution"]["effective_epsilon"] == "0"
+                     or reviews.get(saved["binding"]) == _digest(safety)),
+                "live exploration task approval binding mismatch")
+
+
 def checked_assignment(record):
     saved = record.get("exploration_live")
     if saved is None and "exploration_live_sha256" not in record:
@@ -278,12 +299,7 @@ def checked_assignment(record):
         require(encode(exploration.freeze(record, execution_uid=identity["execution_uid"],
                                           task_safety=frozen["task_safety"], shadow=True)) == encode(frozen),
                 "live exploration baseline binding mismatch")
-        run = record.get("exploration_live_run") or {}
-        require(run.get("execution_uid", identity["execution_uid"]) == identity["execution_uid"]
-                and run.get("seed", saved["seed"]) == saved["seed"]
-                and run.get("policy_sha256", saved["policy_sha256"]) == saved["policy_sha256"]
-                and run.get("plan_sha256", saved["plan_sha256"]) == saved["plan_sha256"],
-                "live exploration run binding mismatch")
+        check_run_binding(record.get("exploration_live_run") or {}, saved)
         policy = exploration.Config(**saved["protocol"]["policy"], seed=saved["seed"])
         require(saved["protocol"]["kind"] == RECORD and saved["policy_sha256"] == _digest(saved["protocol"])
                 and saved["configured_epsilon"] == policy.epsilon and saved["seed_source"] in ("operator", "system"),

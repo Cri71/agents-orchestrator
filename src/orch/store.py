@@ -654,8 +654,33 @@ class Store:
                   **extra}
         return self._insert("runs", fields)
 
-    def update_run(self, run_id: int, **fields: Any) -> None:
-        self._update("runs", run_id, fields)
+    def update_run(self, run_id: int, *, config_updates: dict[str, Any] | None = None, **fields: Any) -> None:
+        if not config_updates:
+            self._update("runs", run_id, fields)
+            return
+        columns = [f"{key} = ?" for key in fields]
+        arguments = ", ".join("?, json(?)" for _ in config_updates)
+        columns.append(f"config_json = json_set(config_json, {arguments})")
+        patch = tuple(value for key, entry in config_updates.items()
+                      for value in (f"$.{key}", json.dumps(entry, default=str)))
+        self._exec(f"UPDATE runs SET {', '.join(columns)} WHERE id = ?",
+                   (*fields.values(), *patch, run_id))
+
+    def commit_live_review(self, run_id: int, pending: dict, approved: dict) -> None:
+        """Publish the entire interactive binding once, before any task-specific Worker claim."""
+        with self.conn:
+            result = self.conn.execute(
+                """UPDATE runs SET config_json=json_set(config_json, '$._exploration_live', json(?))
+                   WHERE id=? AND finished_at IS NULL
+                   AND json_extract(config_json, '$._exploration_live.interactive')=1
+                   AND json_type(config_json, '$._exploration_live.plan_sha256')='null'
+                   AND json_extract(config_json, '$._exploration_live')=json(?)
+                   AND NOT EXISTS (SELECT 1 FROM routing_decisions
+                                   WHERE run_id=runs.id AND role='worker' AND task_id IS NOT NULL)""",
+                (json.dumps(approved), run_id, json.dumps(pending)),
+            )
+            if result.rowcount != 1:
+                raise sqlite3.OperationalError("interactive approval was not persisted")
 
     def pin_registry(self, run_id: int, snapshot: Registry) -> int:
         """Reuse identical validated bytes and pin a run once, in one transaction."""
@@ -737,11 +762,21 @@ class Store:
                    FROM routing_decisions WHERE id=?""", (decision_id,)
             ).fetchone()
             payload = build(dict(row))
+            self._check_live_run_binding(run_id, payload)
             updated = self.conn.execute("UPDATE routing_decisions SET decision_json=? WHERE id=?",
                                         (payload, decision_id))
             if updated.rowcount != 1:
                 raise sqlite3.OperationalError("live exploration claim was not persisted")
         return decision_id
+
+    def _check_live_run_binding(self, run_id, payload):
+        from .exploration_live import check_run_binding
+
+        saved = json.loads(payload)["exploration_live"]
+        config = self.conn.execute(
+            "SELECT json_extract(config_json, '$._exploration_live') FROM runs WHERE id=?", (run_id,)
+        ).fetchone()[0]
+        check_run_binding(json.loads(config) if config is not None else {}, saved)
 
     def live_claim_uses_standard_writes(self):
         return self.conn.execute(
@@ -766,6 +801,9 @@ class Store:
             )
             if result.rowcount != 1:
                 raise sqlite3.OperationalError("live exploration authorisation was not persisted")
+            row = self.conn.execute("SELECT run_id,decision_json FROM routing_decisions WHERE id=?",
+                                    (decision_id,)).fetchone()
+            self._check_live_run_binding(row["run_id"], row["decision_json"])
 
     def _observe_routing_decision(self, decision_id, attempt_id, payload, observer):
         row = self.conn.execute(
