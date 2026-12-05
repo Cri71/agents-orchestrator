@@ -20,6 +20,7 @@ def options(parser):
     shadow = commands.add_parser("shadow", help="inspect original saved Shadow advice")
     shadow.add_argument("decision_id", type=int)
     shadow.add_argument("--counterfactual-config", type=Path, help="explicit alternate policy configuration")
+    shadow.add_argument("--exclude-profile", action="append", default=[], help="exclude from a counterfactual pool")
     coverage = commands.add_parser("coverage", help="report exact Shadow opportunities and proposals")
     coverage.add_argument("--run-id", type=int)
     coverage.add_argument("--profile", action="append", default=[], help="requested profile to include even if absent")
@@ -63,7 +64,9 @@ def run(args):
         print(encode(result))
     except (OSError, sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, ArithmeticError,
             RecursionError) as exc:
-        print(f"orch routing exploration: {exc}", file=sys.stderr)
+        detail = ("unable to read or validate saved exploration records"
+                  if command in ("shadow", "coverage") else str(exc))
+        print(f"orch routing exploration: {detail}", file=sys.stderr)
         return 2
     return 0
 
@@ -95,8 +98,10 @@ def _recorded(args):
         require(advice is not None, "no saved exploration Shadow advice")
         result = {"kind": "orch_exploration_shadow_inspection_v1", "advice": advice,
                   "advice_sha256": decision["exploration_shadow_sha256"], "actual": decision["actual"]}
-        if args.counterfactual_config is not None:
+        if args.counterfactual_config is not None or args.exclude_profile:
             require(advice["proposal"] is not None, "no saved proposal inputs for counterfactual")
-            config = exploration.Config(**read(args.counterfactual_config, parse_float=_exact_number))
-            result["counterfactual"] = exploration.counterfactual(advice["proposal"], config)
+            config = (exploration.Config(**read(args.counterfactual_config, parse_float=_exact_number))
+                      if args.counterfactual_config is not None else None)
+            result["counterfactual"] = exploration.counterfactual(advice["proposal"], config,
+                                                                exclude_profiles=args.exclude_profile)
         return result

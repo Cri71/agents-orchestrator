@@ -233,8 +233,11 @@ def _invocation_exclusions(candidate, context):
         return "applicable_attestation_unverified"
     if not identifier(context.get("cli_versions", {}).get(profile.backend)):
         return "runtime_version_unverified"
+    contradicted = any(c["name"] == "invocation" and c["status"] != "supported" for c in checks)
+    if profile.backend != "codex" and contradicted:
+        return "invocation_binding_unverified"
     if (profile.backend == "codex"
-            and (context.get("authentication") not in ("subscription", "api-key")
+            and (contradicted or context.get("authentication") not in ("subscription", "api-key")
                  or context.get("identity_policy") != "request_verified"
                  or not any(c["name"] == "invocation" and c["status"] == "supported"
                             and c["reason"] == "codex_request_verified_operator_authorized" for c in checks))):

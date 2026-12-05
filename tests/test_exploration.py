@@ -394,6 +394,14 @@ def test_codex_effort_identity_and_attestation_binding():
     result = evaluate(record)
     assert set(result["distribution"]["probabilities"]) == {low.spec, high.spec}
     assert result["distribution"]["probabilities"][low.spec] == "1/10"
+    denied = deepcopy(record)
+    alternative = next(c for c in denied["candidates"] if c["profile"]["effort"] == low.effort)
+    checks = alternative["constraint_evaluation"]["constraints"]
+    invocation = next(c for c in checks if c["name"] == "invocation")
+    alternative["constraint_evaluation"]["constraints"] = (*checks, {
+        **invocation, "mandatory": False, "status": "unsupported", "reason": "attestation_revoked",
+    })
+    assert evaluate(denied)["distribution"]["probabilities"][low.spec] == "0"
     record["context"]["authentication"] = "unsupported"
     assert evaluate(record)["pool"]["reason"] == "codex_invocation_binding_unverified"
     record["context"]["authentication"] = "subscription"

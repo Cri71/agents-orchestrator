@@ -1,20 +1,25 @@
 """Offline exact coverage for recorded Shadow decisions and their actual attempt links."""
 
+import json
 from collections import Counter, defaultdict
 from fractions import Fraction
 
+from .execution_facts import KEY
 from .exploration_shadow import checked_advice
-from .profiles import AgentProfile
+from .profiles import AgentProfile, parse_spec
+from .store import exploration_run
 
 RISK_GAPS = {"unknown_task_risk", "conflicting_task_facts", "task_risk_provenance_unverified"}
 
 
 def _profile():
-    return {"candidate_decisions": 0, "admitted_decisions": 0, "eligibility_opportunities": 0,
+    return {"registry_model_present_decisions": 0, "approved_alternative_decisions": 0,
+            "candidate_decisions": 0, "admitted_decisions": 0,
+            "eligibility_opportunities": 0,
             "eligible_zero_exploration_probability": 0, "positive_exploration_probability": 0,
             "expected_hypothetical_selections": Fraction(0), "expected_exploration_assignments": Fraction(0),
             "sampled_hypothetical_selections": 0, "sampled_hypothetical_exploration": 0,
-            "actual_selected_attempts": 0, "actual_process_starts": 0,
+            "actual_selected_attempts": 0, "actual_process_starts": 0, "unknown_process_starts": 0,
             "genuine_actual_observations": Counter()}
 
 
@@ -23,7 +28,8 @@ def _spec(profile):
 
 
 def _coverage():
-    return {"worker_decisions": 0, "sufficient_context": 0, "exploration_eligible": 0,
+    return {"worker_decisions": 0, "worker_tasks": set(), "retry_attempts": 0, "allowlist_known_decisions": 0,
+            "sufficient_context": 0, "exploration_eligible": 0,
             "suppressed": 0, "abstentions": 0, "unobserved": 0, "observer_errors": 0,
             "missing_or_conflicting_risk": 0, "proposal_comparisons": 0, "proposal_disagreements": 0,
             "expected_exploration_assignments": Fraction(0), "sampled_hypothetical_exploration": 0,
@@ -32,19 +38,33 @@ def _coverage():
             "profiles": defaultdict(_profile)}
 
 
-def _add(bucket, decision, advice, requested, genuine):
+def _add(bucket, decision, advice, requested, genuine, registered):
     profiles = bucket["profiles"]
     for spec in requested:
-        profiles[spec]
+        profiles[spec]["registry_model_present_decisions"] += spec in registered
     bucket["worker_decisions"] += 1
+    if decision.get("task_id") is not None:
+        bucket["worker_tasks"].add((decision["run_id"], decision["task_id"]))
+    run = decision.get("exploration_run") or {}
+    proposal = advice["proposal"] if advice else None
+    allowlist = run.get("allow_profiles")
+    if allowlist is None and proposal:
+        allowlist = proposal["config"]["allow_profiles"]
+    if allowlist is not None:
+        bucket["allowlist_known_decisions"] += 1
+        for spec in allowlist:
+            profiles[spec]["approved_alternative_decisions"] += 1
     actual = decision.get("actual")
     if actual:
         profile = profiles[_spec(actual)]
         profile["actual_selected_attempts"] += 1
-        profile["actual_process_starts"] += actual.get("process_started") is True
-        if advice:
-            key = (advice["execution_uid"], advice["attempt_id"], decision["id"],
-                   decision["registry_hash"], _spec(actual))
+        started = actual.get("process_started")
+        profile["actual_process_starts"] += started is True
+        profile["unknown_process_starts"] += started is None
+        bucket["retry_attempts"] += (actual.get("attempt_no") or 0) > 1
+        if started is True and run.get("source") and run.get("execution_uid"):
+            key = (run["source"], run["execution_uid"], decision["run_id"], actual["attempt_id"],
+                   decision.get("id"), run["registry_hash"], _spec(actual))
             profile["genuine_actual_observations"].update(genuine.get(key, {}))
     if not advice:
         bucket["unobserved"] += 1
@@ -52,7 +72,6 @@ def _add(bucket, decision, advice, requested, genuine):
     if advice["status"] == "observer_error":
         bucket["observer_errors"] += 1
         return
-    proposal = advice["proposal"]
     pool, distribution = proposal["pool"], proposal["distribution"]
     mode, reason = proposal["selection_mode"], pool["reason"]
     alternatives = set(advice["eligibility_opportunities"])
@@ -79,8 +98,6 @@ def _add(bucket, decision, advice, requested, genuine):
     bucket["configured_epsilon"][str(Fraction(str(proposal["configured_epsilon"])))] += 1
     bucket["effective_epsilon"][distribution["effective_epsilon"]] += 1
     bucket["sampled_hypothetical_exploration"] += mode == "exploration"
-    for spec in proposal["config"]["allow_profiles"]:
-        profiles[spec]
     for spec, value in distribution["probabilities"].items():
         profile = profiles[spec]
         probability = Fraction(value)
@@ -101,7 +118,7 @@ def _finish(bucket):
     def exact(values):
         return {k: str(v) if isinstance(v, Fraction) else v for k, v in values.items()}
 
-    return exact({**bucket, "proposal_disagreement_rate": (
+    return exact({**bucket, "worker_tasks": len(bucket["worker_tasks"]), "proposal_disagreement_rate": (
         Fraction(bucket["proposal_disagreements"], bucket["proposal_comparisons"])
         if bucket["proposal_comparisons"] else None),
         "profiles": {spec: exact(profile) for spec, profile in sorted(bucket["profiles"].items())}})
@@ -110,7 +127,7 @@ def _finish(bucket):
 def _genuine(connection):
     from .evidence_db import validated_records
 
-    result = defaultdict(Counter)
+    result = {}
     if connection is None:
         return result
     for doc, _ in validated_records(connection):
@@ -118,11 +135,13 @@ def _genuine(connection):
             continue
         for attempt in doc["record"]["attempts"]:
             if attempt["role"] == "worker" and attempt["started"] is True:
-                key = (doc["uid"], attempt["id"], attempt["routing"], doc["record"]["registry"],
-                       _spec(attempt["requested"]))
-                result[key]["requested"] += 1
+                key = (doc["source"], doc["uid"], doc["record"]["run_id"], attempt["id"], attempt["routing"],
+                       doc["record"]["registry"], _spec(attempt["requested"]))
+                # The sealed source and run UID uniquely identify a finalized publication.
+                # A duplicate link cannot increase the number of actual executions.
+                result[key] = {"requested": 1}
                 if attempt["confirmed"] == attempt["requested"]:
-                    result[key]["locally_confirmed"] += 1
+                    result[key]["locally_confirmed"] = 1
     return result
 
 
@@ -133,6 +152,8 @@ def report(store, *, run_id=None, requested=(), evidence=None):
     strata = defaultdict(_coverage)
     if store.schema_version() >= 4:
         genuine = _genuine(evidence)
+        requested_models = {spec: parse_spec(spec)[0].model for spec in requested}
+        registered = {None: set()}
         # Include Worker attempts whose optional observation could not be
         # produced, plus Rules abstentions which have no linked attempt.
         ids = store.conn.execute(
@@ -149,20 +170,37 @@ def report(store, *, run_id=None, requested=(), evidence=None):
                ORDER BY decision_id, attempt_id""", (run_id, run_id))
         for row in ids:
             if row["decision_id"] is None:
-                actual = store.conn.execute("SELECT backend,model,effort FROM attempts WHERE id=?",
-                                            (row["attempt_id"],)).fetchone()
-                _add(overall, {"actual": dict(actual)}, None, requested, genuine)
-                continue
-            decision = store.routing_decision(row["decision_id"])
-            advice = checked_advice(decision)
-            _add(overall, decision, advice, requested, genuine)
+                actual = store.conn.execute(
+                    f"""SELECT a.id AS attempt_id, a.run_id, a.task_id, a.backend, a.model, a.effort,
+                               a.attempt_no, r.config_json, rs.content_hash,
+                               CASE WHEN json_valid(a.result_json)
+                                    THEN json_type(a.result_json, '$.{KEY}.process.started') END AS process_type
+                        FROM attempts a JOIN runs r ON r.id = a.run_id
+                        LEFT JOIN model_registry_snapshots rs ON rs.id = r.registry_snapshot_id
+                        WHERE a.id=?""", (row["attempt_id"],)).fetchone()
+                decision = {"run_id": actual["run_id"], "task_id": actual["task_id"],
+                            "exploration_run": exploration_run(json.loads(actual["config_json"]),
+                                                               actual["content_hash"], actual["task_id"]),
+                            "actual": {**dict(actual), "process_started": {"true": True, "false": False}.get(
+                                actual["process_type"])}}
+                advice = None
+            else:
+                decision = store.routing_decision(row["decision_id"])
+                advice = checked_advice(decision)
+            registry_hash = decision["exploration_run"]["registry_hash"]
+            if requested_models and registry_hash not in registered:
+                row = store.conn.execute("SELECT payload_json FROM model_registry_snapshots WHERE content_hash=?",
+                                         (registry_hash,)).fetchone()
+                models = {model["model_id"] for model in json.loads(row["payload_json"])["models"]}
+                registered[registry_hash] = {spec for spec, model in requested_models.items() if model in models}
+            _add(overall, decision, advice, requested, genuine, registered.get(registry_hash, ()))
             context = decision.get("context", {})
             task = context.get("task") or {}
             stratum = (task.get("type"), task.get("difficulty"), task.get("size"), context.get("workspace"),
                        context.get("permission_profile"), context.get("topology"), context.get("authentication"),
-                       tuple(sorted(context.get("cli_versions", {}).items())), decision.get("registry_hash"),
+                       tuple(sorted(context.get("cli_versions", {}).items())), registry_hash,
                        decision.get("router_mode"))
-            _add(strata[stratum], decision, advice, requested, genuine)
+            _add(strata[stratum], decision, advice, requested, genuine, registered.get(registry_hash, ()))
     keys = ("category", "difficulty", "size", "workspace", "permission", "topology",
             "authentication", "cli_versions", "registry", "router")
     return {"kind": "orch_exploration_shadow_coverage_v1", "run_id": run_id,

@@ -51,6 +51,12 @@ def task_binding(goal, task, cwd, base_commit=None):
     return _digest([str(cwd.resolve()), base_commit, goal, asdict(task)])
 
 
+
+def task_review(selection, goal, task, cwd, base_commit):
+    binding = task_binding(goal, task, cwd, base_commit)
+    safety = dict(selection.task_safety.get(binding, {}))
+    return {"task": binding, "review": _digest([binding, safety]) if safety else None}
+
 def _eligible(proposal, config):
     if config.epsilon:
         return proposal["pool"]["eligible_alternatives"]
@@ -95,7 +101,7 @@ def observe(baseline, identity, attempt_id, *, selection, uid, goal, task, cwd, 
                   "status": "observer_error", "proposal": None, "eligibility_opportunities": [],
                   "differs_from_selected_profile": None}
         checksum = _digest(advice)
-    return encode({**baseline, "exploration_shadow": advice, "exploration_shadow_sha256": checksum})
+    return advice, checksum
 
 
 def checked_advice(record):
@@ -116,6 +122,7 @@ def _checked_advice(record):
            "invalid exploration Shadow record fields")
     identity = {k: record[k] for k in exploration.IDENTITY_KEYS}
     actual = record.get("actual")
+    run = record.get("exploration_run") or {}
     profile = ({k: actual[k] for k in ("backend", "model", "effort")} if actual is not None else None)
     authority = {"rules": "rules_admitted_ranking", "shadow": "hypothetical_shadow_ranking"}
     require(type(advice["version"]) is int and advice["version"] == VERSION
@@ -125,6 +132,8 @@ def _checked_advice(record):
             and advice["baseline_authority"] == authority[record["router_mode"]]
             and (record["router_mode"] != "rules" or profile == record["recommendation"])
             and identifier(advice["execution_uid"])
+            and advice["execution_uid"] == run.get("execution_uid", advice["execution_uid"])
+            and (run.get("registry_hash") is None or record["registry_hash"] == run["registry_hash"])
             and advice["attempt_id"] == (actual["attempt_id"] if actual else None)
             and type(advice["attempt_no"]) is int and advice["attempt_no"] > 0
             and (not actual or advice["attempt_no"] == actual["attempt_no"])
@@ -132,6 +141,11 @@ def _checked_advice(record):
             and is_hash(advice["task_binding_sha256"])
             and (advice["task_review_sha256"] is None or is_hash(advice["task_review_sha256"])),
             "invalid exploration Shadow decision binding")
+    binding = run.get("task_binding")
+    if binding is not None:
+        require(advice["task_binding_sha256"] == binding["task"]
+                and advice["task_review_sha256"] == binding["review"],
+                "invalid exploration task review binding")
     proposal = advice["proposal"]
     if advice["status"] == "observer_error":
         require(proposal is None and advice["eligibility_opportunities"] == []
@@ -144,6 +158,7 @@ def _checked_advice(record):
     expected = exploration.freeze(record, execution_uid=advice["execution_uid"], task_safety=safety, shadow=True)
     require(proposal["proposal_kind"] == "offline" and config.enabled and config.seed is not None
             and config.allow_profiles and encode(expected) == encode(proposal["frozen"])
+            and proposal["policy_sha256"] == run.get("policy_sha256", proposal["policy_sha256"])
             and advice["task_review_sha256"] == (_digest([advice["task_binding_sha256"], safety]) if safety else None)
             and advice["eligibility_opportunities"] == _eligible(proposal, config)
             and advice["differs_from_selected_profile"] is _disagreement(proposal, profile),

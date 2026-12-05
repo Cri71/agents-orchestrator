@@ -173,8 +173,17 @@ class Supervisor:
         if self.cfg.exploration_shadow is not None:
             from uuid import uuid4
 
+            from .exploration import POLICY
+            from .router import _digest
+
+            policy = self.cfg.exploration_shadow.policy
             self._exploration_uid = cfg_dict.get("_evidence_collection", {}).get("uid") or uuid4().hex
             cfg_dict["exploration_shadow_enabled"] = True
+            cfg_dict["exploration_shadow_run"] = {
+                "execution_uid": self._exploration_uid,
+                "policy_sha256": _digest([POLICY, asdict(policy)]),
+                "allow_profiles": policy.allow_profiles,
+            }
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -247,6 +256,17 @@ class Supervisor:
                                              merged_from=json.dumps(t.merged_from)
                                              if t.merged_from else None)
                 self.tasks[t.key] = TaskState(planned=t, id=tid)
+            if self._exploration_uid is not None:
+                from .exploration_shadow import task_review
+
+                try:
+                    cfg_dict["exploration_shadow_run"]["task_bindings"] = {
+                        str(t.id): task_review(self.cfg.exploration_shadow, self.goal, t.planned,
+                                               self.cfg.cwd, self.base_commit) for t in self.tasks.values()
+                    }
+                    self.store.update_run(self.run_id, config_json=json.dumps(cfg_dict, default=str))
+                except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                    self.log(f"exploration Shadow task binding unavailable ({type(exc).__name__}); continuing")
             self.log(f"plan ready: {len(plan)} task(s)")
             self._log_critical_path()
             self._set_phase("running")
@@ -1102,7 +1122,6 @@ class Supervisor:
         if self._exploration_uid is None or role != "worker" or task is None:
             return {}
         from .exploration_shadow import observe
-        from .router import encode
 
         def observer(baseline, identity, attempt_id):
             try:
@@ -1111,7 +1130,6 @@ class Supervisor:
                                base_commit=self.base_commit, profile=profile, attempt_no=task.attempts if attempt_id is not None else task.attempts + 1)
             except Exception as exc:  # noqa: BLE001 - preserve baseline on any advisory failure
                 self.log(f"exploration Shadow unavailable ({type(exc).__name__}); recorded baseline decision")
-                return encode(baseline)
 
         return {"decision_observer": observer}
 

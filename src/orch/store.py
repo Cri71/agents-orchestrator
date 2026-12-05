@@ -318,6 +318,15 @@ _V4 = (
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((2, _V2), (3, _V3), (4, _V4), (5, V5))
 
 
+def exploration_run(config: dict, registry_hash: str | None, task_id: int | None) -> dict:
+    binding = config.get("exploration_shadow_run", {})
+    evidence = config.get("_evidence_collection", {})
+    return {**{key: binding[key] for key in ("execution_uid", "policy_sha256", "allow_profiles") if key in binding},
+            "task_binding": binding.get("task_bindings", {}).get(str(task_id)),
+            "source": evidence.get("source"), "registry_hash": registry_hash,
+            **({"execution_uid": evidence["uid"]} if evidence.get("uid") else {})}
+
+
 def _check_score(score: float) -> None:
     if not 0 <= score <= 1:
         raise ValueError("score must be between 0 and 1")
@@ -708,8 +717,14 @@ class Store:
         row = self.conn.execute(
             """SELECT id, run_id, task_id, role, sequence_no, created_at
                FROM routing_decisions WHERE id = ?""", (decision_id,)).fetchone()
-        self.conn.execute("UPDATE routing_decisions SET decision_json=? WHERE id=?",
-                          (observer(json.loads(payload), dict(row), attempt_id), decision_id))
+        observation = observer(json.loads(payload), dict(row), attempt_id)
+        if observation is not None:
+            advice, checksum = observation
+            # Preserve the database's baseline even if the observer mutates its detached input.
+            self.conn.execute(
+                """UPDATE routing_decisions SET decision_json=json_set(
+                   decision_json, '$.exploration_shadow', json(?), '$.exploration_shadow_sha256', ?)
+                   WHERE id=?""", (json.dumps(advice, allow_nan=False), checksum, decision_id))
 
     def _insert_routing_decision(self, run_id: int, task_id: int | None, role: str,
                                  payload: str, created_at: float) -> int:
@@ -1028,11 +1043,19 @@ class Store:
             """SELECT d.*, r.registry_snapshot_id,
                       a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
                       a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason, a.attempt_no,
+                      a.run_id AS attempt_run_id, a.task_id AS attempt_task_id, a.role AS attempt_role,
+                      CASE WHEN json_valid(r.config_json)
+                           AND json_extract(r.config_json, '$.exploration_shadow_enabled') = 1
+                           THEN r.config_json END AS exploration_config,
+                      rs.content_hash AS pinned_registry_hash,
                       CASE WHEN json_extract(d.decision_json, '$.router_version') = 4
                                 OR json_type(d.decision_json, '$.exploration_shadow') IS NOT NULL
                                 OR json_extract(d.decision_json, '$.context.identity_policy') = 'request_verified'
+                                OR CASE WHEN json_valid(r.config_json)
+                                   THEN json_extract(r.config_json, '$.exploration_shadow_enabled') = 1 END
                            THEN a.result_json END AS execution_facts
                FROM routing_decisions d JOIN runs r ON r.id = d.run_id
+               LEFT JOIN model_registry_snapshots rs ON rs.id = r.registry_snapshot_id
                LEFT JOIN attempts a ON a.routing_decision_id = d.id
                WHERE d.id = ?""", (decision_id,)).fetchone()
         if row is None:
@@ -1046,7 +1069,14 @@ class Store:
         request_verified = result.get("context", {}).get("identity_policy") == "request_verified"
         request = {}
         adaptive = result.get("router_version") == 4
-        exploration = "exploration_shadow" in result
+        exploration = row["exploration_config"] is not None or "exploration_shadow" in result
+        if row["exploration_config"] is not None:
+            result["exploration_run"] = exploration_run(json.loads(row["exploration_config"]),
+                                                       row["pinned_registry_hash"], row["task_id"])
+        if exploration and row["attempt_id"] is not None and (
+            row["attempt_run_id"], row["attempt_task_id"], row["attempt_role"]
+        ) != (row["run_id"], row["task_id"], row["role"]):
+            raise ValueError("invalid exploration attempt row linkage")
         if (adaptive or request_verified or exploration) and row["attempt_id"] is not None:
             from .execution_facts import KEY, VERSION, identifier, mapping
 

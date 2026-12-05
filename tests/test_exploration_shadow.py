@@ -11,7 +11,13 @@ from test_exploration import SAFETY, baseline
 from test_live_routing import enroll, live  # noqa: F401 - fixture
 from test_shadow_router import A, B
 
-from orch import evidence_collection, exploration, exploration_shadow, supervisor
+from orch import (
+    evidence_collection,
+    evidence_ingestion,
+    exploration,
+    exploration_shadow,
+    supervisor,
+)
 from orch.agents import AgentResult
 from orch.calibration import digest
 from orch.cli import main
@@ -168,6 +174,12 @@ async def test_rules_dag_retries_exact_distribution_and_execution_parity(
             assert counterfactual["advice"] == first
             assert counterfactual["counterfactual"]["counterfactual_of"] == first["proposal"]["sha256"]
             assert counterfactual["counterfactual"]["proposal_candidate"] == B.spec
+            assert counterfactual["counterfactual"]["randomisation"]["input_sha256"] != (
+                first["proposal"]["randomisation"]["input_sha256"])
+            assert main([*inspection, "--exclude-profile", A.spec]) == 0
+            restricted = json.loads(capsys.readouterr().out)
+            assert restricted["advice"] == first
+            assert restricted["counterfactual"]["distribution"]["probabilities"][A.spec] == "0"
     assert traces[0] == traces[1]
     for outcome in outcomes:
         del outcome["first_worker"]
@@ -203,18 +215,19 @@ def test_observed_context_restrictions(case, reason, cfg):
     task = parse_plan(PLAN, 20)[0]
     actual = record["recommendation"]
     identity = {k: record[k] for k in exploration_shadow.exploration.IDENTITY_KEYS}
-    encoded = exploration_shadow.observe(record, identity, 7 if actual else None,
+    advice, checksum = exploration_shadow.observe(record, identity, 7 if actual else None,
                                          selection=settings(.1, cfg.cwd, safety), uid="scope-fixture",
                                          goal=GOAL, task=task, cwd=cfg.cwd, profile=AgentProfile(**actual) if actual else None,
                                          attempt_no=1)
-    inspected = json.loads(encoded)
+    inspected = {**json.loads(encode(record)), "exploration_shadow": advice,
+                 "exploration_shadow_sha256": checksum}
     inspected["actual"] = {**actual, "attempt_id": 7, "attempt_no": 1} if actual else None
     advice = exploration_shadow.checked_advice(inspected)
     assert advice["proposal"]["pool"]["reason"] == reason
     assert advice["proposal"]["proposal_propensity"] == ("1" if actual else None)
 
 
-@pytest.mark.parametrize("failure", ["observer", "write", "cancel"])
+@pytest.mark.parametrize("failure", ["observer", "mutating_observer", "write", "cancel"])
 async def test_recover_observation_without_replacing_rules(live, store, monkeypatch, failure):  # noqa: F811
     cfg, _, _ = live
     await enroll(live)
@@ -236,6 +249,13 @@ async def test_recover_observation_without_replacing_rules(live, store, monkeypa
             raise RuntimeError("private detail")
 
         monkeypatch.setattr(exploration_shadow.exploration, "_evaluate", fail)
+    elif failure == "mutating_observer":
+        def corrupt(baseline, *args, **kwargs):
+            baseline["recommendation"] = None
+            baseline["reason"] = "private detail"
+            raise RuntimeError("private detail")
+
+        monkeypatch.setattr(exploration_shadow, "observe", corrupt)
     elif failure == "write":
         store.conn.execute("""CREATE TRIGGER refuse_advice BEFORE UPDATE ON routing_decisions
                            BEGIN SELECT RAISE(ABORT, 'private detail'); END""")
@@ -259,9 +279,13 @@ async def test_recover_observation_without_replacing_rules(live, store, monkeypa
     else:
         assert sup.phase == "done"
         assert summary["observer_errors" if failure == "observer" else "unobserved"] == summary["worker_decisions"]
+        assert sum(p["actual_process_starts"] for p in summary["profiles"].values()) == summary["worker_decisions"]
+        assert summary["allowlist_known_decisions"] == summary["worker_decisions"]
+        assert all(d["recommendation"] and d["reason"] != "private detail" for d in selected(store, sup.run_id))
 
 
-def test_cli_explicit_configuration_errors_and_record_tampering(cfg, tmp_path, capsys):
+@pytest.mark.parametrize("tamper", ["distribution", "selection", "propensity", "attempt", "facts", "registry", "version"])
+def test_cli_explicit_configuration_errors_and_record_tampering(cfg, tmp_path, capsys, tamper):
     db, path = tmp_path / "unopened.db", tmp_path / "selection.json"
     run = ["--db", str(db), "run", "--exploration-shadow", str(path)]
     valid = {"version": 1, "policy": asdict(settings(.1, cfg.cwd).policy), "task_safety": {}}
@@ -295,12 +319,138 @@ def test_cli_explicit_configuration_errors_and_record_tampering(cfg, tmp_path, c
         assert advice["attempt_id"] == attempt
         # Even with recomputed checksums the exact distribution and propensity must agree.
         proposal = advice["proposal"]
-        proposal["distribution"]["probabilities"][recommendation.spec] = "1/2"
+        if tamper == "distribution":
+            proposal["distribution"]["probabilities"][recommendation.spec] = "1/2"
+        elif tamper == "selection":
+            proposal["proposal_candidate"] = "claude:unsampled:medium"
+        elif tamper == "propensity":
+            proposal["proposal_propensity"] = "1/2"
+        elif tamper == "attempt":
+            advice["attempt_id"] += 1
+        elif tamper == "facts":
+            proposal["frozen"]["baseline"]["context"]["attempt_no"] = 99
+        elif tamper == "registry":
+            saved["registry_hash"] = "a" * 64
+        else:
+            advice["version"] = 99
         proposal["sha256"] = _digest({k: v for k, v in proposal.items() if k != "sha256"})
         saved["exploration_shadow_sha256"] = _digest(advice)
         with store.conn:
             store.conn.execute("UPDATE routing_decisions SET decision_json=? WHERE id=?", (encode(saved), decision_id))
-        with pytest.raises(ValueError, match="inconsistent exploration decision"):
+        with pytest.raises(ValueError):
             exploration_shadow.checked_advice(store.routing_decision(decision_id))
     assert main(["--db", str(db), "routing", "show", str(decision_id)]) == 2
     assert main(["--db", str(db), "routing", "exploration", "coverage"]) == 2
+
+
+def test_coverage_counts_attempt_without_route_and_distinguishes_registry_presence(tmp_path):
+    from test_shadow_router import catalog
+
+    requested = ("claude:candidate-a", "claude:candidate-b:medium", "claude:missing:medium")
+    with closing(Store(tmp_path / "run.db")) as store:
+        assert report(store, requested=requested)["overall"]["worker_decisions"] == 0
+        run = store.create_run("synthetic", str(tmp_path), {
+            "exploration_shadow_enabled": True,
+            "exploration_shadow_run": {"allow_profiles": [B.spec]},
+        })
+        store.pin_registry(run, catalog())
+        task = store.create_task(run, "t1", "fixture", "fixture", [], None)
+        first = store.start_attempt(run, task, "worker", "fixture", A.backend, A.model, attempt_no=1)
+        store.update_attempt(first, result_json=encode({"_execution_facts": {"process": {"started": True}}}))
+        store.start_attempt(run, task, "worker", "fixture", B.backend, B.model, B.effort, attempt_no=2)
+        result = report(store, run_id=run, requested=requested)
+        overall = result["overall"]
+        assert overall["unobserved"] == overall["worker_decisions"] == 2
+        assert overall["worker_tasks"] == overall["retry_attempts"] == 1
+        assert overall["exploration_eligible"] == 0
+        assert sum(s["worker_decisions"] for s in result["strata"]) == 2
+        assert overall["profiles"][A.spec]["actual_process_starts"] == 1
+        assert overall["profiles"][A.spec]["registry_model_present_decisions"] == 2
+        assert overall["profiles"][A.spec]["approved_alternative_decisions"] == 0
+        assert overall["profiles"][B.spec]["approved_alternative_decisions"] == 2
+        assert overall["profiles"][B.spec]["unknown_process_starts"] == 1
+        assert overall["profiles"]["claude:missing:medium"]["registry_model_present_decisions"] == 0
+
+
+async def test_independent_acceptance_attributed_to_single_executed_worker(live, monkeypatch, tmp_path):  # noqa: F811
+    from orch import registry
+
+    cfg, snapshot, scope = live
+    low = AgentProfile("claude", B.model, "low")
+    high = AgentProfile("claude", B.model, "high")
+    catalog = snapshot.as_dict()
+    model = next(row for row in catalog["models"] if row["model_id"] == B.model)
+    model["reasoning_efforts"] = ["low", "high"]
+    snapshot = registry.parse(catalog)
+    cfg.registry_path.write_text(snapshot.payload)
+    cfg = replace(cfg, profiles=[low, high], planner=high, reviewer=high)
+    await enroll((cfg, snapshot, scope), (low, high))
+    now = time.time()
+    task = json.loads(PLAN)["tasks"][0]
+    plan = encode({"tasks": [task]})
+    project = tmp_path / "project"
+    project.mkdir()
+    archive, evidence = tmp_path / "archive", tmp_path / "evidence.db"
+    with Archive(archive, initialize="synthetic"):
+        pass
+    Store(evidence).close()
+    monkeypatch.setattr(evidence_collection, "uuid4", lambda: SimpleNamespace(hex="synthetic-acceptance"))
+    uid = digest("synthetic-acceptance")
+    identity = {"execution_uid": uid, "run_id": 1, "sequence_no": 2, "id": 2}
+    seed = next(n for n in range(10_000)
+                if exploration._sample({"baseline_candidate": high.spec, "eligible_alternatives": [low.spec]},
+                                       {"effective_epsilon": "1/5"}, exploration._random_input(identity, n))[1] == low.spec)
+
+    async def agent(backend, profile, prompt, *args, **kwargs):
+        result = AgentResult(status="ok", model_resolved=profile.model, cost_usd=.25, input_tokens=20,
+                             output_tokens=5, wall_ms=123, usage_reported=True,
+                             text=plan if "You are the planner" in prompt else "FINAL: fixture")
+        result.facts.process_started = True
+        result.facts.process_status = "ok"
+        result.facts.claude({"type": "result", "usage": {"input_tokens": 20, "output_tokens": 5}})
+        return result
+
+    monkeypatch.setattr(supervisor, "run_agent", agent)
+    selection = settings(.2, project, seed=seed)
+    selection = exploration_shadow.Selection(replace(selection.policy, allow_profiles=(low.spec, high.spec)),
+                                              {key: dict(value) for key, value in selection.task_safety.items()})
+
+    original = exploration_shadow.observe
+
+    def mutate_detached_baseline(baseline, *args, **kwargs):
+        observation = original(baseline, *args, **kwargs)
+        baseline["recommendation"] = None
+        return observation
+
+    monkeypatch.setattr(exploration_shadow, "observe", mutate_detached_baseline)
+    active = replace(cfg, cwd=project, evidence_archive=archive, evidence_db=evidence,
+                     exploration_shadow=selection)
+    with closing(Store(tmp_path / "runs.db")) as store:
+        run = await asyncio.wait_for(supervisor.Supervisor(active, store).run(GOAL), 5)
+        worker, = [d for d in selected(store, run) if d["role"] == "worker"]
+        advice = exploration_shadow.checked_advice(worker)
+        assert advice["proposal"]["proposal_candidate"] == low.spec
+        assert advice["selected_profile"] == asdict(high)
+        assert advice["actual_action_propensity"] is None
+        exported, = [row for row in rows(store) if row["role"] == "worker"]
+        assert exported["effort"] == "high" and "proposal_propensity" not in exported
+        with Archive(archive) as source:
+            archived, = evidence_collection.observations(source)
+            first = max(now, archived["record"]["finished_at"])
+            label = evidence_collection.attach(source, archived["id"], "functional_pass", digest("artifact"),
+                                               digest("reviewer"), digest("proof"), first, first,
+                                               integrity_confirmed=True)
+            evidence_ingestion.ingest(source, archived["id"], evidence)
+        with closing(Store(evidence, read_only=True)) as ingested:
+            (document, labels), = validated_records(ingested.conn)
+            assert document["provenance"] == "synthetic" and labels == [label]
+            assert label["provenance"] == "independent_attestation"
+            actual, = [row for row in document["record"]["attempts"] if row["role"] == "worker"]
+            assert actual["requested"] == asdict(high) and actual["accepted"]
+            assert actual["tokens"]["input_tokens"] == 20
+            assert actual["reported_cost_usd"] == "0.25" and actual["wall_ms"] == 123
+            assert "proposal_candidate" not in encode(document)
+            coverage = report(store, run_id=run, evidence=ingested.conn)["overall"]
+            assert coverage["profiles"][high.spec]["actual_process_starts"] == 1
+            assert coverage["profiles"][low.spec]["actual_process_starts"] == 0
+            assert coverage["profiles"][low.spec]["sampled_hypothetical_exploration"] == 1

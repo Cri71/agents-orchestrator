@@ -118,10 +118,9 @@ def run(directory, pools, repetitions, monkeypatch):
             def concurrent(sequence, rules=rules, rules_policy=rules_policy, selected=selected):
                 identity = {**{key: rules[key] for key in exploration_shadow.exploration.IDENTITY_KEYS},
                             "id": sequence + 1, "sequence_no": sequence + 1}
-                payload, duration = time_us(lambda: exploration_shadow.observe(
+                (advice, _), duration = time_us(lambda: exploration_shadow.observe(
                     rules, identity, sequence + 1, selection=rules_policy, uid=UID,
                     goal=GOAL, task=task, cwd=directory, profile=selected, attempt_no=1))
-                advice = json.loads(payload)["exploration_shadow"]
                 return duration, advice["proposal"]["randomisation"]["input_sha256"]
 
             with ThreadPoolExecutor(max_workers=4) as threads:

@@ -1011,8 +1011,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 checked_advice(decision)
         finally:
             store.close()
-    except (sqlite3.Error, ValueError) as exc:
-        print(f"orch routing: {exc}", file=sys.stderr)
+    except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, RecursionError):
+        print("orch routing: unable to read or validate saved decision", file=sys.stderr)
         return 2
     if decision is None:
         print(f"orch routing: no decision #{args.decision_id}", file=sys.stderr)
