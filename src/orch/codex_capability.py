@@ -317,7 +317,8 @@ def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
     if capability.reason != "supported":
         return ("cli_version",) if capability.reason == "codex_verification_version_unsupported" else (
             "invocation_configuration",)
-    if capability.contract.machine and platform.machine() != capability.contract.machine:
+    contract = capability.contract
+    if contract and contract.machine and platform.machine() != contract.machine:
         return ("runtime_platform",)
     try:
         if _binary(cfg) == (capability.path, capability.executable):
