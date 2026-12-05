@@ -43,6 +43,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cold-start", metavar="default|FILE", help="record experimental cold-start advice in shadow")
     p.add_argument("--performance-shadow", type=Path, metavar="SELECTION",
                    help="record reviewed performance advice in non-adaptive Shadow")
+    p.add_argument("--exploration-shadow", type=Path, metavar="SELECTION",
+                   help="record exploration proposals with non-adaptive Shadow or Rules")
     p.add_argument("--calibration", type=Path, help="freeze an explicit Phase 4B artifact for adaptive shadow")
     p.add_argument("--adaptive-protocol", help="declared comparable benchmark protocol SHA-256")
     p.add_argument("--adaptive-policy", choices=RANKING_POLICIES, help="adaptive objective (default: balanced)")
@@ -316,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     routing_show = routing_commands.add_parser("show")
     from .exploration_cli import options as exploration_options
 
-    exploration_options(routing_commands.add_parser("exploration", help="inspect offline exploration proposals"))
+    exploration_options(routing_commands.add_parser("exploration", help="inspect offline and Shadow exploration proposals"))
     performance = routing_commands.add_parser("performance", help="inspect saved performance Shadow advice")
     performance.add_argument("decision_id", type=int)
     performance.add_argument("--selection", type=Path, help="explicit alternate reviewed selection for counterfactual replay")
@@ -447,6 +449,18 @@ def main(argv: list[str] | None = None) -> int:
             or args.adaptive_protocol or args.adaptive_policy or args.adaptive_fallback != "abstain"):
         print("orch run: --cold-start requires non-adaptive --router shadow", file=sys.stderr)
         return 2
+    if args.cmd == "run" and args.exploration_shadow is not None:
+        from .exploration_shadow import Selection
+
+        try:
+            if args.router not in ("shadow", "rules") or (args.calibration or args.adaptive_protocol
+                    or args.adaptive_policy or args.adaptive_fallback != "abstain"):
+                raise ValueError
+            args.exploration_shadow = Selection.read(args.exploration_shadow)
+        except (OSError, ValueError, TypeError, LookupError, ArithmeticError, RecursionError):
+            print("orch run: valid --exploration-shadow selection requires non-adaptive --router shadow or rules",
+                  file=sys.stderr)
+            return 2
     if args.cmd == "run" and args.performance_shadow is not None:
         from .performance_shadow import Selection
 
@@ -831,6 +845,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             ranking_policy=args.ranking_policy,
             cold_start=cold_start,
             performance_shadow=args.performance_shadow,
+            exploration_shadow=args.exploration_shadow,
             calibration_path=args.calibration,
             adaptive_protocol=args.adaptive_protocol,
             adaptive_policy=args.adaptive_policy,
@@ -988,6 +1003,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
             decision = store.routing_decision(args.decision_id)
             if decision and ("performance_shadow" in decision or "performance_shadow_sha256" in decision):
                 from .performance_shadow import checked_advice
+
+                checked_advice(decision)
+            if decision and ("exploration_shadow" in decision or "exploration_shadow_sha256" in decision):
+                from .exploration_shadow import checked_advice
 
                 checked_advice(decision)
         finally:

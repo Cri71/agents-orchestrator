@@ -185,9 +185,11 @@ def test_tampering_replacement_and_advisory_exception(tmp_path, cfg, monkeypatch
     assert router.performance_cfg.model is None and TASK.type == "fix"
 
 
-@pytest.mark.parametrize("failure", [None, "lookup", "write"])
-async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatch, capsys, failure):
-    snapshot, selection, manifest = fixture(tmp_path)
+@pytest.mark.parametrize(("failure", "winner"), [(None, LOW), (None, HIGH), ("lookup", LOW), ("write", LOW)])
+async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatch, capsys, failure, winner):
+    from orch import exploration, exploration_shadow
+
+    snapshot, selection, manifest = fixture(tmp_path, winner=winner)
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(snapshot.payload)
     monkeypatch.setattr(supervisor, "time", SimpleNamespace(time=lambda: NOW, strftime=time.strftime))
@@ -238,8 +240,10 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
 
     monkeypatch.setattr(supervisor, "run_agent", agent)
     outcomes = []
-    for enabled in (False, True):
-        root = tmp_path / str(enabled)
+    exploration_selection = exploration_shadow.Selection(
+        exploration.Config(enabled=True, epsilon=.1, seed=7, allow_profiles=[LOW.spec, HIGH.spec]), {})
+    for enabled, explore in ((False, False), (True, False), (False, True), (True, True)):
+        root = tmp_path / f"{enabled}-{explore}"
         root.mkdir()
         cwd = root / "work"
         cwd.mkdir()
@@ -254,7 +258,8 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                                                 profiles_explicit=True, workspace="shared", router="shadow",
                                                 explore=0, max_cost=10, registry_path=registry_path,
                                                 evidence_archive=archive_path, evidence_db=target,
-                                                performance_shadow=selection if enabled else None), store)
+                                                performance_shadow=selection if enabled else None,
+                                                exploration_shadow=exploration_selection if explore else None), store)
             try:
                 run = await asyncio.wait_for(sup.run("fixture"), 15)
             except TimeoutError:
@@ -273,6 +278,18 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                 assert labels(evidence.conn, observation["id"]) == []
                 assert "performance_shadow" not in json.dumps(observation)
                 outcomes[-1] += (observation["record"],)
+            for decision in workers:
+                observed = exploration_shadow.checked_advice(decision)
+                assert (observed is not None) == explore
+                if observed is not None:
+                    proposal = observed["proposal"]
+                    assert observed["baseline_authority"] == "hypothetical_shadow_ranking"
+                    assert observed["actual_action_propensity"] is None
+                    assert observed["execution_uid"] == observation["uid"]
+                    assert proposal["selection_mode"] == "abstention"
+                    assert all(p == "0" for p in proposal["distribution"]["probabilities"].values())
+                    assert proposal["pool"]["task_risk"] == "unknown_task_risk"
+                    assert "exploration_shadow" not in json.dumps(observation)
             if enabled and failure == "write":
                 assert any("recorded baseline decision" in line for line in sup.logs)
                 assert all(d["actual"]["attempt_id"] for d in decisions)
@@ -280,7 +297,8 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                 assert all(checked_advice(d)["result"]["recommendation"] is None for d in workers)
             elif enabled:
                 advice = [checked_advice(d) for d in workers]
-                assert all(a["result"]["recommendation"] == asdict(LOW) for a in advice)
+                assert all(a["result"]["recommendation"] == asdict(winner) for a in advice)
+                assert any(d["actual"]["effort"] == winner.effort for d in workers)
                 assert any(d["actual"]["effort"] == HIGH.effort for d in workers)
                 assert {a["execution_uid"] for a in advice} == {observation["uid"]}
                 command = ["--db", str(db), "routing", "performance", str(workers[0]["id"])]
@@ -288,7 +306,7 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                 assert json.loads(capsys.readouterr().out)["replay"] == "recorded"
                 assert main([*command, "--selection", str(manifest), "--registry", str(registry_path)]) == 0
                 result = json.loads(capsys.readouterr().out)
-                assert result["counterfactual"]["recommendation"] == asdict(LOW)
+                assert result["counterfactual"]["recommendation"] == asdict(winner)
                 hints = tmp_path / "conflicting-hints.json"
                 hints.write_text('{"difficulty":"hard"}')
                 assert main([*command, "--selection", str(manifest), "--registry", str(registry_path),
@@ -304,8 +322,8 @@ async def test_fake_execution_and_ingestion_invariance(tmp_path, cfg, monkeypatc
                 capsys.readouterr()
                 assert main(command) == 0
                 assert json.loads(capsys.readouterr().out)["decision"] == result["decision"]
-    assert traces[0] == traces[1]
-    assert outcomes[0] == outcomes[1]
+    assert all(trace == traces[0] for trace in traces)
+    assert all(outcome == outcomes[0] for outcome in outcomes)
 
 
 def test_explicit_selection_validation_does_not_create_store(tmp_path, capsys):

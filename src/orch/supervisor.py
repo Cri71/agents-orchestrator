@@ -128,6 +128,7 @@ class Supervisor:
         self.review_skipped_for_budget = False
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
         self._shadow: ShadowRouter | None = None
+        self._exploration_uid: str | None = None
         self._shadow_cli_versions: dict[str, str | None] = {}
         self._shadow_codex = None
         self._rules_codex: CodexInvocation | None = None
@@ -148,9 +149,11 @@ class Supervisor:
             raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         self.goal = goal
         self.started = time.time()
-        cfg_dict = {k: v for k, v in asdict(self.cfg).items()
+        serializable_cfg = (replace(self.cfg, exploration_shadow=None)
+                            if self.cfg.exploration_shadow is not None else self.cfg)
+        cfg_dict = {k: v for k, v in asdict(serializable_cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
-                                 "cold_start", "performance_shadow", "topology_advice", "topology_explicit", "agents_explicit",
+                                 "cold_start", "performance_shadow", "exploration_shadow", "topology_advice", "topology_explicit", "agents_explicit",
                                  "evidence_archive", "evidence_db")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
@@ -167,6 +170,11 @@ class Supervisor:
             self._collect_evidence(cfg_dict, register=True)
         elif self.cfg.evidence_db is not None:
             self.log("evidence ingestion invalid_configuration: configure an archive")
+        if self.cfg.exploration_shadow is not None:
+            from uuid import uuid4
+
+            self._exploration_uid = cfg_dict.get("_evidence_collection", {}).get("uid") or uuid4().hex
+            cfg_dict["exploration_shadow_enabled"] = True
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -383,7 +391,7 @@ class Supervisor:
         from .performance_shadow import PerformanceShadow
 
         try:
-            uid = config.get("_evidence_collection", {}).get("uid") or uuid4().hex
+            uid = self._exploration_uid or config.get("_evidence_collection", {}).get("uid") or uuid4().hex
             observer = PerformanceShadow(self.cfg.performance_shadow, uid)
             observer.bind(self.cfg, self._shadow_codex)
             self._shadow.performance = observer
@@ -1046,11 +1054,14 @@ class Supervisor:
             extra["worktree"] = str(worktree)
         args = (self.run_id, task.id if task else None, role, slot.name, profile.backend,
                 profile.model, profile.effort, slot.label)
+        observation = (self._exploration_options(role, task, profile)
+                       if self._exploration_uid is not None and role == "worker" else {})
         if self.cfg.router == "rules":
             from .router import encode
 
             assert slot.route is not None
-            attempt_id = self.store.start_attempt(*args, decision_json=encode(slot.route), **extra)
+            attempt_id = self._write_observed_route(self.store.start_attempt, args, encode(slot.route),
+                                                    observation, **extra)
             slot.attempt_id = attempt_id
             return attempt_id
         if self._shadow is not None:
@@ -1061,7 +1072,8 @@ class Supervisor:
                 decision = None
             if decision is not None:
                 try:
-                    attempt_id = self.store.start_attempt(*args, decision_json=decision, **extra)
+                    attempt_id = self._write_observed_route(self.store.start_attempt, args, decision,
+                                                            observation, **extra)
                 except sqlite3.Error as exc:
                     if self._shadow.performance is not None:
                         from .router import encode
@@ -1070,7 +1082,8 @@ class Supervisor:
                         if baseline.pop("performance_shadow", None) is not None:
                             baseline.pop("performance_shadow_sha256", None)
                             try:
-                                attempt_id = self.store.start_attempt(*args, decision_json=encode(baseline), **extra)
+                                attempt_id = self._write_observed_route(self.store.start_attempt, args, encode(baseline),
+                                                                        observation, **extra)
                             except sqlite3.Error:
                                 pass
                             else:
@@ -1084,6 +1097,33 @@ class Supervisor:
         attempt_id = self.store.start_attempt(*args, **extra)
         slot.attempt_id = attempt_id
         return attempt_id
+
+    def _exploration_options(self, role, task, profile=None):
+        if self._exploration_uid is None or role != "worker" or task is None:
+            return {}
+        from .exploration_shadow import observe
+        from .router import encode
+
+        def observer(baseline, identity, attempt_id):
+            try:
+                return observe(baseline, identity, attempt_id, selection=self.cfg.exploration_shadow,
+                               uid=self._exploration_uid, goal=self.goal, task=task.planned, cwd=self.cfg.cwd,
+                               base_commit=self.base_commit, profile=profile, attempt_no=task.attempts if attempt_id is not None else task.attempts + 1)
+            except Exception as exc:  # noqa: BLE001 - preserve baseline on any advisory failure
+                self.log(f"exploration Shadow unavailable ({type(exc).__name__}); recorded baseline decision")
+                return encode(baseline)
+
+        return {"decision_observer": observer}
+
+    def _write_observed_route(self, write, args, decision_json, observation, **extra):
+        try:
+            return write(*args, decision_json=decision_json, **observation, **extra)
+        except sqlite3.Error:
+            if not observation:
+                raise
+            # The Store rolls back the attempt and its decision together.
+            self.log("exploration Shadow write failed; retrying baseline decision")
+            return write(*args, decision_json=decision_json, **extra)
 
     def _routing_decision(self, role: str, slot: SlotState, task: TaskState | None,
                           read_only: bool, *, rule_slots: list[SlotState] | None = None,
@@ -1275,9 +1315,16 @@ class Supervisor:
     def _record_rules_abstention(self, role, task, decision):
         from .router import encode
 
-        decision_id = self.store.record_abstention(
-            self.run_id, task.id if task else None, role,
-            encode({**decision, "selection": None, "reservation": None, "abstained": True}))
+        payload = encode({**decision, "selection": None, "reservation": None, "abstained": True})
+        args = (self.run_id, task.id if task else None, role)
+        observation = self._exploration_options(role, task)
+        try:
+            decision_id = self.store.record_abstention(*args, payload, **observation)
+        except sqlite3.Error:
+            if not observation:
+                raise
+            self.log("exploration Shadow write failed; retrying baseline abstention")
+            decision_id = self.store.record_abstention(*args, payload)
         details = sorted({reason for candidate in decision["candidates"] for reason in candidate["reasons"]})
         message = f"rules {role} abstained [{decision['reason']}] (routing decision #{decision_id})"
         if details:

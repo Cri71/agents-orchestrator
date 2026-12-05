@@ -1,4 +1,4 @@
-"""File-only commands for inspecting frozen exploration proposals."""
+"""Read-only inspection of offline proposals and recorded Shadow advice."""
 
 import sys
 from decimal import Decimal
@@ -17,6 +17,13 @@ def options(parser):
     counterfactual = commands.add_parser("counterfactual", help="evaluate a hypothetical change to a saved proposal")
     counterfactual.add_argument("input", type=Path)
     counterfactual.add_argument("--exclude-profile", action="append", default=[])
+    shadow = commands.add_parser("shadow", help="inspect original saved Shadow advice")
+    shadow.add_argument("decision_id", type=int)
+    shadow.add_argument("--counterfactual-config", type=Path, help="explicit alternate policy configuration")
+    coverage = commands.add_parser("coverage", help="report exact Shadow opportunities and proposals")
+    coverage.add_argument("--run-id", type=int)
+    coverage.add_argument("--profile", action="append", default=[], help="requested profile to include even if absent")
+    coverage.add_argument("--evidence-db", type=Path, help="trusted, provenance-screened evidence Store for linkage")
     for command in (config, evaluate, counterfactual):
         command.add_argument("--config", type=Path, help="explicit offline policy configuration JSON")
 
@@ -29,6 +36,7 @@ def _exact_number(text):
 
 
 def run(args):
+    import sqlite3
     from dataclasses import asdict
 
     from . import exploration
@@ -39,7 +47,9 @@ def run(args):
         command = args.exploration_cmd
         path = getattr(args, "config", None)
         config = exploration.Config(**read(path, parse_float=_exact_number)) if path is not None else None
-        if command == "config":
+        if command in ("shadow", "coverage"):
+            result = _recorded(args)
+        elif command == "config":
             result = asdict(config or exploration.Config())
         elif command == "evaluate":
             result = exploration.evaluate(read(args.input), config or exploration.Config(),
@@ -51,7 +61,42 @@ def run(args):
             result = exploration.counterfactual(read(args.input, parse_float=_exact_number), config,
                                                exclude_profiles=args.exclude_profile)
         print(encode(result))
-    except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
+    except (OSError, sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, ArithmeticError,
+            RecursionError) as exc:
         print(f"orch routing exploration: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _recorded(args):
+    from contextlib import ExitStack, closing
+
+    from . import exploration
+    from .config import default_db_path
+    from .exploration_shadow import checked_advice
+    from .requested_evidence import read, require
+    from .store import Store, connect_existing
+
+    with ExitStack() as resources:
+        store = resources.enter_context(closing(Store(args.db or default_db_path(), read_only=True)))
+        store.conn.execute("BEGIN")
+        if args.exploration_cmd == "coverage":
+            from .exploration_report import report
+
+            profiles = exploration.Config(allow_profiles=args.profile).allow_profiles
+            evidence = None
+            if args.evidence_db is not None:
+                evidence = resources.enter_context(closing(connect_existing(args.evidence_db, read_only=True)))
+                evidence.execute("BEGIN")
+            return report(store, run_id=args.run_id, requested=profiles, evidence=evidence)
+        decision = store.routing_decision(args.decision_id)
+        require(decision is not None, "no such routing decision")
+        advice = checked_advice(decision)
+        require(advice is not None, "no saved exploration Shadow advice")
+        result = {"kind": "orch_exploration_shadow_inspection_v1", "advice": advice,
+                  "advice_sha256": decision["exploration_shadow_sha256"], "actual": decision["actual"]}
+        if args.counterfactual_config is not None:
+            require(advice["proposal"] is not None, "no saved proposal inputs for counterfactual")
+            config = exploration.Config(**read(args.counterfactual_config, parse_float=_exact_number))
+            result["counterfactual"] = exploration.counterfactual(advice["proposal"], config)
+        return result
