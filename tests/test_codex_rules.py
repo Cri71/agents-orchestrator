@@ -877,3 +877,127 @@ async def test_collection_equivalent_rules_dispatch_across_independent_stores(ru
         assert len({r["source"] for r in rows}) == 1
         assert len({r["original_id"] for r in rows}) == 2
         assert all(r["execution"] == projected and r["label"] is None for r in rows)
+
+
+async def test_exploration_observer_settings_do_not_split_requested_cohorts(rules, store, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_exploration import SAFETY
+
+    from orch import (
+        evidence_collection,
+        exploration,
+        exploration_shadow,
+        materialised,
+        requested_calibration,
+        requested_evidence,
+        supervisor,
+    )
+    from orch.calibration import digest
+    from orch.evidence_archive import Archive
+    from orch.export import rows
+    from orch.planner import parse_plan
+    from orch.store import Store
+
+    cfg, snapshot, binary = rules
+    await enroll(cfg, snapshot, A, B)
+    scenario(binary, tasks=1)
+    archive_path, evidence_db = tmp_path / "p2-archive", tmp_path / "p2-evidence.db"
+    Store(evidence_db).close()
+    with Archive(archive_path, initialize="observational"):
+        pass
+    cfg = replace(cfg, evidence_archive=archive_path, evidence_db=evidence_db)
+    monkeypatch.setattr(supervisor.gitutil, "orch_commit", lambda: "b" * 40)
+    goal = "fixture plan request"
+    task, = parse_plan(json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
+                                            "type": "code", "difficulty": "easy", "size": "small"}]}), 20)
+    binding = exploration_shadow.task_binding(goal, task, cfg.cwd)
+    worker_ids, advice, traces, native = [], [], [], []
+    legacy_rows = []
+    for index, (epsilon, proposed) in enumerate(((None, None), (.1, A), (.1, B), (.2, B), (None, None)), 1):
+        raw_uid = f"disposable-protocol-{index}"
+        monkeypatch.setattr(evidence_collection, "uuid4", lambda raw_uid=raw_uid: SimpleNamespace(hex=raw_uid))
+        next_decision = store.conn.execute("SELECT COALESCE(MAX(id), 0) + 2 FROM routing_decisions").fetchone()[0]
+        selection = None
+        if epsilon is not None:
+            identity = {"execution_uid": digest(raw_uid), "run_id": index, "sequence_no": 2, "id": next_decision}
+            dist = {"effective_epsilon": str(epsilon)}
+            pool = {"baseline_candidate": A.spec, "eligible_alternatives": [B.spec]}
+            # Use disjoint seed ranges and target both proposal outcomes.
+            seed = next(seed for seed in range(index * 100, index * 100 + 100)
+                        if exploration._sample(pool, dist, exploration._random_input(identity, seed))[1] == proposed.spec)
+            selection = exploration_shadow.Selection(
+                exploration.Config(enabled=True, epsilon=epsilon, seed=seed, allow_profiles=(B.spec,)),
+                {binding: SAFETY},
+            )
+        before = len(calls(binary))
+        sup = Supervisor(replace(cfg, exploration_shadow=selection, max_attempts=2 if index == 5 else 1), store)
+        run = await sup.run(goal)
+        assert run == index and sup.phase == "done", list(sup.logs)
+        traces.append([(call["role"], call["model"], call["effort"]) for call in calls(binary)[before:]])
+        worker, = [attempt for attempt in store.attempts(run) if attempt["role"] == "worker"]
+        decision = store.routing_decision(worker["routing_decision_id"])
+        worker_ids.append((decision["task_id"], decision["id"], worker["id"]))
+        checked = exploration_shadow.checked_advice(decision)
+        if proposed:
+            assert checked["proposal"]["proposal_candidate"] == proposed.spec
+            assert checked["actual_action_propensity"] is None
+            assert exploration.replay(checked["proposal"]) == checked["proposal"]
+            advice.append(checked)
+        else:
+            assert checked is None
+        obs = capture_request(store, run)["rows"][0]
+        native.append(obs)
+        assert requested_calibration.compatible_profile(obs)["effort"] == A.effort
+        assert requested_calibration.compatible_profile(obs)["model"] == A.model
+
+        if proposed:
+            # Capture the same finalized run with the previous public config keys.
+            # This exercises the real projection and cohort grouping with the old
+            # metadata layout, without publishing or changing a sealed observation.
+            saved = json.loads(store.run(run)["config_json"])
+            legacy = {k.removeprefix("_") if k.startswith("_exploration_shadow_") else k: v
+                      for k, v in saved.items()}
+            legacy["exploration_shadow_enabled"] = True
+            store.conn.execute("SAVEPOINT legacy_configuration")
+            try:
+                store.conn.execute("UPDATE runs SET config_json=? WHERE id=?", (json.dumps(legacy), run))
+                legacy_rows.append(capture_request(store, run)["rows"][0])
+                assert exploration_shadow.checked_advice(store.routing_decision(decision["id"])) == checked
+            finally:
+                store.conn.execute("ROLLBACK TO legacy_configuration")
+                store.conn.execute("RELEASE legacy_configuration")
+
+    assert len({a["execution_uid"] for a in advice}) == 3
+    assert all(len(set(column)) == 5 for column in zip(*worker_ids))
+    assert all(trace == traces[0] for trace in traces)
+    assert len({row["scope"]["protocol"] for row in native[:4]}) == 1
+    assert native[4]["scope"]["protocol"] != native[0]["scope"]["protocol"]
+    assert len({row["id"] for row in native}) == 5
+    cutoff = time.time()
+
+    def cohort_sizes(cohorts):
+        return sorted(c["observations"] for c in cohorts if c["key"]["group"] == "requested_profile")
+
+    old = requested_calibration.report(requested_evidence.artifact([native[0], *legacy_rows]), cutoff=cutoff)
+    assert cohort_sizes(old["cohorts"]) == [1, 1, 1, 1]
+    with Archive(archive_path) as archive:
+        prepared = evidence_collection.prepared(archive)
+        sealed = list(evidence_collection.observations(archive))
+    assert len(prepared["rows"]) == len({doc["id"] for doc in sealed}) == len({doc["uid"] for doc in sealed}) == 5
+    assert {doc["record"]["run_id"]: doc["requested"]["scope"]["protocol"] for doc in sealed} == {
+        index: row["scope"]["protocol"] for index, row in enumerate(native, 1)
+    }
+    report = requested_calibration.report(prepared, cutoff=cutoff)
+    assert report["training_rows"] == 5
+    assert cohort_sizes(report["cohorts"]) == [1, 4]
+    frozen = materialised.prepare(evidence_db, cutoff)
+    assert {doc["id"] for doc, _ in frozen["records"]} == {doc["id"] for doc in sealed}
+    material = materialised.generate(frozen, implementation="b" * 40, cutoff=cutoff)
+    assert cohort_sizes(material["estimates"].values()) == [1, 4]
+    assert not material["live_eligible"]
+
+    exported = [row for row in rows(store) if row["role"] == "worker"]
+    assert len(exported) == 5
+    assert all(row["export_format_version"] == 6 and (row["model"], row["effort"]) == (A.model, A.effort)
+               and "proposal_propensity" not in row for row in exported)

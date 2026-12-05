@@ -89,7 +89,7 @@ def _identity(identity):
             "invalid decision identity or missing execution UID")
 
 
-def freeze(record, *, execution_uid=None, task_safety=None):
+def freeze(record, *, execution_uid=None, task_safety=None, shadow=False):
     """Detach the inputs from routing show. The actual attempt and outcome are omitted."""
     performance = checked_advice(record)
     uid = performance.get("execution_uid") if performance else None
@@ -107,7 +107,8 @@ def freeze(record, *, execution_uid=None, task_safety=None):
     saved_facts = cold and cold.get("features")
     if saved_facts is None and performance:
         saved_facts = performance.get("features")
-    facts = replay_features(saved_facts) if saved_facts is not None else task_features(context)
+    facts = (replay_features(saved_facts) if saved_facts is not None and not shadow
+             else task_features(context))
     safety = {} if task_safety is None else deepcopy(task_safety)
     facts, _ = _risk(facts, safety)
     evidence = {} if not performance else performance.get("evidence", {})
@@ -232,8 +233,11 @@ def _invocation_exclusions(candidate, context):
         return "applicable_attestation_unverified"
     if not identifier(context.get("cli_versions", {}).get(profile.backend)):
         return "runtime_version_unverified"
+    contradicted = any(c["name"] == "invocation" and c["status"] != "supported" for c in checks)
+    if profile.backend != "codex" and contradicted:
+        return "invocation_binding_unverified"
     if (profile.backend == "codex"
-            and (context.get("authentication") not in ("subscription", "api-key")
+            and (contradicted or context.get("authentication") not in ("subscription", "api-key")
                  or context.get("identity_policy") != "request_verified"
                  or not any(c["name"] == "invocation" and c["status"] == "supported"
                             and c["reason"] == "codex_request_verified_operator_authorized" for c in checks))):
@@ -298,7 +302,7 @@ def _budget_exclusions(candidate, state, limit):
     return None
 
 
-def _filter(frozen, config, excluded_profiles):
+def _filter(frozen, config, excluded_profiles, *, check_zero_eligibility=False):
     ordered = _validate_baseline(frozen)
     baseline, context = frozen["baseline"], frozen["baseline"]["context"]
     facts = replay_features(frozen["task_facts"])
@@ -315,8 +319,9 @@ def _filter(frozen, config, excluded_profiles):
     if state is not None:
         state = BudgetState(**{k: Decimal(v) if k in money_keys and isinstance(v, str) else v
                                for k, v in state.items()})
-    policy = BudgetPolicy(**baseline["policy"]["budget_admission"])
     candidates = {}
+    if baseline["candidates"]:
+        policy = BudgetPolicy(**baseline["policy"]["budget_admission"])
     for candidate in baseline["candidates"]:
         spec = _profile(candidate["profile"]).spec
         require(spec not in candidates, "duplicate candidate identity")
@@ -337,7 +342,7 @@ def _filter(frozen, config, excluded_profiles):
         mode = "abstention"
     elif not config.enabled:
         mode, reason = "disabled", "policy_disabled"
-    elif not config.epsilon:
+    elif not config.epsilon and not check_zero_eligibility:
         mode, reason = "exploitation", "epsilon_zero"
     else:
         reason = _task_suppression(frozen["identity"], context, frozen["task_safety"], risk,

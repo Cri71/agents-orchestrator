@@ -95,10 +95,17 @@ def test_read_only_flags():
     assert codex[-4:] == ["--sandbox", "read-only", "--skip-git-repo-check", "p"]
 
 
-@pytest.mark.parametrize("observer", ["off", "on", "failure"])
+@pytest.mark.parametrize("observer", ["off", "on", "failure", "exploration"])
 async def test_merge_conflict_is_retried_from_the_integration_tip(cfg, store, repo, monkeypatch, observer):
-    if observer != "off":
+    if observer in ("on", "failure"):
         cfg.topology_advice = TopologyPolicy()
+    if observer == "exploration":
+        from orch.exploration import Config as ExplorationConfig
+        from orch.exploration_shadow import Selection
+
+        cfg.router = "shadow"
+        cfg.exploration_shadow = Selection(
+            ExplorationConfig(enabled=True, epsilon=.1, seed=7, allow_profiles=("claude:fixture",)), {})
     if observer == "failure":
         def broken(*args, **kwargs):
             raise ValueError("malformed advisory input")
@@ -121,6 +128,12 @@ async def test_merge_conflict_is_retried_from_the_integration_tip(cfg, store, re
     assert out == key  # the retry, written on top of the other task's merged change
     config = json.loads(store.run(run_id)["config_json"])
     assert ("topology_advice" in config) == (observer == "on")
+    if observer == "exploration":
+        from orch.exploration_shadow import checked_advice
+
+        advice = [checked_advice(store.routing_decision(a["routing_decision_id"])) for a in rows]
+        assert all(a["proposal"]["selection_mode"] == "abstention" for a in advice)
+        assert [a["attempt_no"] for a in advice] == [a["attempt_no"] for a in rows]
     assert sum(a["role"] == "planner" for a in store.attempts(run_id)) == 1
     assert sum(a["role"] == "reviewer" for a in store.attempts(run_id)) == 1
 
