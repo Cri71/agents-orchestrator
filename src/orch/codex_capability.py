@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import secrets
 import selectors
@@ -54,6 +55,7 @@ class RuntimeContract:
     binary_sha256: str | None = None
     shared_overrides: tuple[str, ...] = ()
     shared_item_types: tuple[str, ...] = ()
+    machine: str | None = None
 
 
 # A newer runtime must pass the local configuration probe and obtain a fresh
@@ -65,7 +67,7 @@ CONTRACTS = {
                                "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
                                ("features.mcp_shared_repl_cwd=false",),
                                ("agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call",
-                                "collab_tool_call", "web_search", "todo_list", "error")),
+                                "collab_tool_call", "web_search", "todo_list", "error"), machine="x86_64"),
 }
 
 
@@ -218,13 +220,23 @@ def _local_configuration(path: Path, root: Path, contract: RuntimeContract) -> b
                             "-c", "permissions.orch.filesystem={" + quoted + "}"],
                            root, requests=(*REQUESTS[:2], request))
     cfg = mapping(result.get("config"))
+    origins = mapping(result.get("origins"))
     permission = mapping(mapping(cfg.get("permissions")).get("orch"))
     paths = mapping(permission.get("filesystem"))
     expected = {"approval_policy": "never", "model_provider": "openai", "default_permissions": "orch",
                 "forced_login_method": "chatgpt", "cli_auth_credentials_store": "file",
                 "project_root_markers": [], "project_doc_max_bytes": 0, "web_search": "disabled"}
-    return (all(cfg.get(k) == v for k, v in expected.items())
-            and mapping(cfg.get("shell_environment_policy")).get("inherit") == "none"
+    shell = mapping(cfg.get("shell_environment_policy"))
+    required_origins = ({"approval_policy", "default_permissions", "forced_login_method", "model_provider",
+                         "cli_auth_credentials_store", "features.multi_agent", "features.mcp_shared_repl_cwd",
+                         "shell_environment_policy.inherit", "web_search"}
+                        | {f"permissions.orch.filesystem.{name}" for name in filesystem})
+    return (required_origins <= origins.keys()
+            and all(mapping(source).get("name") == {"type": "sessionFlags"} for source in origins.values())
+            and all(cfg.get(k) == v for k, v in expected.items())
+            and cfg.get("sandbox_mode") is None
+            and shell.get("inherit") == "none"
+            and all(value is None for key, value in shell.items() if key != "inherit")
             and all(mapping(cfg.get("features")).get(k) is False for k in ("multi_agent", "mcp_shared_repl_cwd"))
             and set(mapping(cfg.get("permissions"))) == {"orch"}
             and all(permission.get(k) is None for k in ("extends", "workspace_roots", "network", "credentials"))
@@ -256,6 +268,8 @@ def inspect(cfg) -> Capability:
     digest = None
     if reason is None and contract is None:
         reason = "codex_verification_version_unsupported"
+    if reason is None and contract.machine and platform.machine() != contract.machine:
+        reason = "codex_runtime_platform_unsupported"
     if reason is None and (flags != EXEC_FLAGS or "read-only" not in modes
                            or contract.binary_sha256 and "workspace-write" not in modes):
         reason = "codex_invocation_arguments_unverified"
@@ -303,6 +317,8 @@ def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
     if capability.reason != "supported":
         return ("cli_version",) if capability.reason == "codex_verification_version_unsupported" else (
             "invocation_configuration",)
+    if capability.contract.machine and platform.machine() != capability.contract.machine:
+        return ("runtime_platform",)
     try:
         if _binary(cfg) == (capability.path, capability.executable):
             return ()

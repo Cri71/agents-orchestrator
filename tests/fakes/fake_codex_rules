@@ -35,7 +35,13 @@ if args[0] == "app-server":
                           "shell_environment_policy": {"inherit": "none"},
                           "permissions": {"orch": {"filesystem": {":minimal": "read",
                                                                   ":workspace_roots": "write", "/proc": "deny"}}}}
-                print(json.dumps({"id": 1, "result": {"config": {**config, **scenario.get("config_override", {})}}}),
+                origins = {key: {"name": {"type": "sessionFlags"}} for key in (
+                    "approval_policy", "default_permissions", "forced_login_method", "model_provider",
+                    "cli_auth_credentials_store", "features.multi_agent", "features.mcp_shared_repl_cwd",
+                    "shell_environment_policy.inherit", "web_search", "permissions.orch.filesystem.:minimal",
+                    "permissions.orch.filesystem.:workspace_roots", "permissions.orch.filesystem./proc")}
+                print(json.dumps({"id": 1, "result": {"config": {**config, **scenario.get("config_override", {})},
+                                                      "origins": {**origins, **scenario.get("origin_override", {})}}}),
                       flush=True)
                 continue
             print(json.dumps({"id": 1, "result": scenario.get("account", {
@@ -154,8 +160,15 @@ elif role == "planner":
                                    for i in range(1, count + 1)]})
 else:
     answer = "fixture output"
-if mode == "unknown-event":
+if mode in ("unknown-event", "unknown-then-malformed"):
     emit("private-unreviewed-event-name", payload="private-event-content")
+if mode == "unknown-then-malformed":
+    print("private-malformed-line", flush=True)
+if mode == "oversized":
+    print("private-oversized" * 100000, flush=True)
+if mode == "foreign-tool":
+    emit("item.completed", item={"id": "foreign", "type": "file_change", "status": "completed",
+                                 "thread_id": str(uuid.uuid4())})
 if mode == "unknown-item":
     emit("item.completed", item={"id": "fixture", "type": "private-item-type", "text": "private-item-content"})
 if mode == "wrong-order":

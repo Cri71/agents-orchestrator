@@ -1121,3 +1121,95 @@ async def test_new_runtime_rejects_unknown_item_with_valid_proof(rules, reviewed
     cap = codex_capability.inspect(cfg)
     invocation = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "subscription"))
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_missing"
+
+
+@pytest.mark.parametrize("change", ["missing_origin", "managed_origin", "shell_extra", "platform"])
+def test_reviewed_runtime_rejects_unqualified_configuration(rules, reviewed_runtime, monkeypatch, change):
+    cfg, _, binary = rules
+    options = {}
+    if change == "missing_origin":
+        options["origin_override"] = {"model_provider": None}
+    elif change == "managed_origin":
+        options["origin_override"] = {"approval_policy": {"name": {"type": "systemConfig",
+                                                                   "path": "private-config-path"}}}
+    elif change == "shell_extra":
+        options["config_override"] = {"shell_environment_policy": {"inherit": "none",
+                                                                     "set": {"private-value": "hidden"}}}
+    else:
+        monkeypatch.setattr(codex_capability.platform, "machine", lambda: "aarch64")
+    scenario(binary, version="0.174.0", **options)
+    cap = codex_capability.inspect(cfg)
+    expected = ("codex_runtime_platform_unsupported" if change == "platform"
+                else "codex_runtime_configuration_contract_unverified")
+    assert cap.reason == expected
+    assert "private-" not in json.dumps(cap.public())
+    assert not calls(binary)
+
+
+@pytest.mark.parametrize("change", ["path", "symlink", "binary", "late_project_marker"])
+def test_reviewed_runtime_rechecks_selection_and_workspace_before_spawn(rules, reviewed_runtime,
+                                                                         saved_login, tmp_path, monkeypatch, change):
+    cfg, _, binary = rules
+    alternative_dir = tmp_path / "another-bin"
+    alternative_dir.mkdir()
+    alternative = alternative_dir / binary.name
+    shutil.copy2(binary, alternative)
+    alias = tmp_path / "selected-codex"
+    alias.symlink_to(binary)
+    cfg = replace(cfg, codex_bin=binary.name if change == "path" else str(alias))
+    monkeypatch.setenv("PATH", f"{binary.parent}:/usr/bin:/bin")
+    cap = codex_capability.inspect(cfg)
+    assert cap.reason == "supported" and cap.path == binary
+    invocation = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "subscription"))
+    root = tmp_path / "launch"
+    root.mkdir()
+
+    def late_change():
+        (cfg.cwd / ".codex").mkdir()
+
+    backend = codex_rules.Backend(cfg, invocation, root, cfg.cwd,
+                                  before_launch=late_change if change == "late_project_marker" else None)
+    if change == "path":
+        monkeypatch.setenv("PATH", f"{alternative_dir}:/usr/bin:/bin")
+    elif change == "symlink":
+        alias.unlink()
+        alias.symlink_to(alternative)
+    elif change == "binary":
+        binary.write_bytes(binary.read_bytes() + b"\n")
+    reason = "project_configuration_unverified" if change == "late_project_marker" else "invocation_context_changed"
+    with pytest.raises(RoutingUnavailable, match=reason):
+        backend.command("disposable launch", A)
+    assert not calls(binary) and not calls(alternative)
+
+
+@pytest.mark.parametrize(("mode", "category"), [("unknown-then-malformed", "unknown_event"),
+                                                ("oversized", "structured_line_too_long"),
+                                                ("foreign-tool", "item_thread_mismatch")])
+async def test_diagnostics_keep_first_safe_failure(rules, reviewed_runtime, saved_login, monkeypatch, mode, category):
+    from orch import agents
+
+    cfg, snapshot, binary = rules
+    monkeypatch.setattr(agents, "STREAM_LIMIT", 64 * 1024)
+    scenario(binary, version="0.174.0", mode=mode)
+    report = codex_rules.verification_diagnostics()
+    with pytest.raises(RoutingUnavailable, match="codex_verification_"):
+        await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True, authentication="subscription",
+                                         diagnostics=report, qualify_runtime=reviewed_runtime.identifier)
+    assert report["checks"]["structured_stream_valid"] is False
+    info = report["observations"]["stream_rejection"]
+    assert info["category"] == category and 2 < info["position"] < 20 and info["stage"] == 2
+    assert "private-" not in json.dumps(report)
+
+
+async def test_new_runtime_does_not_spend_verification_when_registry_has_no_quote(rules, reviewed_runtime, saved_login):
+    cfg, snapshot, binary = rules
+    unpriced = snapshot.as_dict()
+    unpriced["models"][0]["pricing"] = []
+    snapshot = registry.parse(unpriced)
+    preflight = attestations.profile_preflight(cfg, snapshot, A, time.time())
+    assert preflight["registry_status"] == "codex_requested_profile_listed"
+    assert preflight["planning_quote_usd"] is None
+    with pytest.raises(RoutingUnavailable, match="codex_api_equivalent_rate_unknown"):
+        await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True, authentication="subscription",
+                                         qualify_runtime=reviewed_runtime.identifier)
+    assert not calls(binary)

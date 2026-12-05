@@ -380,6 +380,12 @@ async def run_agent(
                 break
             try:
                 raw = await asyncio.wait_for(proc.stdout.readline(), min(remaining, stall_timeout))
+            except ValueError:
+                if not backend.strict_json:
+                    raise
+                abort = st.is_error = True
+                st.error = "structured_line_too_long"
+                break
             except asyncio.TimeoutError:
                 if time.monotonic() >= deadline:
                     res.status, res.error = "timeout", f"exceeded {timeout:.0f}s"

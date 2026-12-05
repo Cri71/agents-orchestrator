@@ -8,7 +8,7 @@ import re
 import secrets
 import stat
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -102,7 +102,7 @@ class Backend(CodexBackend):
     bounded_cleanup = strict_json = True
 
     def __init__(self, cfg, invocation, root, cwd, *, before_launch=None):
-        super().__init__(replace(cfg, codex_bin=str(invocation.capability.path)))
+        super().__init__(cfg)
         self.invocation = invocation
         self.root = root
         self.cwd = cwd
@@ -130,12 +130,14 @@ class Backend(CodexBackend):
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
         filesystem = _filesystem(self.root, account, self.invocation.capability.path)
-        argv = [self.cfg.codex_bin, *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract),
+        argv = [str(self.invocation.capability.path), *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
         command = account.launch(self.root, argv)
         if self.before_launch is not None:
             self.before_launch()
+            self.invocation.require_current(self.cfg)
+            project_check(self.cwd)
         return command
 
     def _reject(self, category, result):
@@ -175,6 +177,10 @@ class Backend(CodexBackend):
                 return
             item_type = item["type"]
             contract = self.invocation.capability.contract
+            if (contract and contract.shared_item_types
+                    and any(row.get("thread_id", result.session_id) != result.session_id for row in (obj, item))):
+                self._reject("item_thread_mismatch", result)
+                return
             if contract and contract.shared_item_types and item_type not in contract.shared_item_types:
                 self._reject("unknown_item_type", result)
                 return
@@ -290,9 +296,11 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
                            else "codex_verification_incomplete")
         checks["structured_stream_valid"] = not backend.bad_stream and backend.phase == 3
         rejection = backend.stream_rejection
-        if result.error == "invalid_structured_output":
+        if result.error in ("invalid_structured_output", "structured_line_too_long"):
             checks["structured_stream_valid"] = False
-            rejection = {"category": "invalid_jsonl", "position": result.events + 1, "stage": backend.phase}
+            if rejection is None:
+                category = "invalid_jsonl" if result.error == "invalid_structured_output" else result.error
+                rejection = {"category": category, "position": result.events + 1, "stage": backend.phase}
         elif rejection is None and backend.phase != 3:
             rejection = {"category": "missing_terminal_completion", "position": result.events, "stage": backend.phase}
         if rejection is not None:

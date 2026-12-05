@@ -417,8 +417,11 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
     contract = capability.contract
     if (contract.binary_sha256 or qualify_runtime is not None) and qualify_runtime != contract.identifier:
         raise live_routing.RoutingUnavailable("codex_runtime_qualification_confirmation_required")
-    if contract.binary_sha256 and estimate is None:
-        raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
+    if contract.binary_sha256:
+        if estimate is None:
+            raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
+        if not codex_rules.quote(snapshot, cfg, profile).usd:
+            raise live_routing.RoutingUnavailable("codex_api_equivalent_rate_unknown")
     codex.require_scope(capability, authentication, "shared-edit")
     invocation = codex_rules.Invocation(capability, resolve(cfg, capability, authentication))
     with _storage(cfg, create=True) as (directory, fd, seal):
