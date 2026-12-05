@@ -692,7 +692,7 @@ class Store:
     def start_attempt(self, run_id: int, task_id: int | None, role: str, agent: str,
                       backend: str, model: str | None = None, effort: str | None = None,
                       label: str | None = None, *, decision_json: str | None = None,
-                      decision_observer=None, **extra: Any) -> int:
+                      decision_observer=None, decision_id: int | None = None, **extra: Any) -> int:
         """`extra` sets further columns, e.g. attempt_no or ready_at."""
         started = extra.pop("started_at", time.time())
         ready = extra.get("ready_at")
@@ -702,6 +702,21 @@ class Store:
             "run_id": run_id, "task_id": task_id, "role": role, "agent": agent,
             "backend": backend, "model": model, "effort": effort, "label": label,
             "status": "running", "started_at": started, **extra}
+        if decision_id is not None:
+            with self.conn:
+                row = self.conn.execute(
+                    """SELECT run_id,task_id,role,
+                              json_extract(decision_json,'$.selection.slot'),
+                              json_extract(decision_json,'$.selection.profile.backend'),
+                              json_extract(decision_json,'$.selection.profile.model'),
+                              json_extract(decision_json,'$.selection.profile.effort')
+                       FROM routing_decisions WHERE id=?
+                       AND json_type(decision_json,'$.exploration_live')='object'""", (decision_id,)
+                ).fetchone()
+                if row is None or tuple(row) != (run_id, task_id, role, agent, backend, model, effort):
+                    raise ValueError("invalid live exploration claim")
+                fields["routing_decision_id"] = decision_id
+                return self._insert("attempts", fields, transaction_open=True)
         if decision_json is None:
             return self._insert("attempts", fields)
         with self.conn:
@@ -712,6 +727,38 @@ class Store:
                 self._observe_routing_decision(fields["routing_decision_id"], attempt_id,
                                                decision_json, decision_observer)
             return attempt_id
+
+    def record_live_claim(self, run_id, task_id, build):
+        """Allocate the draw identity and commit the complete claim before the caller may dispatch."""
+        with self.conn:
+            decision_id = self._insert_routing_decision(run_id, task_id, "worker", "{}", time.time())
+            row = self.conn.execute(
+                """SELECT id,run_id,task_id,role,sequence_no,created_at
+                   FROM routing_decisions WHERE id=?""", (decision_id,)
+            ).fetchone()
+            payload = build(dict(row))
+            updated = self.conn.execute("UPDATE routing_decisions SET decision_json=? WHERE id=?",
+                                        (payload, decision_id))
+            if updated.rowcount != 1:
+                raise sqlite3.OperationalError("live exploration claim was not persisted")
+        return decision_id
+
+    def authorise_live_claim(self, decision_id, attempt_id, assignment_digest, status, reason, changes):
+        from .router import _digest, encode
+
+        journal = {"attempt_id": attempt_id, "assignment_sha256": assignment_digest,
+                   "status": status, "reason": reason, "context_changes": changes}
+        with self.conn:
+            result = self.conn.execute(
+                """UPDATE routing_decisions SET decision_json=json_set(decision_json,
+                       '$.exploration_authorization',json(?),'$.exploration_authorization_sha256',?)
+                   WHERE id=? AND json_type(decision_json,'$.exploration_authorization') IS NULL
+                   AND json_extract(decision_json,'$.exploration_live_sha256')=?
+                   AND EXISTS (SELECT 1 FROM attempts WHERE id=? AND routing_decision_id=routing_decisions.id)""",
+                (encode(journal), _digest(journal), decision_id, assignment_digest, attempt_id),
+            )
+            if result.rowcount != 1:
+                raise sqlite3.OperationalError("live exploration authorisation was not persisted")
 
     def _observe_routing_decision(self, decision_id, attempt_id, payload, observer):
         row = self.conn.execute(
@@ -749,7 +796,8 @@ class Store:
         return [row[0] for row in self.conn.execute(
             """SELECT d.id FROM routing_decisions d
                LEFT JOIN attempts a ON a.routing_decision_id = d.id
-               WHERE d.run_id = ? AND a.id IS NULL ORDER BY d.sequence_no""", (run_id,))]
+               WHERE d.run_id = ? AND a.id IS NULL
+                 AND json_type(d.decision_json, '$.exploration_live') IS NULL ORDER BY d.sequence_no""", (run_id,))]
 
     def set_reviewer_score(self, attempt_id: int, score: float,
                            reviewer_attempt_id: int | None) -> bool:
@@ -1042,16 +1090,21 @@ class Store:
         row = self.conn.execute(
             """SELECT d.*, r.registry_snapshot_id,
                       a.id AS attempt_id, a.agent, a.backend, a.model, a.effort,
-                      a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason, a.attempt_no,
+                      a.model_resolved, a.status, a.cost_usd, a.cost_source, a.retry_reason, a.attempt_no, a.wall_ms,
                       a.run_id AS attempt_run_id, a.task_id AS attempt_task_id, a.role AS attempt_role,
                       CASE WHEN json_valid(r.config_json)
                            AND (json_type(r.config_json, '$._exploration_shadow_run') = 'object'
                                 OR json_extract(r.config_json, '$.exploration_shadow_enabled') = 1)
                            THEN r.config_json END AS exploration_config,
+                      CASE WHEN json_valid(r.config_json)
+                           THEN json_extract(r.config_json, '$._exploration_live') END AS live_config,
                       rs.content_hash AS pinned_registry_hash,
                       CASE WHEN json_extract(d.decision_json, '$.router_version') = 4
                                 OR json_type(d.decision_json, '$.exploration_shadow') IS NOT NULL
+                                OR json_type(d.decision_json, '$.exploration_live') IS NOT NULL
                                 OR json_extract(d.decision_json, '$.context.identity_policy') = 'request_verified'
+                                OR CASE WHEN json_valid(r.config_json)
+                                   THEN json_type(r.config_json, '$._exploration_live')='object' END
                                 OR CASE WHEN json_valid(r.config_json)
                                    THEN json_type(r.config_json, '$._exploration_shadow_run') = 'object'
                                         OR json_extract(r.config_json, '$.exploration_shadow_enabled') = 1 END
@@ -1071,7 +1124,10 @@ class Store:
         request_verified = result.get("context", {}).get("identity_policy") == "request_verified"
         request = {}
         adaptive = result.get("router_version") == 4
-        exploration = row["exploration_config"] is not None or "exploration_shadow" in result
+        live = row["live_config"] is not None or "exploration_live" in result
+        exploration = row["exploration_config"] is not None or "exploration_shadow" in result or live
+        if row["live_config"] is not None:
+            result["exploration_live_run"] = json.loads(row["live_config"])
         if row["exploration_config"] is not None:
             result["exploration_run"] = exploration_run(json.loads(row["exploration_config"]),
                                                        row["pinned_registry_hash"], row["task_id"])
@@ -1097,6 +1153,12 @@ class Store:
                 actual.update(observed_model=None if request_verified else model,
                               observed_version=version if not request_verified and version != model else None,
                               observed_effort=None if request_verified else effort)
+            if live:
+                usage = mapping(facts.get("usage"))
+                actual.update(exploration_usage={k: usage.get(k) for k in
+                              ("input_tokens", "output_tokens", "cache_read_input_tokens")},
+                              exploration_wall_ms=row["wall_ms"],
+                              exploration_outcome=facts.get("exploration_live"))
             if exploration:
                 local = mapping(request.get("locally_confirmed"))
                 started = mapping(facts.get("process")).get("started")

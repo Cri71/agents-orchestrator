@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .cold_start import ColdStartPolicy
+    from .exploration_live import Selection as LiveExplorationSelection
     from .exploration_shadow import Selection as ExplorationSelection
     from .performance_shadow import Selection
     from .topology_advisor import TopologyPolicy
@@ -127,6 +128,7 @@ class Config:
     cold_start: ColdStartPolicy | None = None
     performance_shadow: Selection | None = None
     exploration_shadow: ExplorationSelection | None = None
+    exploration_live: LiveExplorationSelection | None = None
     topology_advice: TopologyPolicy | None = None
     topology_explicit: bool = False
     agents_explicit: bool = False
@@ -139,6 +141,13 @@ class Config:
                 or self.adaptive_policy is not None or self.adaptive_fallback != "abstain")
 
     def __post_init__(self) -> None:
+        if self.exploration_live is not None and (
+                self.router != "rules" or self.scheduler != "shadow" or not self.codex_request_profiles
+                or self.exploration_shadow is not None or self.performance_shadow is not None
+                or not self.review or not self.profiles_explicit
+                or not set(self.exploration_live.review.policy.allow_profiles) <= {
+                    p.spec for p in set(self.profiles) & set(self.codex_request_profiles)}):
+            raise ValueError("live exploration requires reviewed Codex Rules, first-fit placement, and an approved Worker pool")
         if self.exploration_shadow is not None and (self.router not in ("shadow", "rules") or self.adaptive_shadow):
             raise ValueError("exploration advice requires non-adaptive --router shadow or --router rules")
         if self.performance_shadow is not None and (self.router != "shadow" or self.adaptive_shadow):

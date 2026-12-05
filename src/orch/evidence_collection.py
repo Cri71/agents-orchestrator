@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import Counter
+from fractions import Fraction
 from itertools import chain
 from uuid import uuid4
 
@@ -46,6 +47,16 @@ def amount(value):
     value = money(value)
     return str(value) if value is not None and value <= 10**12 else None
 
+
+
+def propensity(value):
+    if not isinstance(value, str) or len(value) > 350:
+        return None
+    try:
+        mass = Fraction(value)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return value if 0 < mass <= 1 and str(mass) == value else None
 
 def allow(value, choices):
     return value if value in choices else None
@@ -106,6 +117,10 @@ ROUTING = {
     "candidates": [{"profile": PROFILE, **symbols("eligibility", "admission"), "reasons": [symbol]}],
     "reservation": {"worker_usd": amount, "reviewer_usd": amount, "state": symbol},
     "cold_start": optional(ADVICE),
+    "exploration_live": optional({"version": count, "policy_sha256": hash_value,
+                                  "assignment_sha256": hash_value, "explored": flag,
+                                  "authorization": symbol, "propensity_status": symbol,
+                                  "actual_action_propensity": propensity}),
 }
 RECORD = {
     "run_id": count, "schema": count, "started_at": numeric, "finished_at": numeric,
@@ -134,6 +149,8 @@ def _record_projection(record):
         for old, new in zip(record["routing"], clean["routing"]):
             if isinstance(old, dict) and "context_changes" not in old:
                 new.pop("context_changes")
+            if isinstance(old, dict) and "exploration_live" not in old:
+                new.pop("exploration_live")
     return clean
 
 
@@ -201,6 +218,17 @@ def validate(doc):
                                        and a["auth"] in ("subscription", "api-key") and a["auth"] == record["auth"]
                                        and not a["context_changes"] and not requested.context_failure(a["reason"]))
                                   for a in record["attempts"]), "contradictory execution record")
+        started_routes = {a["routing"] for a in record["attempts"]
+                          if a["role"] == "worker" and a["started"] is True}
+        for route in record["routing"]:
+            live = route.get("exploration_live")
+            if live is not None:
+                requested.require(route["role"] == "worker" and live["version"] == 1
+                                  and live["policy_sha256"] and live["assignment_sha256"]
+                                  and (live["actual_action_propensity"] is None or (
+                                      route["id"] in started_routes and live["authorization"] == "identity_mapping"
+                                      and live["propensity_status"] == "exact_authorised_assignment")),
+                                  "contradictory live assignment projection")
     if doc["requested"] is not None:
         row = requested.validate_row(doc["requested"])
         requested.require(not doc["checkpoint"] and row["label"] is None and row["source"] == doc["source"]
@@ -242,9 +270,10 @@ def _advice(payload, checksum=None):
     }
 
 
-def _routing(row):
+def _routing(row, assignment_outcome=None):
     data = mapping(json.loads(row["decision_json"]))
     reservation = mapping(data.get("reservation"))
+    live = data.get("exploration_live")
     return {"id": row["id"], "task": row["task_id"], "role": row["role"],
             "version": data.get("router_version"), "policy": data.get("policy_hash"),
             "registry": data.get("registry_hash"), "reason": data.get("reason"),
@@ -258,7 +287,14 @@ def _routing(row):
             } for c in data.get("candidates", [])],
             "reservation": {"worker_usd": reservation.get("estimated_usd"),
                             "reviewer_usd": reservation.get("review_estimate_usd"), "state": reservation.get("state")},
-            "cold_start": _advice(data.get("cold_start"), data.get("cold_start_sha256"))}
+            "cold_start": _advice(data.get("cold_start"), data.get("cold_start_sha256")),
+            **({"exploration_live": {"version": 1, "policy_sha256": live["policy_sha256"],
+                                     "assignment_sha256": data["exploration_live_sha256"],
+                                     "explored": live["exploration_assignment"],
+                                     "authorization": mapping(data.get("exploration_authorization")).get("status"),
+                                     "propensity_status": mapping(assignment_outcome).get("propensity_status"),
+                                     "actual_action_propensity": mapping(assignment_outcome).get(
+                                         "actual_action_propensity")}} if live else {})}
 
 
 def _attempt(row, accepted, auth):
@@ -329,16 +365,26 @@ def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
     accepted = {t["accepted_attempt_id"] for t in tasks}
     registry = store.conn.execute("SELECT content_hash FROM model_registry_snapshots WHERE id=?",
                                   (run["registry_snapshot_id"],)).fetchone()
-    attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in store.attempts(run_id)]
+    stored_attempts = store.attempts(run_id)
+    attempts = [project(_attempt(a, accepted, cfg.get("codex_auth")), ATTEMPT) for a in stored_attempts]
+    live_outcomes = {}
+    if "exploration_live_policy" in cfg:
+        for row in stored_attempts:
+            facts = mapping(mapping(json.loads(row["result_json"] or "{}")).get(KEY))
+            if mapping(facts.get("process")).get("started") is True:
+                live_outcomes[row["routing_decision_id"]] = facts.get("exploration_live")
     topology = mapping(cfg.get("topology_advice"))
     def stage(name):
         entry = mapping(topology.get(name))
         return _advice(entry.get("advice"), entry.get("sha256"))
 
     # Keep no paths or commands. A hash of the compatibility inputs binds scope without exposing them.
-    protocol = digest([run["prompts_hash"], cfg.get("profiles"), cfg.get("planner"), cfg.get("reviewer"),
-                       cfg.get("checks"), cfg.get("resolved"), cfg.get("workspace"), cfg.get("topology")])
-    record = project({
+    scope = [run["prompts_hash"], cfg.get("profiles"), cfg.get("planner"), cfg.get("reviewer"),
+             cfg.get("checks"), cfg.get("resolved"), cfg.get("workspace"), cfg.get("topology")]
+    if "exploration_live_policy" in cfg:
+        scope.append({"exploration_live_policy": cfg["exploration_live_policy"]})
+    protocol = digest(scope)
+    record = _record_projection({
         **dict(run), "run_id": run_id, "schema": RECORD_SCHEMA, "started_at": run["created_at"],
         "implementation": run["orch_commit"],
         "registry": registry[0] if registry else None, "router": cfg.get("router", "off"),
@@ -358,12 +404,12 @@ def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
                                 "files": len(paths) if (paths := json.loads(t["files"] or "[]")) else None}}
                   for t in tasks],
         "attempts": attempts,
-        "routing": [_routing(r) for r in store.conn.execute(
+        "routing": [_routing(r, live_outcomes.get(r["id"])) for r in store.conn.execute(
             "SELECT id,task_id,role,decision_json FROM routing_decisions WHERE run_id=? ORDER BY sequence_no",
             (run_id,))],
         "checks": [{"attempt": c["attempt_id"], "wall_ms": c["wall_ms"], "kind": c["kind"],
                     "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
-    }, RECORD)
+    })
     converted = None
     if (not checkpoint and mode == "observational" and record["implementation"]
             and record["router"] == "rules" and record["auth"] and record["registry"]

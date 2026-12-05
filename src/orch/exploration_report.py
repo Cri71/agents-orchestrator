@@ -208,3 +208,168 @@ def report(store, *, run_id=None, requested=(), evidence=None):
     return {"kind": "orch_exploration_shadow_coverage_v1", "run_id": run_id,
             "genuine_observational_evidence_checked": evidence is not None, "overall": _finish(overall),
             "strata": [{"stratum": dict(zip(keys, key)), **_finish(value)} for key, value in strata.items()]}
+
+
+def live_report(store, *, run_id=None, requested=(), evidence=None):
+    """Report first-attempt assignments and subsequent execution separately."""
+    from .evidence_collection import FORMAL
+    from .evidence_db import validated_records
+    from .exploration_live import attribution, checked_assignment
+    from .router import _digest
+
+    def totals():
+        return {"worker_decisions": 0, "sufficient_context": 0, "eligible": 0, "suppressed": 0,
+                "abstentions": 0, "missing_assignment": 0, "expected_alternatives": Fraction(0),
+                "sampled_alternatives": 0, "reserved_alternatives": 0, "authorized_alternatives": 0,
+                "started_alternatives": 0, "fallbacks": 0, "cancelled": 0, "failed_alternatives": 0,
+                "exact_propensity": 0, "unknown_propensity": 0, "assignments_consumed": 0,
+                "reserved_usd": Fraction(0), "reasons": Counter(), "profiles": defaultdict(_profile_counts)}
+
+    def add(result, decision, saved, observed, allowlist, registry_models):
+        result["worker_decisions"] += 1
+        actual = decision.get("actual") or {}
+        present = {_spec(c["profile"]) for c in decision.get("candidates", ())}
+        for name in set(allowlist) | set(requested) | present:
+            profile = result["profiles"][name]
+            profile["approved"] += name in allowlist
+            profile["registry_listed"] += parse_spec(name)[0].model in registry_models
+        result["abstentions"] += bool(decision.get("abstained"))
+        result["cancelled"] += actual.get("status") == "cancelled" or (
+            not actual and decision.get("task_status") == "cancelled")
+        if actual:
+            profile = result["profiles"][_spec(actual)]
+            profile["starts"] += actual.get("process_started") is True
+            profile["missing_start"] += actual.get("process_started") is None
+            if observed:
+                attempt, labels = observed
+                profile["genuine_outcomes"] += 1
+                profile["operational_passes"] += attempt["status"] == "ok"
+                if attempt["accepted"] is True:
+                    profile["independent_acceptance"] += any(r["verdict"] in FORMAL - {"unknown"} for r in labels)
+                    profile["independent_delivery_passes"] += any(
+                        r["verdict"] == "functional_pass" and r["integrity"] is True for r in labels)
+            usage = actual.get("exploration_usage", {})
+            for name in ("input_tokens", "output_tokens", "cache_read_input_tokens"):
+                if usage.get(name) is not None:
+                    profile[name] += usage[name]
+                elif actual.get("process_started") is True:
+                    profile[f"missing_{name}"] += 1
+            if actual.get("exploration_wall_ms") is not None:
+                profile["wall_ms"] += actual["exploration_wall_ms"]
+            local_cost = (actual.get("codex_request") or {}).get("api_equivalent_usd")
+            if local_cost is not None:
+                profile["api_equivalent_usd"] += Fraction(str(local_cost))
+            elif actual.get("process_started") is True:
+                profile["missing_api_equivalent_usd"] += 1
+        if saved is None:
+            result["missing_assignment"] += not bool(decision.get("abstained"))
+            return
+        pool, probabilities = saved["pool"], saved["distribution"]
+        explored = saved["exploration_assignment"]
+        outcome = attribution(decision, saved)
+        alternatives = pool["eligible_alternatives"]
+        result["sufficient_context"] += (pool["baseline_candidate"] is not None and
+                                         pool["task_risk"] not in RISK_GAPS)
+        result["eligible"] += bool(alternatives)
+        result["suppressed"] += pool["selection_mode"] == "exploration_suppressed"
+        result["expected_alternatives"] += Fraction(probabilities["effective_epsilon"])
+        result["sampled_alternatives"] += explored
+        result["reserved_alternatives"] += explored
+        result["authorized_alternatives"] += explored and outcome["authorization"] in (
+            "identity_mapping", "uncertified_action_mapping")
+        result["started_alternatives"] += explored and outcome["process_started"] is True
+        result["failed_alternatives"] += explored and bool(actual) and actual["status"] not in (
+            "ok", "running", "cancelled")
+        result["exact_propensity"] += outcome["actual_action_propensity"] is not None
+        result["unknown_propensity"] += outcome["actual_action_propensity"] is None
+        result["assignments_consumed"] += saved["count_consumed"]
+        result["reserved_usd"] += Fraction(saved["reserved_usd"])
+        result["reasons"][pool["reason"]] += 1
+        result["reasons"][outcome["propensity_status"]] += 1
+        for spec in pool["admitted_candidates"]:
+            result["profiles"][spec]["admitted"] += 1
+        for spec, mass in probabilities["probabilities"].items():
+            result["profiles"][spec]["expected_selections"] += Fraction(mass)
+            result["profiles"][spec]["sampled_selections"] += saved["proposal_candidate"] == spec
+        for spec in alternatives:
+            profile = result["profiles"][spec]
+            profile["eligible"] += 1
+            probability = Fraction(probabilities["probabilities"][spec])
+            profile["positive"] += probability > 0
+            profile["expected"] += probability
+            profile["sampled"] += saved["proposal_candidate"] == spec
+
+    genuine = {}
+    if evidence is not None:
+        for doc, labels in validated_records(evidence):
+            if doc["provenance"] != "observational":
+                continue
+            independent = [label["result"] for label in labels if label["provenance"] == "independent_attestation"]
+            for attempt in doc["record"]["attempts"]:
+                if attempt["role"] == "worker" and attempt["started"] is True:
+                    key = (doc["source"], doc["uid"], doc["record"]["run_id"], attempt["id"],
+                           attempt["routing"], doc["record"]["registry"], _spec(attempt["requested"]))
+                    genuine[key] = (attempt, independent)
+    total, strata = totals(), defaultdict(totals)
+    for name in requested:
+        total["profiles"][name]
+    if store.schema_version() >= 4:
+        for run in store.conn.execute(
+                """SELECT id, config_json, prompts_hash, predictions FROM runs
+                   WHERE (? IS NULL OR id=?) AND json_valid(config_json)
+                   AND json_type(config_json,'$._exploration_live')='object' ORDER BY id""", (run_id, run_id)):
+            cfg = json.loads(run["config_json"])
+            from .requested_evidence import execution_protocol
+
+            protocol = execution_protocol(run, cfg)
+            registration = cfg.get("_evidence_collection", {})
+            policy = cfg["exploration_live_policy"]
+            allowlist = policy["policy"]["allow_profiles"]
+            registry_hash = None
+            names = set()
+            for row in store.conn.execute(
+                    """SELECT d.id,t.status AS task_status FROM routing_decisions d JOIN tasks t ON t.id=d.task_id
+                       WHERE d.run_id=? AND d.role='worker' ORDER BY d.sequence_no""", (run["id"],)):
+                decision = store.routing_decision(row["id"])
+                decision["task_status"] = row["task_status"]
+                saved = checked_assignment(decision)
+                actual = decision.get("actual")
+                if registry_hash != decision["registry_hash"]:
+                    registry_hash = decision["registry_hash"]
+                    snapshot = store.conn.execute(
+                        "SELECT payload_json FROM model_registry_snapshots WHERE content_hash=?",
+                        (registry_hash,)).fetchone()
+                    names = {m["model_id"] for m in json.loads(snapshot[0])["models"]} if snapshot else set()
+                observed = None
+                if actual:
+                    key = (registration.get("source"), registration.get("uid"), run["id"], actual["attempt_id"],
+                           decision["id"], registry_hash, _spec(actual))
+                    observed = genuine.get(key)
+                task = decision.get("context", {}).get("task") or {}
+                context = decision.get("context", {})
+                key = (protocol, registry_hash, _digest(policy), task.get("type"), task.get("difficulty"),
+                       task.get("size"), context.get("authentication"),
+                       tuple(sorted(context.get("cli_versions", {}).items())))
+                add(total, decision, saved, observed, allowlist, names)
+                add(strata[key], decision, saved, observed, allowlist, names)
+
+    def exact(values):
+        return {k: str(v) if isinstance(v, Fraction) else v for k, v in values.items()}
+
+    def finish(values):
+        return exact({**values, "profiles": {name: exact(row) for name, row in sorted(values["profiles"].items())}})
+
+    keys = ("protocol", "registry", "policy", "type", "difficulty", "size", "authentication", "cli_versions")
+    return {"kind": "orch_exploration_live_coverage_v1", "evidence_checked": evidence is not None,
+            "overall": finish(total),
+            "strata": [{"scope": dict(zip(keys, key)), **finish(counts)} for key, counts in strata.items()]}
+
+
+def _profile_counts():
+    return {"registry_listed": 0, "approved": 0, "admitted": 0, "eligible": 0, "positive": 0, "expected": Fraction(0),
+            "sampled": 0, "expected_selections": Fraction(0), "sampled_selections": 0, "starts": 0, "missing_start": 0, "genuine_outcomes": 0, "operational_passes": 0,
+            "independent_acceptance": 0, "independent_delivery_passes": 0,
+            "wall_ms": 0, "input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 0, "missing_input_tokens": 0, "missing_output_tokens": 0,
+            "missing_cache_read_input_tokens": 0, "api_equivalent_usd": Fraction(0),
+            "missing_api_equivalent_usd": 0}

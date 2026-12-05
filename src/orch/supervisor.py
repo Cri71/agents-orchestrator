@@ -56,6 +56,7 @@ class SlotState:
     reserved: float = 0.0  # --max-cost: what the running attempt is expected to cost
 
     route: dict | None = None
+    live_claim_id: int | None = None
     invocation: Invocation | CodexInvocation | None = None
 
     @property
@@ -129,6 +130,12 @@ class Supervisor:
         self._budget_waits: set[str] = set()  # tasks whose wait for budget was logged
         self._shadow: ShadowRouter | None = None
         self._exploration_uid: str | None = None
+        self._live_uid: str | None = None
+        self._live_selection = cfg.exploration_live
+        self._live_assignments = 0
+        self._live_reserved = Decimal(0)
+        self._live_generation = 0
+        self._live_resource_uncertain = False
         self._shadow_cli_versions: dict[str, str | None] = {}
         self._shadow_codex = None
         self._rules_codex: CodexInvocation | None = None
@@ -149,11 +156,12 @@ class Supervisor:
             raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
         self.goal = goal
         self.started = time.time()
-        serializable_cfg = (replace(self.cfg, exploration_shadow=None)
-                            if self.cfg.exploration_shadow is not None else self.cfg)
+        serializable_cfg = (replace(self.cfg, exploration_shadow=None, exploration_live=None)
+                            if self.cfg.exploration_shadow is not None or self.cfg.exploration_live is not None
+                            else self.cfg)
         cfg_dict = {k: v for k, v in asdict(serializable_cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
-                                 "cold_start", "performance_shadow", "exploration_shadow", "topology_advice", "topology_explicit", "agents_explicit",
+                                 "cold_start", "performance_shadow", "exploration_shadow", "exploration_live", "topology_advice", "topology_explicit", "agents_explicit",
                                  "evidence_archive", "evidence_db")}
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
@@ -184,6 +192,17 @@ class Supervisor:
                 "policy_sha256": _digest([POLICY, asdict(policy)]),
                 "allow_profiles": policy.allow_profiles,
             }
+        if self.cfg.exploration_live is not None:
+            from uuid import uuid4
+
+            from .router import _digest
+
+            live = self.cfg.exploration_live
+            self._live_uid = cfg_dict.get("_evidence_collection", {}).get("uid") or uuid4().hex
+            cfg_dict["exploration_live_policy"] = live.protocol()
+            cfg_dict["_exploration_live"] = {"execution_uid": self._live_uid, "seed": live.review.policy.seed,
+                                             "policy_sha256": _digest(live.protocol()),
+                                             "seed_source": live.seed_source, "plan_sha256": live.plan_sha256}
         self.run_id = self.store.create_run(
             goal, str(self.cfg.cwd), cfg_dict,
             topology=None if self.topology == "auto" else self.topology,
@@ -244,6 +263,15 @@ class Supervisor:
                 self.log(f"topology {reason}")
             if self.topology == "solo":
                 self._solo_slot(plan[0])
+            if self._live_selection is not None and self._live_selection.interactive:
+                from .exploration_live import review_plan
+
+                try:
+                    self._live_selection = review_plan(self._live_selection, self.goal, plan, self.cfg.cwd,
+                                                       self.base_commit)
+                except (OSError, ValueError, TypeError, ArithmeticError) as exc:
+                    self.log(f"live task review unavailable ({type(exc).__name__}); using Rules")
+                cfg_dict["_exploration_live"]["plan_sha256"] = self._live_selection.plan_sha256
             for t in plan:
                 tid = self.store.create_task(self.run_id, t.key, t.title, t.prompt,
                                              t.depends_on, t.agent, type=t.type,
@@ -848,6 +876,10 @@ class Supervisor:
                     slot.status = "busy"  # reserve now; the coroutine starts later
                     task.status = "running"
                     running[asyncio.create_task(self._work(task, slot))] = (task, slot)
+                    if slot.live_claim_id is not None and slot.route["exploration_live"]["randomisation"]["draw"]:
+                        # Let the Worker reach its synchronous authorisation gate before
+                        # another claim can change the counterfactual reservation state.
+                        await asyncio.sleep(0)
                 if not running:
                     break
                 # a held-back task is reconsidered when something finishes
@@ -1080,8 +1112,11 @@ class Supervisor:
             from .router import encode
 
             assert slot.route is not None
-            attempt_id = self._write_observed_route(self.store.start_attempt, args, encode(slot.route),
-                                                    observation, **extra)
+            if slot.live_claim_id is not None:
+                attempt_id = self.store.start_attempt(*args, decision_id=slot.live_claim_id, **extra)
+            else:
+                attempt_id = self._write_observed_route(self.store.start_attempt, args, encode(slot.route),
+                                                        observation, **extra)
             slot.attempt_id = attempt_id
             return attempt_id
         if self._shadow is not None:
@@ -1350,26 +1385,30 @@ class Supervisor:
         self.log(message)
         return message
 
-    def _reserve_route(self, slot, decision, scope):
-        # Runs have one event-loop owner. This claim and the admission that
-        # precedes it execute without an await or a callback into a worker.
-        assert slot.status == "idle" and slot.route is None and not slot.reserved
+    @staticmethod
+    def _claimed_route(slot, decision):
         profile = asdict(slot.profile)
         admission = next(c["budget_admission"] for c in decision["candidates"] if c["profile"] == profile)
         assert admission["status"] == "admitted"
-        slot.reserved = admission["candidate_reservation_usd"]
+        return {**decision, "selection": {"profile": profile, "slot": slot.name, "admission": admission},
+                "reservation": {"estimated_usd": admission["candidate_reservation_usd"],
+                                "review_estimate_usd": admission["review_reservation_usd"]}}
+
+    def _reserve_route(self, slot, decision, scope):
+        # Admission and claim share one event-loop turn.
+        assert slot.status == "idle" and slot.route is None and not slot.reserved
+        slot.route = self._claimed_route(slot, decision)
+        slot.reserved = slot.route["reservation"]["estimated_usd"]
         slot.status = "busy"
-        slot.route = {**decision, "selection": {"profile": profile, "slot": slot.name,
-                                                "admission": admission},
-                      "reservation": {"estimated_usd": slot.reserved,
-                                      "review_estimate_usd": admission["review_reservation_usd"]}}
         slot.invocation = scope
+        if self._live_uid is not None:
+            self._live_generation += 1
 
     @staticmethod
     def _release_route(slot):
         slot.reserved = 0.0
         slot.status, slot.task_key, slot.started = "idle", None, None
-        slot.route = slot.invocation = None
+        slot.route = slot.invocation = slot.live_claim_id = None
 
     def _pick_rules_slot(self, task):
         # Preserve the existing retry tier. Busy slots wait for their owner.
@@ -1389,11 +1428,92 @@ class Supervisor:
                 return None  # retry the evaluation against reconciled spend
             self._finish_task(task, "failed", self._record_rules_abstention("worker", task, decision))
             return None
+        if self._live_uid is not None:
+            claimed = self._pick_live_rules_slot(task, pool, decision, scope)
+            if claimed is not None:
+                return claimed
         compatible = [s for s in (fresh or slots) if asdict(s.profile) == recommendation]
         slot = self._pick_slot(task, compatible)
         if slot is not None:
             self._reserve_route(slot, decision, scope)
         return slot
+
+    def _live_review(self, task):
+        from .exploration_live import plan_binding
+        from .exploration_shadow import task_binding
+
+        selection = self._live_selection
+        binding = task_binding(self.goal, task.planned, self.cfg.cwd, self.base_commit)
+        actual_plan = plan_binding(self.goal, [t.planned for t in self.tasks.values()],
+                                   self.cfg.cwd, self.base_commit)
+        if (actual_plan != selection.plan_sha256 or time.time() >= selection.expires_at
+                or gitutil.head_commit(self.cfg.cwd) != self.base_commit):
+            return binding, {}, "plan_review_changed_or_expired"
+        return binding, dict(selection.review.task_safety.get(binding, {})), None
+
+    def _pick_live_rules_slot(self, task, pool, decision, scope):
+        from .exploration_live import assign
+        from .router import _digest, encode
+
+        by_profile = {}
+        for slot in pool:
+            by_profile.setdefault(slot.profile.spec, []).append(slot)
+        binding, safety, suppression = self._live_review(task)
+        if task.attempts:
+            suppression = "retry_uses_rules"
+        elif self._live_resource_uncertain:
+            suppression = "exploration_usage_uncertain"
+        state = {"assignments": self._live_assignments, "reserved_usd": str(self._live_reserved),
+                 "generation": self._live_generation + 1, "suppression": suppression,
+                 "attempt_no": task.attempts + 1}
+        route = None
+        selected = None
+
+        def build(identity):
+            nonlocal route, selected
+            assignment = assign(decision, identity, selection=self._live_selection, uid=self._live_uid,
+                                binding=binding, safety=safety, state=state)
+            selected = by_profile[assignment["selected_profile"]]
+            route = {**decision, "exploration_live": assignment, "exploration_live_sha256": _digest(assignment)}
+            slot = self._free_slot(task, selected)
+            if slot is None:
+                raise ValueError("selected Rules slot cannot be claimed")
+            return encode(self._claimed_route(slot, route))
+
+        try:
+            decision_id = self.store.record_live_claim(self.run_id, task.id, build)
+        except (sqlite3.Error, ValueError, TypeError, LookupError, ArithmeticError) as exc:
+            self.log(f"live exploration claim unavailable ({type(exc).__name__}); using Rules")
+            return None
+        slot = self._pick_slot(task, selected)
+        assert slot is not None
+        self._reserve_route(slot, route, scope)
+        slot.live_claim_id = decision_id
+        assignment = route["exploration_live"]
+        self._live_assignments += assignment["count_consumed"]
+        self._live_reserved += Decimal(assignment["reserved_usd"])
+        return slot
+
+    def _revalidate_live_claim(self, slot, task, attempt_id):
+        from .exploration_live import authorisation
+
+        saved = slot.route["exploration_live"]
+        support = {p for p, mass in saved["distribution"]["probabilities"].items() if mass != "0"}
+        support.add(slot.profile.spec)
+        check, scope = self._rules_decision("worker", slot, task,
+                                            pool=[s for s in self.slots if s.profile.spec in support])
+        binding, safety, blocked = self._live_review(task)
+        status = authorisation(
+            slot.route, check, same_scope=scope == slot.invocation,
+            owns_reservation=slot.attempt_id == attempt_id and slot.status == "busy"
+            and slot.reserved == slot.route["reservation"]["estimated_usd"],
+            stationary=(saved["state_at_draw"]["generation"] == self._live_generation
+                        and check["context"].get("budget_state") == slot.route["context"].get("budget_state")),
+            approved=blocked is None and binding == saved["binding"] and safety == saved["frozen"]["task_safety"],
+        )
+        self.store.authorise_live_claim(slot.live_claim_id, attempt_id, slot.route["exploration_live_sha256"],
+                                        status, check["reason"], check.get("context_changes", []))
+        return status, check.get("context_changes", [])
 
     def _shadow_reviewer_pool(self) -> list[AgentProfile]:
         if self.cfg.reviewer is not None or self.cfg.params["reviewer"] == "planner":
@@ -1432,9 +1552,20 @@ class Supervisor:
         request_config = None
         context_changes = []
         equivalent = None
+        live_status = None
         try:
             backend = make_backend(profile.backend, self.cfg)
-            if rules:
+            if rules and slot.live_claim_id is not None:
+                try:
+                    status, context_changes = self._revalidate_live_claim(slot, task, attempt_id)
+                except (sqlite3.Error, ValueError, TypeError, LookupError):
+                    status = "live_authorisation_unavailable"
+                live_status = status
+                if status in ("selected_context_changed", "review_changed", "live_authorisation_unavailable"):
+                    res.status, res.error = "failed", "live_context_changed"
+                    return res
+                scope = slot.invocation
+            elif rules:
                 # Revalidate the claimed profile against current account/evidence
                 # and spend, with its own reservation excluded from the quote.
                 check, scope = self._rules_decision(role, slot, task)
@@ -1550,6 +1681,11 @@ class Supervisor:
                     profile.backend, price_model, res.input_tokens, res.output_tokens,
                     res.cache_read_tokens, res.cache_write_tokens, prices)
                 cost_source = "estimated" if res.cost_usd is not None else None
+            if slot.live_claim_id is not None:
+                from .exploration_live import outcome_facts
+
+                facts["exploration_live"] = outcome_facts(slot.route["exploration_live"], live_status,
+                                                         res.facts.process_started)
             metrics = res.metrics()
             if not res.usage_reported and not res.total_tokens:
                 for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
@@ -1579,6 +1715,9 @@ class Supervisor:
                 else:
                     self.spent += slot.reserved or self._attempt_cost(profile, task)[0]
                 self.unknown_cost_attempts += 1
+            if (slot.live_claim_id is not None and slot.route["exploration_live"]["exploration_assignment"]
+                    and call_started and (equivalent is None or Decimal(str(equivalent)) > Decimal(str(slot.reserved)))):
+                self._live_resource_uncertain = True
             slot.reserved = 0.0
             if task is None:  # workers release their slot after checks and integration
                 slot.status, slot.task_key, slot.started = "idle", None, None
