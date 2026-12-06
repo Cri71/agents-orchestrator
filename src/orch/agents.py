@@ -124,6 +124,9 @@ class Backend:
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         raise NotImplementedError
 
+    def launcher(self, command, cwd, *, read_only):
+        return nullcontext((command, ()))
+
     def finish(self, res: AgentResult) -> None:
         """Fill in what the output stream left out, once the CLI has exited."""
 
@@ -336,7 +339,7 @@ async def run_agent(
     try:
         command = backend.command(prompt, profile, read_only)
         launcher = (isolation.command(command, cwd, read_only=read_only)
-                    if isolation is not None else nullcontext((command, ())))
+                    if isolation is not None else backend.launcher(command, cwd, read_only=read_only))
         with launcher as (argv, descriptors):
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -347,7 +350,7 @@ async def run_agent(
                 stderr=asyncio.subprocess.PIPE,
                 limit=STREAM_LIMIT,
                 start_new_session=True,
-                **({"pass_fds": descriptors} if isolation is not None else {}),
+                **({"pass_fds": descriptors} if descriptors else {}),
             )
     except (FileNotFoundError, PermissionError) as exc:
         res.facts.process_started = False

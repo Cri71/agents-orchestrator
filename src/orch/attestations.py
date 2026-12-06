@@ -15,7 +15,7 @@ from math import isfinite
 from pathlib import Path
 
 from . import codex_capability as codex
-from . import codex_rules, live_routing, registry
+from . import codex_hardened, codex_rules, live_routing, registry
 
 FORMAT = 2
 BINDING_VERSION = 1
@@ -170,7 +170,8 @@ def _receipt(fd: int, seal: bytes, ref: str) -> dict:
     if (type(data["version"]) is not int or data["version"] != FORMAT
             or type(binding["version"]) is not int
             or (binding["version"], binding["method"]) not in (
-                (BINDING_VERSION, codex.METHOD), (2, codex_rules.LEGACY_METHOD), (2, codex_rules.METHOD))):
+                (BINDING_VERSION, codex.METHOD), (2, codex_rules.LEGACY_METHOD), (2, codex_rules.METHOD),
+                (2, codex_hardened.METHOD))):
         raise ValueError("unsupported attestation version or method")
     if data["binding_digest"] != _digest(binding):
         raise ValueError("invalid binding digest")
@@ -186,6 +187,7 @@ def _public(data: dict, ref: str) -> dict:
         "cli_version": data["binding"]["invocation"]["cli_version"],
         "authentication": data["binding"]["invocation"]["authentication"],
         "scope": ("shared_edit" if data["binding"]["method"] in (codex_rules.LEGACY_METHOD, codex_rules.METHOD)
+                  else "hardened_shared_edit" if data["binding"]["method"] == codex_hardened.METHOD
                   else "disposable_read_only"), "verified_request": data["verified_request"],
         "arguments": data["binding"]["invocation"]["arguments"],
         "verification_estimate_usd": data["verification_estimate_usd"], "budget_evidence": None,
@@ -326,11 +328,12 @@ def _publish(directory, fd, seal, latest, binding, snapshot, estimate, started, 
     return _public(data, ref)
 
 
-def _shared_name(profile, mode):
-    return f"shared-{_digest([profile.spec, mode])}"
+def _shared_name(profile, mode, parent=None):
+    prefix = "hardened-shared" if parent else "shared"
+    return f"{prefix}-{_digest([profile.spec, mode])}"
 
 
-def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_rules.METHOD):
+def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_rules.METHOD, registry_sha256=None):
     account = invocation.account
     capability = invocation.capability
     contract = capability.contract
@@ -347,6 +350,9 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
             "sandbox": "workspace-only", "workspace": "shared", "approval": "never",
             "arguments": codex_rules.arguments(cfg, profile, account.mode, contract),
             "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
+            **({"hardened_policy": invocation.parent.binding(), "registry_sha256": registry_sha256,
+                "workspace_identity": list(codex_hardened.workspace_identity(cfg.cwd))}
+               if invocation.parent else {}),
             **({"runtime_contract": contract.identifier} if contract and contract.binary_sha256 else {}),
         },
     }
@@ -359,13 +365,15 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
         projection = _projection(snapshot, profile)
         _check_date(projection, now)
         with _storage(cfg) as (_, fd, seal):
-            latest = _shared_name(profile, invocation.account.mode)
+            latest = _shared_name(profile, invocation.account.mode, invocation.parent)
             ref = _read(fd, latest, 64).decode("ascii")
             data = _receipt(fd, seal, ref)
             method = data["binding"]["method"]
-            if method not in (codex_rules.LEGACY_METHOD, codex_rules.METHOD):
+            methods = (codex_hardened.METHOD,) if invocation.parent else (codex_rules.LEGACY_METHOD, codex_rules.METHOD)
+            if method not in methods:
                 raise ValueError("expected shared-edit attestation")
-            binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method)
+            binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,
+                                      registry_sha256=snapshot.content_hash)
             reason = _applicable(data, binding, now, _boot_clock())
         result = {"status": reason, "receipt": _public(data, ref), "strict_eligibility_evidence": False}
         if reason in ("attestation_account_changed", "attestation_invocation_changed",
@@ -373,12 +381,14 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
             old, new = data["binding"]["invocation"], binding["invocation"]
             buckets = {
                 "account_or_workspace_binding": ("credential_scope", "authentication"),
-                "workspace_scope": ("operator_workspace", "workspace"),
+                "workspace_scope": ("operator_workspace", "workspace", "workspace_identity"),
                 "credential_state": ("login_source",),
                 "executable_identity": ("executable",),
                 "cli_version": ("cli_version",),
                 "permission_scope": ("sandbox", "approval", "sandbox_policy"),
                 "invocation_configuration": ("arguments", "runtime_contract"),
+                "hardened_policy": ("hardened_policy",),
+                "registry_identity": ("registry_sha256",),
             }
             result["context_changes"] = (["registry_facts"] if reason == "attestation_registry_binding_changed" else
                                          [name for name, keys in buckets.items()
@@ -395,8 +405,7 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
 
 
 async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None,
-                        qualify_runtime=None):
-    from .codex_account import resolve
+                        qualify_runtime=None, hardened=False):
 
     if confirm is not True:
         raise live_routing.RoutingUnavailable("codex_model_call_confirmation_required")
@@ -423,11 +432,13 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
         if not codex_rules.quote(snapshot, cfg, profile).usd:
             raise live_routing.RoutingUnavailable("codex_api_equivalent_rate_unknown")
     codex.require_scope(capability, authentication, "shared-edit")
-    invocation = codex_rules.Invocation(capability, resolve(cfg, capability, authentication))
+    invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened)
     with _storage(cfg, create=True) as (directory, fd, seal):
-        binding = _shared_binding(cfg, profile, invocation, projection, seal)
+        method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
+        binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,
+                                  registry_sha256=snapshot.content_hash)
         request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics)
-        return _publish(directory, fd, seal, _shared_name(profile, authentication), binding,
+        return _publish(directory, fd, seal, _shared_name(profile, authentication, invocation.parent), binding,
                         snapshot, estimate, started, request)
 
 

@@ -17,6 +17,12 @@ from tempfile import TemporaryDirectory
 BWRAP = Path("/usr/bin/bwrap")
 SECCOMP = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
 DEVELOPMENT_TOOLS = ("/usr/bin/cat", "/usr/bin/printf", "/usr/bin/git", "/usr/bin/python3")
+DEVELOPMENT_ENV = {
+    "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/tmp/orch-pycache",
+    "PYTEST_ADDOPTS": "-o cache_dir=/tmp/orch-pytest-cache", "TMPDIR": "/tmp",
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
+}
+
 
 
 class IsolationUnavailable(RuntimeError):
@@ -89,6 +95,15 @@ def _development_mounts(mounts: tuple[str, ...]) -> tuple[str, ...]:
                 raise IsolationUnavailable("isolation_development_tool_target_unsupported")
             extra.add(str(target))
     return tuple(sorted(extra))
+
+
+def _system_mounts(*, development_tools):
+    python = Path("/usr/bin/python3").resolve(strict=True)
+    mounts = ("/usr/bin", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", f"/usr/lib/{python.name}")
+    for path in (BWRAP, SECCOMP, python, *(Path(root) for root in mounts)):
+        _system_path(path)
+    _no_submounts(mounts)
+    return mounts + (_development_mounts(mounts) if development_tools else ())
 
 
 def workspace_manifest(workspace: Path) -> dict[str, tuple[int, str | None]]:
@@ -183,13 +198,7 @@ class OfflineIsolation:
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise IsolationUnavailable("isolation_requires_unprivileged_linux_x86_64")
         try:
-            python = Path("/usr/bin/python3").resolve(strict=True)
-            mounts = ("/usr/bin", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", f"/usr/lib/{python.name}")
-            for path in (BWRAP, SECCOMP, python, *(Path(root) for root in mounts)):
-                _system_path(path)
-            _no_submounts(mounts)
-            if development_tools:
-                mounts += _development_mounts(mounts)
+            mounts = _system_mounts(development_tools=development_tools)
             _check_binary_formats()
             info = Path("/tmp").lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
@@ -235,12 +244,7 @@ class OfflineIsolation:
             "--ro-bind" if read_only else "--bind", str(self.workspace), "/work", "--chdir", "/work",
         ))
         if self._development_tools:
-            settings = {
-                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/tmp/orch-pycache",
-                "PYTEST_ADDOPTS": "-o cache_dir=/tmp/orch-pytest-cache", "TMPDIR": "/tmp",
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
-            }
-            for key, value in settings.items():
+            for key, value in DEVELOPMENT_ENV.items():
                 args.extend(("--setenv", key, value))
         with _offline_filter() as fd:
             yield [*args, "--seccomp", str(fd), "--", *command], (fd,)

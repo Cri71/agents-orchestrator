@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import codex_capability as codex
+from . import codex_hardened
 from .admission import CostEvidence, estimate_token_cost
 from .agents import CodexBackend, run_agent, usage_limit_error
 from .codex_account import LOGIN, Account
@@ -43,6 +44,18 @@ CONFIGURATION_REASONS = {
 class Invocation:
     capability: codex.Capability
     account: Account
+    parent: codex_hardened.ClosedParent | None = None
+
+    @classmethod
+    def resolve(cls, cfg, capability, authentication, *, hardened=False):
+        from .codex_account import resolve
+
+        if cfg.codex_execution is None and not hardened:
+            return cls(capability, resolve(cfg, capability, authentication))
+        if authentication != "subscription":
+            raise RoutingUnavailable("codex_hardened_subscription_required")
+        parent = codex_hardened.qualify(capability)
+        return cls(capability, resolve(cfg, capability, authentication, parent=parent), parent)
 
     @property
     def version(self):
@@ -90,9 +103,9 @@ def _denied_paths(root, account):
     return (root, Path("/proc"), *((account.source,) if account.source else ()))
 
 
-def _filesystem(root, account, executable):
+def _filesystem(root, account, executable, *, read_only=False):
     # Codex starts its native sandbox helper from this same binary.
-    entries = {":minimal": "read", ":workspace_roots": "write", str(executable): "read"}
+    entries = {":minimal": "read", ":workspace_roots": "read" if read_only else "write", str(executable): "read"}
     entries.update((str(path), "deny") for path in _denied_paths(root, account))
     return "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}"
                           for path, access in entries.items()) + "}"
@@ -107,6 +120,7 @@ class Backend(CodexBackend):
         self.root = root
         self.cwd = cwd
         self.before_launch = before_launch
+        self.workspace_read_only = False
         self.environment = invocation.account.environment(root)
         self.phase = 0
         self.bad_stream = False
@@ -123,22 +137,29 @@ class Backend(CodexBackend):
         self.auth_failed = False
 
     def command(self, prompt, profile, read_only=False):
-        if read_only:
+        if read_only and self.invocation.parent is None:
             raise InvocationContextChanged(("permission_scope",))
         self.invocation.require_current(self.cfg)
         project_check(self.cwd)
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
-        filesystem = _filesystem(self.root, account, self.invocation.capability.path)
+        self.workspace_read_only = read_only
+        filesystem = _filesystem(self.root, account, self.invocation.capability.path, read_only=read_only)
         argv = [str(self.invocation.capability.path), *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
-        command = account.launch(self.root, argv)
+        command = argv if self.invocation.parent else account.launch(self.root, argv)
         if self.before_launch is not None:
             self.before_launch()
             self.invocation.require_current(self.cfg)
             project_check(self.cwd)
         return command
+
+    def launcher(self, command, cwd, *, read_only):
+        if self.invocation.parent:
+            return self.invocation.parent.command(command, cwd, self.root, self.invocation.account,
+                                                  read_only=read_only)
+        return super().launcher(command, cwd, read_only=read_only)
 
     def _reject(self, category, result):
         self.bad_stream = True
@@ -241,7 +262,8 @@ class Backend(CodexBackend):
         configured, digest = codex._configuration(self.cwd, result.session_id, self.invocation.version,
                                                   profile, home=self.root / "codex",
                                                   deny_paths=_denied_paths(self.root, self.invocation.account),
-                                                  sandbox_executable=self.invocation.capability.path, checks=checks)
+                                                  sandbox_executable=self.invocation.capability.path, checks=checks,
+                                                  workspace_read_only=self.workspace_read_only)
         return configured, digest
 
 
@@ -268,7 +290,7 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
     with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory, ExitStack() as stack:
         root = Path(directory)
         cwd = root / "project"
-        cwd.mkdir()
+        cwd.mkdir(mode=0o700)
         home = root / "runtime"
         home.mkdir(mode=0o700)
         workspace = stack.enter_context(_state_dir(cwd))

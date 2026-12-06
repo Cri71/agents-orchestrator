@@ -145,14 +145,14 @@ def _probe(path: Path, root: Path, *args) -> str:
     return _probe_output([str(path), *args], root).decode("utf-8")
 
 
-def rpc_account(argv, root, requests):
-    return _probe_output(argv, root, requests=requests)
+def rpc_account(argv, root, requests, *, pass_fds=()):
+    return _probe_output(argv, root, requests=requests, pass_fds=pass_fds)
 
 
-def _probe_output(argv, root, *, requests=None):
+def _probe_output(argv, root, *, requests=None, pass_fds=()):
     with subprocess.Popen(argv, cwd=root, env=_environment(root),
                           stdin=subprocess.PIPE if requests else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds) as proc:
         try:
             timeout = 10 if requests else PROBE_TIMEOUT
             deadline = time.monotonic() + timeout
@@ -404,7 +404,8 @@ class VerificationBackend(CodexBackend):
 
 def _configuration(root: Path, session: str, version: str, profile, *,
                    home: Path | None = None, deny_paths: tuple[Path, ...] = (),
-                   sandbox_executable: Path | None = None, checks: dict | None = None) -> tuple[dict, str]:
+                   sandbox_executable: Path | None = None, checks: dict | None = None,
+                   workspace_read_only: bool = False) -> tuple[dict, str]:
     home = root / "codex" if home is None else home
     paths = list(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"))
     if len(paths) != 1:
@@ -464,7 +465,8 @@ def _configuration(root: Path, session: str, version: str, profile, *,
                 reads_limited = False
         sandbox_ok = (permission.get("type") == "managed" and permission.get("network") == "restricted"
                       and filesystem.get("type") == "restricted" and reads_limited
-                      and writes and all(_workspace_write(path, root) for path in writes)
+                      and (not writes if workspace_read_only else
+                           writes and all(_workspace_write(path, root) for path in writes))
                       and all(str(path) in denies for path in deny_paths))
     matched = {
         "root_session_valid": (record.get("id") == session and record.get("session_id") == session

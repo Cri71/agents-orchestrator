@@ -53,6 +53,8 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--adaptive-fallback", choices=("abstain", "rules"), default="abstain",
                    help="explicit advice fallback after hard admission (default: abstain)")
     p.add_argument("--codex-auth", choices=("subscription", "api-key"))
+    p.add_argument("--codex-execution", choices=("hardened",),
+                   help="require the separately qualified hardened subscription launcher")
     p.add_argument("--allow-codex-request", action="append", default=[], metavar="CODEX:MODEL:EFFORT",
                    help="approve this exact Rules profile with unknown provider-served identity")
     p.add_argument("--codex-input-tokens", default=100_000, type=int, help="per-attempt API-equivalent input estimate")
@@ -339,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
     verify_access.add_argument("--auth", choices=("api-key", "subscription"), help="required for Codex verification")
+    verify_access.add_argument("--codex-execution", choices=("hardened",))
     verify_access.add_argument("--qualify-runtime", metavar="CONTRACT",
                                help="confirm the exact reviewed runtime contract for a newer shared-edit verifier")
     verify_access.add_argument("--scope", choices=("disposable-read-only", "shared-edit"),
@@ -856,7 +859,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             reviewer=planner[0],  # an explicit --planner also reviews; None lets the mode pick
             router=args.router,
             codex_request_profiles=tuple(p for spec in args.allow_codex_request for p in parse_spec(spec)),
-            codex_auth=args.codex_auth,
+            codex_auth=args.codex_auth, codex_execution=args.codex_execution,
             codex_input_tokens=args.codex_input_tokens,
             codex_output_tokens=args.codex_output_tokens,
             registry_path=args.registry,
@@ -985,6 +988,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 raise ValueError("--agent must specify one exact profile")
             profile, = profiles
             scope = args.scope or ("shared-edit" if args.auth == "subscription" else "disposable-read-only")
+            if args.codex_execution and (profile.backend != "codex" or scope != "shared-edit"
+                                         or args.auth != "subscription"):
+                raise ValueError("hardened verification requires Codex shared-edit subscription")
             if args.qualify_runtime is not None and (profile.backend != "codex" or scope != "shared-edit"):
                 raise ValueError("--qualify-runtime requires Codex shared-edit verification")
             if profile.backend == "codex":
@@ -1009,6 +1015,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 if diagnostics is not None:
                     verifier = attestations.verify_shared
                     options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime)
+                    if args.codex_execution:
+                        options["hardened"] = True
                 outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd, **options))
             else:
                 if args.auth or args.scope:
