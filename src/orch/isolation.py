@@ -62,9 +62,13 @@ def _offline_filter():
         library.seccomp_release(context)
 
 
-def _no_submounts(mounts):
+def _no_submounts(mounts, *, include_roots=False):
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         point = line.split()[4]
+        for encoded, character in ((r"\040", " "), (r"\011", "\t"), (r"\012", "\n"), (r"\134", "\\")):
+            point = point.replace(encoded, character)
+        if include_roots and point in mounts:
+            raise IsolationUnavailable("isolation_workspace_has_mount")
         if any(point.startswith(root + "/") for root in mounts):
             raise IsolationUnavailable("isolation_system_mount_has_submount")
 
@@ -93,6 +97,7 @@ def workspace_manifest(workspace: Path) -> dict[str, tuple[int, str | None]]:
     entries = {}
     remaining = 32 * 1024 * 1024
     try:
+        entries["."] = workspace.lstat().st_mode, None
         for directory, subdirs, names, fd in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
             for name in (*subdirs, *names):
                 if len(entries) >= 4096:
@@ -148,7 +153,7 @@ def _check_workspace(workspace: Path) -> None:
         info = workspace.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise IsolationUnavailable("isolation_workspace_untrusted")
-        _no_submounts((str(workspace),))
+        _no_submounts((str(workspace),), include_roots=True)
         for _, directories, files, descriptor in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
             for name in (*directories, *files):
                 entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
