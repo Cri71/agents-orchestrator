@@ -381,3 +381,70 @@ def test_subscription_credential_mount_preserves_native_sandbox_devices(isolate,
         subprocess.run(launcher, env=account.environment(home), cwd=home, check=True, timeout=5)
         assert source.read_text() == "synthetic canary"
         assert target.stat().st_size == 0
+
+
+def test_offline_development_probe_executes_role_tools(isolate):
+    from orch.execution_preflight import check
+
+    stack, _ = isolate("pass")
+    with stack:
+        report = check()
+    assert report == {
+        "profile": "offline-development-v1", "offline_boundary": "passed", "worker": "python_edit",
+        "reviewer": "git_status_diff_and_python_read_only", "incidental_workspace_writes": 0,
+        "hardened_subscription": "unqualified",
+    }
+
+
+def test_workspace_manifest_keeps_ignored_files_and_symlink_identity(tmp_path):
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    tracked = workspace / "clamp.py"
+    tracked.write_text("value = 1\n")
+    (workspace / ".gitignore").write_text("__pycache__/\n")
+    outside = tmp_path / "protected"
+    outside.write_text("independent criterion")
+    alias = workspace / "alias"
+    alias.symlink_to(outside)
+    before = workspace_manifest(workspace)
+    assert before["alias"][1] != before["clamp.py"][1]
+    outside.write_text("different criterion")
+    assert workspace_manifest(workspace) == before
+    tracked.write_text("value = 2\n")
+    cache = workspace / "__pycache__"
+    cache.mkdir()
+    (cache / "clamp.cpython-314.pyc").write_bytes(b"generated")
+    after = workspace_manifest(workspace)
+    assert {p for p in after if after.get(p) != before.get(p)} == {
+        "clamp.py", "__pycache__", "__pycache__/clamp.cpython-314.pyc"}
+    os.link(outside, workspace / "protected-alias")
+    with pytest.raises(IsolationUnavailable, match="isolation_workspace_hardlink"):
+        workspace_manifest(workspace)
+
+
+def test_workspace_manifest_rejects_special_files(tmp_path):
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    os.mkfifo(workspace / "pipe")
+    with pytest.raises(IsolationUnavailable, match="isolation_workspace_special_file"):
+        workspace_manifest(workspace)
+
+
+async def test_isolated_subprocess_drains_oversized_stderr(isolate, monkeypatch):
+    from orch import agents
+
+    monkeypatch.setattr(agents, "STREAM_LIMIT", 4096)
+    stack, boundary = isolate("""
+import sys
+sys.stderr.write('x' * 524288 + '\\n')
+sys.stderr.flush()
+print('{"type":"result","result":"done","total_cost_usd":0.25}')
+""")
+    with stack:
+        result = await run_agent(FixtureBackend(Config()), AgentProfile("claude", "fixture", "high"),
+                                 "disposable", boundary.workspace, 5, 2, isolation=boundary)
+    assert result.ok and result.exit_code == 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import platform
 import stat
@@ -15,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 BWRAP = Path("/usr/bin/bwrap")
 SECCOMP = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
+DEVELOPMENT_TOOLS = ("/usr/bin/cat", "/usr/bin/printf", "/usr/bin/git", "/usr/bin/python3")
 
 
 class IsolationUnavailable(RuntimeError):
@@ -67,6 +69,60 @@ def _no_submounts(mounts):
             raise IsolationUnavailable("isolation_system_mount_has_submount")
 
 
+def _development_mounts(mounts: tuple[str, ...]) -> tuple[str, ...]:
+    """Bind exact targets for reviewed tools whose symlinks leave the system mounts."""
+    extra = set()
+    for name in DEVELOPMENT_TOOLS:
+        path = Path(name)
+        _system_path(path.parent)
+        target = path.resolve(strict=True)
+        _system_path(target)
+        info = target.stat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+            raise IsolationUnavailable("isolation_development_tool_unavailable")
+        if not any(target.is_relative_to(root) for root in mounts):
+            if not target.is_relative_to("/usr/lib"):
+                raise IsolationUnavailable("isolation_development_tool_target_unsupported")
+            extra.add(str(target))
+    return tuple(sorted(extra))
+
+
+def workspace_manifest(workspace: Path) -> dict[str, tuple[int, str | None]]:
+    """Fingerprint a quiesced private workspace, including ignored files and directory modes."""
+    _check_workspace(workspace)
+    entries = {}
+    remaining = 32 * 1024 * 1024
+    try:
+        for directory, subdirs, names, fd in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
+            for name in (*subdirs, *names):
+                if len(entries) >= 4096:
+                    raise IsolationUnavailable("isolation_manifest_limit")
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                mode = info.st_mode
+                path = str((Path(directory) / name).relative_to(workspace))
+                digest = None
+                if stat.S_ISLNK(mode):
+                    digest = hashlib.sha256(os.fsencode(os.readlink(name, dir_fd=fd))).hexdigest()
+                elif not stat.S_ISDIR(mode):
+                    if not stat.S_ISREG(mode) or info.st_nlink != 1 or info.st_size > remaining:
+                        raise IsolationUnavailable("isolation_manifest_file_untrusted_or_oversized")
+                    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as file:
+                        opened = os.fstat(file.fileno())
+                        if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
+                            raise IsolationUnavailable("isolation_manifest_file_changed")
+                        content = file.read(info.st_size + 1)
+                        final = os.fstat(file.fileno())
+                        if (len(content) != info.st_size or final.st_ctime_ns != info.st_ctime_ns
+                                or final.st_mtime_ns != info.st_mtime_ns):
+                            raise IsolationUnavailable("isolation_manifest_file_changed")
+                    remaining -= len(content)
+                    digest = hashlib.sha256(content).hexdigest()
+                entries[path] = mode, digest
+    except OSError as exc:
+        raise IsolationUnavailable("isolation_manifest_unreadable") from exc
+    return entries
+
+
 def _check_binary_formats():
     # A fixed binfmt interpreter can remain executable even when its path
     # is absent from the sandbox's mount namespace.
@@ -110,14 +166,15 @@ def _check_workspace(workspace: Path) -> None:
 class OfflineIsolation:
     """Bind only a recorder-created working directory and trusted fixture bytes."""
 
-    def __init__(self, workspace: Path, program: Path, mounts: tuple[str, ...]):
+    def __init__(self, workspace: Path, program: Path, mounts: tuple[str, ...], *, development_tools=False):
         self.workspace = workspace
         self._program = program
         self._mounts = mounts
+        self._development_tools = development_tools
 
     @classmethod
     @contextmanager
-    def create(cls, fixture: bytes):
+    def create(cls, fixture: bytes, *, development_tools=False):
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise IsolationUnavailable("isolation_requires_unprivileged_linux_x86_64")
         try:
@@ -126,6 +183,8 @@ class OfflineIsolation:
             for path in (BWRAP, SECCOMP, python, *(Path(root) for root in mounts)):
                 _system_path(path)
             _no_submounts(mounts)
+            if development_tools:
+                mounts += _development_mounts(mounts)
             _check_binary_formats()
             info = Path("/tmp").lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
@@ -137,7 +196,7 @@ class OfflineIsolation:
             workspace.mkdir(mode=0o700)
             program = Path(root) / "fixture.py"
             program.write_bytes(fixture)
-            isolation = cls(workspace, program, mounts)
+            isolation = cls(workspace, program, mounts, development_tools=development_tools)
             isolation._probe()
             yield isolation
 
@@ -170,5 +229,13 @@ class OfflineIsolation:
             "--ro-bind", str(self._program), "/fixture.py",
             "--ro-bind" if read_only else "--bind", str(self.workspace), "/work", "--chdir", "/work",
         ))
+        if self._development_tools:
+            settings = {
+                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/tmp/orch-pycache",
+                "PYTEST_ADDOPTS": "-o cache_dir=/tmp/orch-pytest-cache", "TMPDIR": "/tmp",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
+            }
+            for key, value in settings.items():
+                args.extend(("--setenv", key, value))
         with _offline_filter() as fd:
             yield [*args, "--seccomp", str(fd), "--", *command], (fd,)

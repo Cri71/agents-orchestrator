@@ -318,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
     routing_show = routing_commands.add_parser("show")
+    routing_commands.add_parser("isolation-check", help="run disposable, call-free offline role probes")
     from .exploration_cli import options as exploration_options
 
     exploration_options(routing_commands.add_parser("exploration", help="inspect offline and Shadow exploration proposals"))
@@ -962,6 +963,17 @@ def cmd_routing(args: argparse.Namespace) -> int:
         return cmd_adaptive_analysis(args)
     if args.routing_cmd == "capabilities":
         return _cmd_codex_capabilities(args)
+    if args.routing_cmd == "isolation-check":
+        from .execution_preflight import check
+        from .isolation import IsolationUnavailable
+
+        try:
+            print(json.dumps(check(), sort_keys=True))
+        except IsolationUnavailable as exc:
+            print(json.dumps({"offline_boundary": "failed", "reason": str(exc),
+                              "hardened_subscription": "unqualified"}, sort_keys=True))
+            return 2
+        return 0
     if args.routing_cmd == "verify":
         from . import codex_rules, registry
         from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, verify
