@@ -381,3 +381,204 @@ def test_subscription_credential_mount_preserves_native_sandbox_devices(isolate,
         subprocess.run(launcher, env=account.environment(home), cwd=home, check=True, timeout=5)
         assert source.read_text() == "synthetic canary"
         assert target.stat().st_size == 0
+
+
+def test_offline_development_probe_executes_role_tools(isolate):
+    from orch.execution_preflight import check
+
+    stack, _ = isolate("pass")
+    with stack:
+        report = check()
+    assert report == {
+        "profile": "offline-development-v1", "offline_boundary": "passed", "worker": "python_edit",
+        "reviewer": "git_status_diff_and_python_read_only", "incidental_workspace_writes": 0,
+        "hardened_subscription": "unqualified",
+    }
+
+
+def test_workspace_manifest_keeps_ignored_files_and_symlink_identity(tmp_path):
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    tracked = workspace / "clamp.py"
+    tracked.write_text("value = 1\n")
+    (workspace / ".gitignore").write_text("__pycache__/\n")
+    outside = tmp_path / "protected"
+    outside.write_text("independent criterion")
+    alias = workspace / "alias"
+    alias.symlink_to(outside)
+    before = workspace_manifest(workspace)
+    assert before["alias"][1] != before["clamp.py"][1]
+    outside.write_text("different criterion")
+    assert workspace_manifest(workspace) == before
+    tracked.write_text("value = 2\n")
+    cache = workspace / "__pycache__"
+    cache.mkdir()
+    (cache / "clamp.cpython-314.pyc").write_bytes(b"generated")
+    after = workspace_manifest(workspace)
+    assert {p for p in after if after.get(p) != before.get(p)} == {
+        "clamp.py", "__pycache__", "__pycache__/clamp.cpython-314.pyc"}
+    os.link(outside, workspace / "protected-alias")
+    with pytest.raises(IsolationUnavailable, match="isolation_workspace_hardlink"):
+        workspace_manifest(workspace)
+
+
+def test_workspace_manifest_rejects_special_files(tmp_path):
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    os.mkfifo(workspace / "pipe")
+    with pytest.raises(IsolationUnavailable, match="isolation_workspace_special_file"):
+        workspace_manifest(workspace)
+
+
+async def test_isolated_subprocess_drains_oversized_stderr(isolate, monkeypatch):
+    from orch import agents
+
+    monkeypatch.setattr(agents, "STREAM_LIMIT", 4096)
+    stack, boundary = isolate("""
+import sys
+sys.stderr.write('x' * 524288 + '\\n')
+sys.stderr.flush()
+print('{"type":"result","result":"done","total_cost_usd":0.25}')
+""")
+    with stack:
+        result = await run_agent(FixtureBackend(Config()), AgentProfile("claude", "fixture", "high"),
+                                 "disposable", boundary.workspace, 5, 2, isolation=boundary)
+    assert result.ok and result.exit_code == 0
+
+
+def test_workspace_root_mount_is_rejected(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "mounted workspace"
+    workspace.mkdir(mode=0o700)
+    read_text = Path.read_text
+
+    def mountinfo(path, *args, **kwargs):
+        if path == Path("/proc/self/mountinfo"):
+            point = str(workspace).replace(" ", r"\040")
+            return f"1 0 0:1 / {point} rw - tmpfs tmpfs rw\n"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", mountinfo)
+    with pytest.raises(IsolationUnavailable, match="isolation_workspace_has_mount"):
+        workspace_manifest(workspace)
+
+
+def test_workspace_manifest_tracks_root_mode(tmp_path):
+    from orch.isolation import workspace_manifest
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    baseline = workspace_manifest(workspace)
+    workspace.chmod(0o500)
+    assert workspace_manifest(workspace) != baseline
+
+
+def test_development_namespace_and_inherited_descriptor_canaries(isolate, tmp_path, monkeypatch):
+    import subprocess
+
+    stack, _ = isolate("pass")
+    private = tmp_path / "credential-canary"
+    private.write_bytes(b"protected")
+    monkeypatch.setenv("CANDIDATE_TEST_CREDENTIAL", "fixture")
+    with stack, private.open("rb") as credential, OfflineIsolation.create(b"", development_tools=True) as sandbox:
+        fd = credential.fileno()
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(private))
+        os.set_inheritable(fd, True)
+        host_namespaces = [os.readlink(f"/proc/self/ns/{name}") for name in ("mnt", "pid", "net")]
+        script = """
+import os
+import sys
+from pathlib import Path
+descriptor, credential, *host = sys.argv[1:]
+assert all(os.readlink(f'/proc/self/ns/{name}') != expected
+           for name, expected in zip(('mnt', 'pid', 'net'), host))
+assert not Path(f'/proc/self/fd/{descriptor}').exists()
+assert not Path(credential).exists()
+assert 'CANDIDATE_TEST_CREDENTIAL' not in os.environ
+assert os.environ['GIT_CONFIG_GLOBAL'] == '/dev/null'
+Path('/tmp/development-canary').write_text('private')
+"""
+        args = ("/usr/bin/python3", "-c", script, str(fd), str(private), *host_namespaces)
+        with sandbox.command(args, sandbox.workspace) as (argv, fds):
+            subprocess.run(argv, pass_fds=fds, timeout=5, check=True)
+        with sandbox.command(("/bin/sh", "-c", "test ! -e /tmp/development-canary"),
+                             sandbox.workspace, read_only=True) as (argv, fds):
+            subprocess.run(argv, pass_fds=fds, timeout=5, check=True)
+    assert private.read_bytes() == b"protected"
+
+
+def test_isolation_cleans_private_directory_on_partial_initialisation(monkeypatch, tmp_path):
+    from tempfile import TemporaryDirectory
+
+    from orch import isolation
+
+    monkeypatch.setattr(isolation, "TemporaryDirectory",
+                        lambda **kwargs: TemporaryDirectory(dir=tmp_path, prefix=kwargs["prefix"]))
+    roots = []
+
+    def fail_probe(instance):
+        roots.append(instance.workspace.parent)
+        assert instance.workspace.is_dir()
+        raise IsolationUnavailable("isolation_probe_failed")
+
+    monkeypatch.setattr(OfflineIsolation, "_probe", fail_probe)
+    with pytest.raises(IsolationUnavailable, match="isolation_probe_failed"), OfflineIsolation.create(b""):
+        pytest.fail("partially initialised launcher was yielded")
+    assert roots and not roots[0].exists()
+
+
+@pytest.mark.parametrize("stop", ["exit", "signal", "timeout", "stall", "cancel"])
+async def test_isolated_noisy_process_lifecycle(isolate, monkeypatch, stop):
+    from orch import agents
+
+    monkeypatch.setattr(agents, "STREAM_LIMIT", 4096)
+    script = """
+import os
+import signal
+import sys
+import time
+stop = sys.argv[1]
+os.write(2, b'x' * 131072)
+print('{"type":"assistant","message":{}}', flush=True)
+if stop == 'exit':
+    os.write(2, b'\\npartial-tail')
+    sys.exit(1)
+if stop == 'signal':
+    os.kill(os.getpid(), signal.SIGKILL)
+    time.sleep(10)
+while True:
+    os.write(2, b'y' * 4096)
+    if stop == 'timeout':
+        print('{"type":"assistant","message":{}}', flush=True)
+"""
+    stack, boundary = isolate(script)
+    ready = asyncio.Event()
+    with stack:
+        task = asyncio.create_task(run_agent(
+            FixtureBackend(Config()), AgentProfile("claude", "fixture", "high"), stop,
+            boundary.workspace, .5 if stop == "timeout" else 5, .5 if stop == "stall" else 2,
+            isolation=boundary, on_event=lambda _: ready.set(),
+        ))
+        try:
+            await asyncio.wait_for(ready.wait(), 4)
+            if stop == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 4)
+            else:
+                result = await asyncio.wait_for(task, 4)
+                assert result.status == {"exit": "failed", "signal": "failed",
+                                         "timeout": "timeout", "stall": "stalled"}[stop]
+                if stop == "exit":
+                    assert result.error == "partial-tail"
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

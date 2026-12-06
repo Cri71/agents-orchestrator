@@ -360,6 +360,14 @@ async def run_agent(
 
     async def drain_stderr() -> None:
         assert proc.stderr
+        if bounded_cleanup:
+            # A line iterator stops on an oversized line, leaving the child
+            # blocked on stderr. Drain the pipe while retaining a bounded tail.
+            tail = b""
+            while chunk := await proc.stderr.read(4096):
+                tail = (tail + chunk)[-4096:]
+            stderr_tail.extend(tail.decode(errors="replace").rstrip().splitlines())
+            return
         async for raw in proc.stderr:
             stderr_tail.append(raw.decode(errors="replace").rstrip())
 
