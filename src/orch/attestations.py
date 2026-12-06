@@ -90,6 +90,17 @@ def _check_date(projection: dict, now: float) -> None:
             raise live_routing.RoutingUnavailable("codex_model_unavailable")
 
 
+def profile_preflight(cfg, snapshot, profile, now):
+    """Describe Registry qualification and the existing quote independently of receipts."""
+    try:
+        _check_date(_projection(snapshot, profile), now)
+    except live_routing.RoutingUnavailable as exc:
+        return {"registry_status": str(exc), "planning_quote_usd": None}
+    quote = codex_rules.quote(snapshot, cfg, profile)
+    return {"registry_status": "codex_requested_profile_listed", "planning_quote_usd": quote.usd,
+            "planning_quote_source": quote.source}
+
+
 def _binding(cfg, profile, capability, projection, seal, credential) -> dict:
     return {
         "version": BINDING_VERSION, "method": codex.METHOD, "profile": profile.spec,
@@ -178,6 +189,7 @@ def _public(data: dict, ref: str) -> dict:
                   else "disposable_read_only"), "verified_request": data["verified_request"],
         "arguments": data["binding"]["invocation"]["arguments"],
         "verification_estimate_usd": data["verification_estimate_usd"], "budget_evidence": None,
+        **({"runtime_contract": value} if (value := data["binding"]["invocation"].get("runtime_contract")) else {}),
     }
 
 
@@ -234,6 +246,7 @@ def compatibility(cfg, snapshot, profile, capability, *, now=None, workspace="di
         if capability.reason != "supported" or not codex.current(cfg, capability):
             return {"status": capability.reason if capability.reason != "supported"
                     else "codex_invocation_context_changed"}
+        codex.require_scope(capability, "api-key", "disposable-read-only")
         credential = codex.configured_key()
         if not credential:
             return {"status": "codex_api_key_required"}
@@ -286,6 +299,7 @@ async def verify(cfg, snapshot, profile, estimate: float, *, confirm: bool, auth
     capability = codex.inspect(cfg)
     if capability.reason != "supported":
         raise live_routing.RoutingUnavailable(capability.reason)
+    codex.require_scope(capability, "api-key", "disposable-read-only")
     with _storage(cfg, create=True) as (directory, fd, seal):
         binding = _binding(cfg, profile, capability, projection, seal, credential)
         request = await codex.witness(cfg, capability, profile, credential)
@@ -319,6 +333,7 @@ def _shared_name(profile, mode):
 def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_rules.METHOD):
     account = invocation.account
     capability = invocation.capability
+    contract = capability.contract
     return {
         "version": 2, "method": method, "profile": profile.spec,
         "registry_facts": projection,
@@ -330,8 +345,9 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
             "operator_workspace": _digest(str(cfg.cwd.resolve(strict=True))),
             "login_source": _digest(str(account.source)),
             "sandbox": "workspace-only", "workspace": "shared", "approval": "never",
-            "arguments": codex_rules.arguments(cfg, profile, account.mode),
+            "arguments": codex_rules.arguments(cfg, profile, account.mode, contract),
             "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
+            **({"runtime_contract": contract.identifier} if contract and contract.binary_sha256 else {}),
         },
     }
 
@@ -362,11 +378,11 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
                 "executable_identity": ("executable",),
                 "cli_version": ("cli_version",),
                 "permission_scope": ("sandbox", "approval", "sandbox_policy"),
-                "invocation_configuration": ("arguments",),
+                "invocation_configuration": ("arguments", "runtime_contract"),
             }
             result["context_changes"] = (["registry_facts"] if reason == "attestation_registry_binding_changed" else
                                          [name for name, keys in buckets.items()
-                                          if any(old[k] != new[k] for k in keys)])
+                                          if any(old.get(k) != new.get(k) for k in keys)])
         return result
     except live_routing.InvocationContextChanged as exc:
         return {"status": str(exc), "context_changes": list(exc.changes)}
@@ -378,7 +394,8 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
         return {"status": "attestation_unverifiable"}
 
 
-async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None):
+async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None,
+                        qualify_runtime=None):
     from .codex_account import resolve
 
     if confirm is not True:
@@ -394,8 +411,18 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
     capability = codex.inspect(cfg)
     if diagnostics is not None:
         diagnostics["cli_version"] = capability.version
+        diagnostics["runtime_contract"] = capability.contract.identifier if capability.contract else None
     if capability.reason != "supported":
         raise live_routing.RoutingUnavailable(capability.reason)
+    contract = capability.contract
+    if (contract.binary_sha256 or qualify_runtime is not None) and qualify_runtime != contract.identifier:
+        raise live_routing.RoutingUnavailable("codex_runtime_qualification_confirmation_required")
+    if contract.binary_sha256:
+        if estimate is None:
+            raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
+        if not codex_rules.quote(snapshot, cfg, profile).usd:
+            raise live_routing.RoutingUnavailable("codex_api_equivalent_rate_unknown")
+    codex.require_scope(capability, authentication, "shared-edit")
     invocation = codex_rules.Invocation(capability, resolve(cfg, capability, authentication))
     with _storage(cfg, create=True) as (directory, fd, seal):
         binding = _shared_binding(cfg, profile, invocation, projection, seal)

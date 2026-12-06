@@ -125,6 +125,8 @@ def _account_scope(data: dict) -> str:
 def resolve(cfg, capability: codex.Capability, mode: str) -> Account:
     if changes := codex.context_changes(cfg, capability):
         raise InvocationContextChanged(changes)
+    if mode in ("api-key", "subscription"):
+        codex.require_scope(capability, mode, "shared-edit")
     if mode == "api-key":
         if key := codex.configured_key():
             return Account(mode, key, key)

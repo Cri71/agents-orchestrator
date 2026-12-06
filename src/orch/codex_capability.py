@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import secrets
 import selectors
@@ -47,6 +48,30 @@ VERIFICATION_ANCESTOR_CONFIG = tuple(Path(root) / name for root in ("/", "/tmp")
 
 
 @dataclass(frozen=True)
+class RuntimeContract:
+    identifier: str
+    authentication: tuple[str, ...]
+    scopes: tuple[str, ...]
+    binary_sha256: str | None = None
+    shared_overrides: tuple[str, ...] = ()
+    shared_item_types: tuple[str, ...] = ()
+    machine: str | None = None
+
+
+# A newer runtime must pass the local configuration probe and obtain a fresh
+# scoped receipt. A version advertisement alone grants neither.
+CONTRACTS = {
+    AUDITED_VERSION: RuntimeContract("codex-0.172.0-v1", ("api-key", "subscription"),
+                                    ("disposable-read-only", "shared-edit")),
+    "0.174.0": RuntimeContract("codex-0.174.0-linux-musl-v1", ("subscription",), ("shared-edit",),
+                               "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
+                               ("features.mcp_shared_repl_cwd=false",),
+                               ("agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call",
+                                "collab_tool_call", "web_search", "todo_list", "error"), machine="x86_64"),
+}
+
+
+@dataclass(frozen=True)
 class Capability:
     installed: bool
     path: Path | None = None
@@ -55,6 +80,10 @@ class Capability:
     flags: tuple[str, ...] = ()
     sandbox_modes: tuple[str, ...] = ()
     reason: str = "codex_executable_unavailable"
+    contract: RuntimeContract | None = None
+    protocol_status: str = "unverified"
+    configuration_blockers: tuple[str, ...] = ()
+    binary_sha256: str | None = None
 
     def public(self) -> dict:
         return {
@@ -67,6 +96,16 @@ class Capability:
             "verification_support": self.reason,
             "verification_configuration": "clean_home_and_workspace_with_explicit_overrides",
             "authentication": "api_key_configured" if configured_key() else "unknown",
+            "runtime_contract": self.contract.identifier if self.contract else None,
+            "version_recognised": self.contract is not None,
+            "protocol_status": self.protocol_status,
+            "contract_gate_passed": self.reason == "supported",
+            "supported_authentication": list(self.contract.authentication) if self.contract else [],
+            "supported_scopes": list(self.contract.scopes) if self.contract else [],
+            "configuration_blockers": list(self.configuration_blockers),
+            "binary_sha256": self.binary_sha256,
+            "qualification_stages": {"capability": "local_no_model", "subscription_binding": "account_read_no_refresh",
+                                     "requested_profile_verification": "separate_model_call_approval"},
         }
 
 
@@ -155,12 +194,53 @@ def _probe_output(argv, root, *, requests=None):
     return bytes(output)
 
 
-def _scope_problem(cfg) -> str | None:
+def _configuration_blockers() -> tuple[str, ...]:
+    return tuple(str(path) for path in (*SYSTEM_CONFIG, *VERIFICATION_ANCESTOR_CONFIG)
+                 if path.exists() or path.is_symlink())
+
+
+def _scope_problem(cfg, blockers=None) -> str | None:
     if sys.platform != "linux" or cfg.codex_args or cfg.allowed_tools or cfg.permissions != "edit":
         return "codex_configuration_unsupported"
-    if any(path.exists() or path.is_symlink() for path in (*SYSTEM_CONFIG, *VERIFICATION_ANCESTOR_CONFIG)):
+    if (_configuration_blockers() if blockers is None else blockers):
         return "codex_managed_configuration_unverified"
     return None
+
+
+def _local_configuration(path: Path, root: Path, contract: RuntimeContract) -> bool:
+    from .codex_account import REQUESTS
+    from .codex_rules import shared_options
+
+    (root / "codex").mkdir(mode=0o700)
+    filesystem = {":minimal": "read", ":workspace_roots": "write", "/proc": "deny"}
+    overrides = [arg for arg in shared_options("subscription", contract) if not arg.startswith("--")]
+    quoted = ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in filesystem.items())
+    request = {"id": 1, "method": "config/read", "params": {"includeLayers": False}}
+    result = _probe_output([str(path), "app-server", "--listen", "stdio://", *overrides,
+                            "-c", "permissions.orch.filesystem={" + quoted + "}"],
+                           root, requests=(*REQUESTS[:2], request))
+    cfg = mapping(result.get("config"))
+    origins = mapping(result.get("origins"))
+    permission = mapping(mapping(cfg.get("permissions")).get("orch"))
+    paths = mapping(permission.get("filesystem"))
+    expected = {"approval_policy": "never", "model_provider": "openai", "default_permissions": "orch",
+                "forced_login_method": "chatgpt", "cli_auth_credentials_store": "file",
+                "project_root_markers": [], "project_doc_max_bytes": 0, "web_search": "disabled"}
+    shell = mapping(cfg.get("shell_environment_policy"))
+    required_origins = ({"approval_policy", "default_permissions", "forced_login_method", "model_provider",
+                         "cli_auth_credentials_store", "features.multi_agent", "features.mcp_shared_repl_cwd",
+                         "shell_environment_policy.inherit", "web_search"}
+                        | {f"permissions.orch.filesystem.{name}" for name in filesystem})
+    return (required_origins <= origins.keys()
+            and all(mapping(source).get("name") == {"type": "sessionFlags"} for source in origins.values())
+            and all(cfg.get(k) == v for k, v in expected.items())
+            and cfg.get("sandbox_mode") is None
+            and shell.get("inherit") == "none"
+            and all(value is None for key, value in shell.items() if key != "inherit")
+            and all(mapping(cfg.get("features")).get(k) is False for k in ("multi_agent", "mcp_shared_repl_cwd"))
+            and set(mapping(cfg.get("permissions"))) == {"orch"}
+            and all(permission.get(k) is None for k in ("extends", "workspace_roots", "network", "credentials"))
+            and {k: v for k, v in paths.items() if k != "glob_scan_max_depth" or v is not None} == filesystem)
 
 
 def inspect(cfg) -> Capability:
@@ -181,12 +261,49 @@ def inspect(cfg) -> Capability:
                   if re.search(rf"(?m)^\s*(?:-[A-Za-z], )?{re.escape(flag)}(?:\s|$)", help_text))
     modes = tuple(mode for mode in MODES if re.search(rf"\b{re.escape(mode)}\b", help_text))
     observed_version = version[1] if version else None
-    reason = _scope_problem(cfg)
-    if reason is None and (not version or observed_version != AUDITED_VERSION):
+    blockers = _configuration_blockers()
+    reason = _scope_problem(cfg, blockers)
+    contract = CONTRACTS.get(observed_version)
+    protocol = "unverified"
+    digest = None
+    if reason is None and contract is None:
         reason = "codex_verification_version_unsupported"
-    if reason is None and (flags != EXEC_FLAGS or "read-only" not in modes):
+    if reason is None and contract.machine and platform.machine() != contract.machine:
+        reason = "codex_runtime_platform_unsupported"
+    if reason is None and (flags != EXEC_FLAGS or "read-only" not in modes
+                           or contract.binary_sha256 and "workspace-write" not in modes):
         reason = "codex_invocation_arguments_unverified"
-    return Capability(True, path, identity, observed_version, flags, modes, reason or "supported")
+    if reason is None and contract.binary_sha256:
+        try:
+            with path.open("rb") as binary:
+                if _executable_identity(os.fstat(binary.fileno())) != identity:
+                    raise ValueError
+                sha256 = hashlib.sha256()
+                for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                    sha256.update(chunk)
+                digest = sha256.hexdigest()
+            if digest != contract.binary_sha256:
+                reason = "codex_runtime_binary_unreviewed"
+            else:
+                with TemporaryDirectory(prefix="orch-codex-config-", dir="/tmp") as directory:
+                    if not _local_configuration(path, Path(directory), contract):
+                        reason = "codex_runtime_configuration_contract_unverified"
+            if _binary(cfg) != (path, identity) or _scope_problem(cfg):
+                reason = "codex_invocation_context_changed"
+        except (OSError, ValueError, subprocess.SubprocessError, RecursionError, RoutingUnavailable):
+            reason = "codex_runtime_configuration_contract_unverified"
+        if reason is None:
+            protocol = "reviewed_schema_and_local_configuration_checked"
+    elif reason is None:
+        protocol = "historically_qualified"
+    return Capability(True, path, identity, observed_version, flags, modes, reason or "supported",
+                      contract, protocol, blockers, digest)
+
+
+def require_scope(capability, authentication, scope):
+    contract = capability.contract
+    if (contract is None or authentication not in contract.authentication or scope not in contract.scopes):
+        raise RoutingUnavailable("codex_runtime_authentication_or_scope_unsupported")
 
 
 def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
@@ -200,6 +317,9 @@ def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
     if capability.reason != "supported":
         return ("cli_version",) if capability.reason == "codex_verification_version_unsupported" else (
             "invocation_configuration",)
+    contract = capability.contract
+    if contract and contract.machine and platform.machine() != contract.machine:
+        return ("runtime_platform",)
     try:
         if _binary(cfg) == (capability.path, capability.executable):
             return ()
