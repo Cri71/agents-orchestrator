@@ -122,7 +122,7 @@ def _account_scope(data: dict) -> str:
     return hashlib.sha256(json.dumps([user, owner, origin, override], separators=(",", ":")).encode()).hexdigest()
 
 
-def resolve(cfg, capability: codex.Capability, mode: str) -> Account:
+def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Account:
     if changes := codex.context_changes(cfg, capability):
         raise InvocationContextChanged(changes)
     if mode in ("api-key", "subscription"):
@@ -137,9 +137,17 @@ def resolve(cfg, capability: codex.Capability, mode: str) -> Account:
     account = Account(mode, "", source=source, stamp=stamp, launcher=launcher)
     with TemporaryDirectory(prefix="orch-codex-account-", dir="/tmp") as directory:
         root = Path(directory)
-        command = account.launch(root, [str(capability.path), "app-server", "--listen", "stdio://", *LOGIN])
+        argv = [str(capability.path), "app-server", "--listen", "stdio://", *LOGIN]
         try:
-            response = codex.rpc_account(command, root, REQUESTS)
+            if parent is None:
+                response = codex.rpc_account(account.launch(root, argv), root, REQUESTS)
+            else:
+                workspace, runtime = root / "project", root / "runtime"
+                workspace.mkdir(mode=0o700)
+                (runtime / "codex").mkdir(mode=0o700, parents=True)
+                runtime.chmod(0o700)
+                with parent.command(argv, workspace, runtime, account, read_only=True) as (command, fds):
+                    response = codex.rpc_account(command, runtime, REQUESTS, pass_fds=fds)
             binding = _account_scope(response)
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
             raise RoutingUnavailable("codex_subscription_account_probe_failed") from None

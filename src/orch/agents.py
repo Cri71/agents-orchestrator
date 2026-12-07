@@ -14,7 +14,7 @@ import re
 import signal
 import time
 from collections import deque
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -123,6 +123,9 @@ class Backend:
 
     def handle(self, obj: dict, st: _ParseState, res: AgentResult) -> None:
         raise NotImplementedError
+
+    def launcher(self, command, cwd, *, read_only):
+        return nullcontext((command, ()))
 
     def finish(self, res: AgentResult) -> None:
         """Fill in what the output stream left out, once the CLI has exited."""
@@ -329,6 +332,12 @@ async def run_agent(
     two output lines. `on_event` is called after each parsed line so the
     supervisor can show live token counts.
     """
+    with ExitStack() as lifetime:
+        return await _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_timeout,
+                                on_event, read_only, isolation)
+
+
+async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_timeout, on_event, read_only, isolation):
     res = AgentResult()
     st = _ParseState()
     started = time.monotonic()
@@ -336,19 +345,19 @@ async def run_agent(
     try:
         command = backend.command(prompt, profile, read_only)
         launcher = (isolation.command(command, cwd, read_only=read_only)
-                    if isolation is not None else nullcontext((command, ())))
-        with launcher as (argv, descriptors):
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(cwd),
-                env={} if isolation is not None else backend.environment,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=STREAM_LIMIT,
-                start_new_session=True,
-                **({"pass_fds": descriptors} if isolation is not None else {}),
-            )
+                    if isolation is not None else backend.launcher(command, cwd, read_only=read_only))
+        argv, descriptors = lifetime.enter_context(launcher)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env={} if isolation is not None else backend.environment,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LIMIT,
+            start_new_session=True,
+            **({"pass_fds": descriptors} if descriptors else {}),
+        )
     except (FileNotFoundError, PermissionError) as exc:
         res.facts.process_started = False
         res.facts.process_status = "spawn_failed"

@@ -156,6 +156,10 @@ class Supervisor:
     async def run(self, goal: str) -> int:
         if self.cfg.router == "adaptive":
             raise ValueError("adaptive_live_unavailable: promotion gates are unsatisfied")
+        if self.cfg.codex_execution == "hardened":
+            from .codex_hardened import validate_run_paths
+
+            validate_run_paths(self.cfg)
         self.goal = goal
         self.started = time.time()
         serializable_cfg = (replace(self.cfg, exploration_shadow=None, exploration_live=None)
@@ -165,6 +169,12 @@ class Supervisor:
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
                                  "cold_start", "performance_shadow", "exploration_shadow", "exploration_live", "topology_advice", "topology_explicit", "agents_explicit",
                                  "evidence_archive", "evidence_db")}
+        if self.cfg.codex_execution is None:
+            del cfg_dict["codex_execution"]
+        else:
+            from .codex_hardened import POLICY
+
+            cfg_dict["codex_execution"] = POLICY
         if not self.cfg.codex_request_profiles:
             for key in ("codex_request_profiles", "codex_auth", "codex_input_tokens", "codex_output_tokens"):
                 del cfg_dict[key]
@@ -1385,7 +1395,6 @@ class Supervisor:
             if self._shadow.snapshot is None:
                 raise RoutingUnavailable("registry_unavailable")
             if self.cfg.codex_auth:
-                from .codex_account import resolve
                 from .codex_capability import inspect
                 from .codex_rules import Invocation, project_check
 
@@ -1394,7 +1403,7 @@ class Supervisor:
                     capability = inspect(self.cfg)
                     if capability.reason != "supported":
                         raise RoutingUnavailable(capability.reason)
-                    self._rules_codex = Invocation(capability, resolve(self.cfg, capability, self.cfg.codex_auth))
+                    self._rules_codex = Invocation.resolve(self.cfg, capability, self.cfg.codex_auth)
                 scope = self._rules_codex
                 scope.require_current(self.cfg)
             else:
@@ -1682,7 +1691,8 @@ class Supervisor:
                     call_started = True
                     try:
                         res = await run_agent(backend, profile, prompt, attempt_cwd, self.cfg.task_timeout,
-                                              self.cfg.stall_timeout, on_event, read_only=read_only)
+                                              self.cfg.stall_timeout, on_event,
+                                              read_only=read_only or scope.parent is not None and role != "worker")
                     except RoutingUnavailable as exc:
                         call_started = False
                         res.status, res.error = "failed", str(exc)
