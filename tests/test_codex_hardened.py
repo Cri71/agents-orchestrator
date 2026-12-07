@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from test_codex_rules import A, codex_setup, enroll, rules, saved_login  # noqa: F401
@@ -18,21 +19,31 @@ from orch import (
     codex_hardened,
     codex_rules,
     evidence_collection,
+    provider_transport,
 )
+from orch.agents import ClaudeBackend, run_agent
+from orch.config import Config
 from orch.evidence_archive import Archive
 from orch.evidence_db import validated_records
 from orch.evidence_ingestion import ingest
 from orch.isolation import OfflineIsolation, workspace_manifest
-from orch.live_routing import RoutingUnavailable
+from orch.live_routing import RoutingUnavailable, _executable_identity
+from orch.profiles import AgentProfile
 from orch.store import Store
 
 
 def test_hardened_runtime_gate_precedes_account_access():
-    capability = replace(codex_capability.Capability(installed=True), contract=codex_capability.CONTRACTS["0.174.0"])
+    contract = codex_capability.CONTRACTS["0.174.0"]
+    capability = codex_capability.Capability(installed=True, contract=contract, path=Path("/reviewed/codex"),
+                                             binary_sha256=contract.binary_sha256)
     with pytest.raises(RoutingUnavailable, match="codex_hardened_transport_unqualified"):
         codex_hardened.qualify(capability)
     with pytest.raises(RoutingUnavailable, match="codex_hardened_runtime_unsupported"):
         codex_hardened.qualify(replace(capability, contract=None))
+
+
+def no_network(address):
+    raise AssertionError(f"unexpected externally dialled fixture address {address}")
 
 
 async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_path, monkeypatch, capsys):  # noqa: F811
@@ -55,7 +66,9 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     helper.parent.mkdir(exist_ok=True)
     helper.write_text("#!/bin/sh\nexit 1\n")
     helper.chmod(0o700)
-    parent = codex_hardened.ClosedParent.inspect(binary)
+    policy = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),))
+    parent = codex_hardened.ClosedParent.inspect(binary, transport=policy)
+    monkeypatch.setattr(provider_transport, "_dial", no_network)
     monkeypatch.setattr(codex_hardened, "qualify", lambda cap: parent)
 
     def no_fallback(*args):
@@ -69,10 +82,12 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     assert receipt["scope"] == "hardened_shared_edit"
     assert receipt["attestation"] != ordinary_receipt["attestation"]
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_request_verified"
-    changed = replace(parent, mounts=(*parent.mounts, "/changed-fixture-policy"))
-    mismatch = attestations.shared_compatibility(cfg, snapshot, A, replace(invocation, parent=changed), time.time())
-    assert mismatch["status"] == "attestation_invocation_changed"
-    assert mismatch["context_changes"] == ["hardened_policy"]
+    for changed in (replace(parent, mounts=(*parent.mounts, "/changed-fixture-policy")),
+                    replace(parent, transport=provider_transport.Policy((("fixture.invalid", "1.0.0.1"),))),
+                    replace(parent, ca_sha256="changed-fixture-ca")):
+        mismatch = attestations.shared_compatibility(cfg, snapshot, A, replace(invocation, parent=changed), time.time())
+        assert mismatch["status"] == "attestation_invocation_changed"
+        assert mismatch["context_changes"] == ["hardened_policy"]
 
     trusted_registry = tmp_path / "trusted-registry.json"
     cfg.registry_path.rename(trusted_registry)
@@ -122,3 +137,53 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     with closing(Store(evidence, read_only=True)) as store:
         assert list(validated_records(store.conn)) == [(record, [label])]
     assert saved_login.read_text() == "synthetic hardened login"
+
+
+async def test_cancel_reaps_parent_and_transport(tmp_path, monkeypatch):
+    bin_dir, resources, workspace, runtime = (
+        tmp_path / name for name in ("bin", "codex-resources", "workspace", "runtime"))
+    for directory in (bin_dir, resources, workspace, runtime):
+        directory.mkdir(mode=0o700)
+    (runtime / "codex").mkdir()
+    exe, helper, login = bin_dir / "codex", resources / "bwrap", tmp_path / "simulated-login"
+    exe.write_text("""#!/usr/bin/python3
+import os, socket, time
+from urllib.parse import urlsplit
+port = urlsplit(os.environ["HTTPS_PROXY"]).port
+with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+    connection.sendall(b"CONNECT")
+    print('{"type":"assistant","message":{}}', flush=True)
+    time.sleep(30)
+""")
+    helper.write_text("#!/bin/sh\nexit 1\n")
+    login.write_text("simulated")
+    for path in (exe, helper):
+        path.chmod(0o700)
+    login.chmod(0o600)
+    policy = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),))
+    parent = codex_hardened.ClosedParent.inspect(exe, transport=policy)
+    account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))
+    monkeypatch.setattr(provider_transport, "_dial", no_network)
+
+    class FixtureBackend(ClaudeBackend):
+        bounded_cleanup = True
+
+        def command(self, prompt, profile, read_only=False):
+            return [str(exe)]
+
+        def launcher(self, command, cwd, *, read_only):
+            return parent.command(command, cwd, runtime, account, read_only=read_only)
+
+    started = asyncio.Event()
+    task = asyncio.create_task(run_agent(
+        FixtureBackend(Config()), AgentProfile("claude", "fixture", "high"), "synthetic", workspace,
+        20, 10, on_event=lambda _: started.set(),
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert (runtime / "p.sock").is_socket()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert not (runtime / "p.sock").exists()

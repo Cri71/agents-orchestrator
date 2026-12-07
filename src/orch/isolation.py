@@ -7,6 +7,7 @@ import errno
 import hashlib
 import os
 import platform
+import socket
 import stat
 import subprocess
 import sys
@@ -36,8 +37,13 @@ def _system_path(path: Path) -> None:
             raise IsolationUnavailable("isolation_system_path_untrusted")
 
 
+class _Argument(ctypes.Structure):
+    _fields_ = [("index", ctypes.c_uint), ("operation", ctypes.c_int),
+                ("value", ctypes.c_uint64), ("mask", ctypes.c_uint64)]
+
+
 @contextmanager
-def _offline_filter():
+def _offline_filter(*, native_parent=False):
     # Network namespaces alone do not contain every socket family (e.g. AF_VSOCK).
     library = ctypes.CDLL(str(SECCOMP))
     library.seccomp_init.argtypes = (ctypes.c_uint32,)
@@ -52,10 +58,13 @@ def _offline_filter():
     if not context:
         raise IsolationUnavailable("isolation_filter_initialization_failed")
     try:
-        for name in (b"socket", b"socketpair", b"io_uring_setup"):
+        names = (b"io_uring_setup",) if native_parent else (b"socket", b"socketpair", b"io_uring_setup")
+        for name in names:
             call = library.seccomp_syscall_resolve_name(name)
             if call < 0 or library.seccomp_rule_add(context, deny, call, 0) != 0:
                 raise IsolationUnavailable("isolation_filter_rule_unavailable")
+        if native_parent:
+            _native_socket_rules(library, context, deny)
         fd = os.memfd_create("orch-offline-filter", os.MFD_CLOEXEC)
         try:
             if library.seccomp_export_bpf(context, fd) != 0:
@@ -66,6 +75,35 @@ def _offline_filter():
             os.close(fd)
     finally:
         library.seccomp_release(context)
+
+
+def _native_socket_rules(library, context, deny):
+    """Allow only local IPC and route setup inside an already private network namespace."""
+    library.seccomp_rule_add_array.argtypes = (
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_Argument),
+    )
+    not_equal, greater, equal, masked_equal = 1, 6, 4, 7  # libseccomp comparison constants
+
+    def reject(name, *conditions):
+        syscall = library.seccomp_syscall_resolve_name(name)
+        args = (_Argument * len(conditions))(*conditions)
+        if syscall < 0 or library.seccomp_rule_add_array(context, deny, syscall, len(args), args) != 0:
+            raise IsolationUnavailable("isolation_filter_rule_unavailable")
+
+    families = (socket.AF_UNIX, socket.AF_INET, socket.AF_NETLINK)
+    for value in range(max(families)):
+        if value not in families:
+            reject(b"socket", _Argument(0, equal, value, 0))
+    reject(b"socket", _Argument(0, greater, max(families), 0))
+    reject(b"socket", _Argument(0, equal, socket.AF_NETLINK, 0),
+           _Argument(2, not_equal, socket.NETLINK_ROUTE, 0))
+    for family in families:
+        allowed_types = ((socket.SOCK_RAW,) if family == socket.AF_NETLINK
+                         else (socket.SOCK_STREAM, socket.SOCK_DGRAM))
+        for value in range(16):
+            if value not in allowed_types:
+                reject(b"socket", _Argument(0, equal, family, 0), _Argument(1, masked_equal, 15, value))
+    reject(b"socketpair", _Argument(0, not_equal, socket.AF_UNIX, 0))
 
 
 def _no_submounts(mounts, *, include_roots=False):

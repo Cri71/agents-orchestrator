@@ -14,7 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import codex_capability as codex
-from . import codex_hardened
+from . import codex_hardened, isolation
 from .admission import CostEvidence, estimate_token_cost
 from .agents import CodexBackend, run_agent, usage_limit_error
 from .codex_account import LOGIN, Account
@@ -92,11 +92,19 @@ def shared_options(mode, contract=None):
     return options + ["-c", 'default_permissions="orch"'] + (list(LOGIN) if mode == "subscription" else [])
 
 
-def arguments(cfg, profile, mode, contract=None):
+def hardened_tool_environment():
+    entries = ",".join(f"{key}={json.dumps(value)}" for key, value in isolation.DEVELOPMENT_ENV.items())
+    return f"shell_environment_policy.set={{{entries}}}"
+
+
+def arguments(cfg, profile, mode, contract=None, *, hardened=False):
     args = CodexBackend(cfg).command("", profile, read_only=False)[1:-1]
     i = args.index("--sandbox")
     del args[i:i + 2]
-    return args + shared_options(mode, contract)
+    options = shared_options(mode, contract)
+    if hardened:
+        options += ["-c", hardened_tool_environment()]
+    return args + options
 
 
 def _denied_paths(root, account):
@@ -145,7 +153,8 @@ class Backend(CodexBackend):
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
         self.workspace_read_only = read_only
         filesystem = _filesystem(self.root, account, self.invocation.capability.path, read_only=read_only)
-        argv = [str(self.invocation.capability.path), *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract),
+        argv = [str(self.invocation.capability.path), *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract,
+                                                   hardened=self.invocation.parent is not None),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
         command = argv if self.invocation.parent else account.launch(self.root, argv)

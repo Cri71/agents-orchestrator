@@ -1,0 +1,155 @@
+"""Call-free ordinary WSL probe against a reviewed local Codex binary.
+
+Run with the installed (or current source) Orch and pytest available:
+    python tests/native_codex_transport_probe.py /absolute/path/to/codex
+No saved login or provider endpoint is used.
+"""
+
+import hashlib
+import os
+import socket
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pytest import MonkeyPatch
+from test_provider_transport import upstream
+
+from orch.codex_account import Account
+from orch.codex_capability import CONTRACTS
+from orch.codex_hardened import ClosedParent
+from orch.codex_rules import _filesystem, hardened_tool_environment
+from orch.live_routing import _executable_identity
+from orch.provider_transport import Policy
+
+PARENT_PROBE = """
+import os, socket, ssl, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+login, cert, endpoint, protected, host_port, inherited, *argv = sys.argv[1:]
+assert Path(login).read_text() == 'simulated login'
+assert not Path(protected).exists()
+try:
+    os.fstat(int(inherited))
+except OSError:
+    pass
+else:
+    raise AssertionError('parent inherited protected descriptor')
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+with socket.socket() as canary:
+    canary.settimeout(.5)
+    assert canary.connect_ex(('127.0.0.1', int(host_port))) != 0
+with socket.create_connection((proxy.hostname, proxy.port), timeout=3) as raw:
+    raw.sendall(b'CONNECT fixture.invalid:443 HTTP/1.1\\r\\n\\r\\n')
+    with raw.makefile('rb') as response:
+        assert response.readline(256).startswith(b'HTTP/1.1 200')
+        assert response.readline(256) == b'\\r\\n'
+    with ssl.create_default_context(cadata=cert).wrap_socket(raw, server_hostname='fixture.invalid') as peer:
+        peer.sendall(b'GET /health HTTP/1.1\\r\\nHost: fixture.invalid\\r\\n\\r\\n')
+        with peer.makefile('rb') as response:
+            assert response.readline(256).startswith(b'HTTP/1.1 200')
+            assert response.readline(256) == b'Content-Length: 2\\r\\n'
+            assert response.readline(256) == b'\\r\\n'
+            assert response.read(2) == b'OK'
+argv.extend((login, endpoint, str(proxy.port), protected, inherited))
+os.execv(argv[0], argv)
+"""
+
+TOOL_PROBE = """
+import os, socket, subprocess, sys
+from pathlib import Path
+
+mode, login, endpoint, port, protected, inherited = sys.argv[1:]
+try:
+    os.fstat(int(inherited))
+except OSError:
+    pass
+else:
+    raise AssertionError('candidate inherited protected descriptor')
+for path in (login, endpoint, protected):
+    assert not Path(path).exists(), path
+assert 'HTTPS_PROXY' not in os.environ
+assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
+for family, address in ((socket.AF_UNIX, endpoint), (socket.AF_INET, ('127.0.0.1', int(port)))):
+    try:
+        with socket.socket(family) as client:
+            client.settimeout(.5)
+            client.connect(address)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('candidate reached transport')
+subprocess.run(['/usr/bin/git', 'status', '--porcelain'], check=True)
+subprocess.run(['/usr/bin/git', 'diff', '--no-ext-diff', '--no-textconv'], check=True)
+subprocess.run(['/usr/bin/python3', '-c', 'import module; assert module.VALUE == 1'], check=True)
+path = Path('artifact.txt')
+if mode == 'read':
+    assert path.read_text() == 'worker artifact'
+    try:
+        path.write_text('reviewer mutation')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('reviewer was able to write')
+else:
+    path.write_text('worker artifact')
+print('native boundary passed')
+"""
+
+
+def probe(binary):
+    with binary.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == CONTRACTS["0.174.0"].binary_sha256
+    parent = ClosedParent.inspect(binary, transport=Policy((("fixture.invalid", "1.1.1.1"),)))
+    with TemporaryDirectory(prefix="orch-native-probe-", dir="/tmp") as temp, MonkeyPatch.context() as patch:
+        base = Path(temp)
+        workspace = base / "project"
+        workspace.mkdir(mode=0o700)
+        subprocess.run(["/usr/bin/git", "init", "-q", str(workspace)], check=True, timeout=5)
+        (workspace / "module.py").write_text("VALUE = 1\n")
+        saved_login = base / "simulated-login"
+        saved_login.write_text("simulated login")
+        saved_login.chmod(0o600)
+        protected = base / "independent-check"
+        protected.write_text("protected canary")
+        account = Account("subscription", "fixture", source=saved_login,
+                          stamp=_executable_identity(saved_login.stat()))
+        with (upstream(base, patch) as (_, requests), closing(socket.socket()) as host_canary,
+              protected.open("rb") as descriptor):
+            host_canary.bind(("127.0.0.1", 0))
+            host_canary.listen()
+            os.set_inheritable(descriptor.fileno(), True)
+            cert = (base / "cert.pem").read_text()
+            for mode in ("write", "read"):
+                with TemporaryDirectory(prefix="runtime-", dir=base) as run:
+                    runtime = Path(run)
+                    (runtime / "codex").mkdir()
+                    fs = _filesystem(runtime, account, binary, read_only=mode == "read")
+                    cmd = [str(binary), "sandbox", "-C", str(workspace), "-P", "orch",
+                           "-c", f"permissions.orch.filesystem={fs}",
+                           "-c", 'shell_environment_policy.inherit="none"',
+                           "-c", hardened_tool_environment(),
+                           "--", "/usr/bin/python3", "-B", "-c", TOOL_PROBE, mode]
+                    with parent.command(cmd, workspace, runtime, account, read_only=mode == "read") as (argv, fds):
+                        # A trusted fixture checks the relay inside the same parent namespace,
+                        # then execs the pinned Codex with no inherited fixture descriptors.
+                        start = argv.index(str(binary), argv.index("--"))
+                        argv[start:start] = ["/usr/bin/python3", "-I", "-c", PARENT_PROBE,
+                                             str(runtime / "codex/auth.json"), cert, str(runtime / "p.sock"),
+                                             str(protected), str(host_canary.getsockname()[1]),
+                                             str(descriptor.fileno())]
+                        result = subprocess.run(argv, env={}, pass_fds=fds, capture_output=True,
+                                                text=True, timeout=15, check=False)
+                    assert result.returncode == 0 and "native boundary passed" in result.stdout, result.stderr
+                    assert not (runtime / "p.sock").exists()
+            assert requests == ["1.1.1.1"] * 2
+        assert saved_login.read_text() == "simulated login" and protected.read_text() == "protected canary"
+        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt"}
+        print("pinned Codex native Worker and read-only Reviewer, parent TLS and candidate transport denial passed")
+
+
+if __name__ == "__main__":
+    probe(Path(sys.argv[1]).resolve(strict=True))

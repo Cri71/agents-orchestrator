@@ -7,23 +7,32 @@ import os
 import platform
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import isolation
+from . import isolation, provider_transport
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
 
-POLICY = "hardened-subscription-v1-offline"
+POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
 RUNTIME = "codex-0.174.0-linux-musl-v1"
+CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
+# A contract entry requires an independently reviewed authority and address policy,
+# including account-mode prerequisites. Fixture policies are never supplied here.
+REVIEWED_TRANSPORT: dict[str, provider_transport.Policy] = {}
 
 
 def qualify(capability):
     """No real subscription transport has passed qualification for this policy."""
-    if not capability.contract or capability.contract.identifier != RUNTIME:
+    if (not capability.contract or capability.contract.identifier != RUNTIME
+            or capability.binary_sha256 != capability.contract.binary_sha256
+            or capability.path is None):
         raise RoutingUnavailable("codex_hardened_runtime_unsupported")
-    raise RoutingUnavailable("codex_hardened_transport_unqualified")
+    policy = REVIEWED_TRANSPORT.get(capability.contract.identifier)
+    if policy is None:
+        raise RoutingUnavailable("codex_hardened_transport_unqualified")
+    return ClosedParent.inspect(capability.path, transport=policy)
 
 
 def validate_run_paths(cfg):
@@ -61,6 +70,11 @@ def _identity(path):
         raise RoutingUnavailable("codex_hardened_executable_untrusted") from exc
 
 
+def _ca_digest():
+    isolation._system_path(CA_BUNDLE)
+    return hashlib.sha256(CA_BUNDLE.read_bytes()).hexdigest()
+
+
 @dataclass(frozen=True)
 class ClosedParent:
     executable: Path
@@ -69,9 +83,11 @@ class ClosedParent:
     helper_identity: tuple
     launcher_identity: tuple
     mounts: tuple[str, ...]
+    transport: provider_transport.Policy | None = None
+    ca_sha256: str | None = None
 
     @classmethod
-    def inspect(cls, executable):
+    def inspect(cls, executable, *, transport=None):
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise RoutingUnavailable("codex_hardened_platform_unsupported")
         helper = executable.parents[1] / "codex-resources/bwrap"
@@ -79,8 +95,9 @@ class ClosedParent:
             mounts = isolation._system_mounts(development_tools=True)
             isolation._check_binary_formats()
             isolation._system_path(isolation.BWRAP)
+            ca_sha256 = _ca_digest() if transport is not None else None
             return cls(executable, helper, _identity(executable), _identity(helper),
-                       _identity(isolation.BWRAP), mounts)
+                       _identity(isolation.BWRAP), mounts, transport, ca_sha256)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_mount_policy_unavailable") from exc
 
@@ -90,6 +107,9 @@ class ClosedParent:
             "bubblewrap": self.launcher_identity[1], "mounts": list(self.mounts),
             "launcher_source": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "isolation_source": hashlib.sha256(Path(isolation.__file__).read_bytes()).hexdigest(),
+            "tls_ca_bundle": self.ca_sha256,
+            "transport_source": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
+            "provider_destinations": [list(item) for item in self.transport.destinations] if self.transport else None,
         }
 
     @contextmanager
@@ -130,7 +150,16 @@ class ClosedParent:
             env = {**account.environment(root), **isolation.DEVELOPMENT_ENV}
             for key, value in env.items():
                 args += ["--setenv", key, value]
-            with isolation._offline_filter() as fd:
+            with ExitStack() as resources:
+                fd = resources.enter_context(isolation._offline_filter(native_parent=True))
+                if self.transport is not None:
+                    if _ca_digest() != self.ca_sha256:
+                        raise RoutingUnavailable("codex_hardened_ca_bundle_changed")
+                    endpoint = resources.enter_context(provider_transport.broker(root, self.transport))
+                    bootstrap = "/orch-provider-transport.py"
+                    args += ["--ro-bind", str(CA_BUNDLE), str(CA_BUNDLE),
+                             "--ro-bind", provider_transport.__file__, bootstrap]
+                    argv = ["/usr/bin/python3", "-I", bootstrap, str(endpoint), *argv]
                 yield [*args, "--seccomp", str(fd), "--", *argv], (fd,)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_boundary_unavailable") from exc

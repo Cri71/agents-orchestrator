@@ -1,6 +1,6 @@
 # Phase 10B.2 closed subscription parent
 
-The implementation integrates a closed parent with the existing Codex Rules invocation. Genuine hardened subscription dispatch stays unavailable. The only exercised dispatch uses a synthetic account, a synthetic receipt and a test-injected qualification result. There is no operator flag, file or environment variable that supplies that qualification result.
+The implementation integrates a closed parent with the existing Codex Rules invocation. Genuine hardened subscription dispatch stays unavailable. The Supervisor rehearsal uses a synthetic account, a synthetic receipt and a test-injected destination policy. Separately, the exact Codex binary ran a credential-free native tool command inside the same committed launcher with its fixture transport active. There is no operator flag, file or environment variable that supplies that qualification result.
 
 ## Operator interface
 
@@ -17,18 +17,62 @@ For a disposable project with a separate trusted executor, explicitly select `--
 
 The trusted host owns the installed Orch, Registry, SQLite databases, archive, receipts and independent evaluator. Launch it from an operator-controlled environment with no candidate imports, shell startup or PATH entries. The candidate must have a private, disposable checkout with operator-controlled Git metadata. Keep credentials, evidence, control files and evaluation outside it. The launcher checks that its trust paths are outside the workspace and rejects unexpected workspace mounts, hardlinks and special files.
 
-The parent runs in Bubblewrap under private mount, PID and network namespaces, with a clean environment and no provider route. It mounts the selected executable, its adjacent bundled sandbox helper, approved OS/tool dependencies, the staged workspace and a dedicated runtime. The expected login file is mounted read-only inside the runtime. No general host root or home is mounted. Git metadata is read-only, as is the entire workspace for Planner and Reviewer. Worker edits are confined to the staged workspace. Python and pytest cache controls redirect incidental artifacts to private temporary storage. External evaluation should compare the complete quiesced manifest, preserve unexpected files and bind the evidence label to the artifact and evaluator.
+The parent runs in Bubblewrap under private mount, PID and network namespaces, with a clean environment and private IPv4 loopback. Its only upstream route is the dedicated broker. It mounts the selected executable, its adjacent bundled sandbox helper, approved OS/tool dependencies, the staged workspace and a dedicated runtime. The expected login file is mounted read-only inside the runtime. No general host root or home is mounted. Git metadata is read-only, as is the entire workspace for Planner and Reviewer. Worker edits are confined to the staged workspace. Python and pytest cache controls redirect incidental artifacts to private temporary storage. External evaluation should compare the complete quiesced manifest, preserve unexpected files and bind the evidence label to the artifact and evaluator.
 
 The model command uses the existing strict event parser, requested-profile rollout checks, Supervisor admission and Reviewer reserve, subprocess cleanup and evidence recorder. Verification uses the same parent as execution. Its separate signed receipt binds the complete Registry identity, account, scope, launcher and helper digests, policy, and workspace identity. The ordinary receipt slot is unchanged. The stable hardened policy name is recorded only when selected. Abort or cancel using the normal Supervisor mechanism. Bubblewrap ties the namespace to the launcher, and routine subprocess cleanup remains bounded. The historical Python 3.10 transport-finalisation warning remains open.
 
-## Pinned runtime blocker
+## Native runtime and transport
 
-The pinned Codex 0.174.0 binary ran Git and Python without credentials in an experimental closed parent when its bundled Bubblewrap helper was mounted at its packaged relative path. Phase 10B.1's user-namespace lock prevented the required native nested namespace. The committed parent's strict no-socket filter then stopped Tokio during anonymous Unix IPC. A disposable probe allowing only anonymous Unix pairs moved the failure to the inner Bubblewrap loopback lookup. A further private IPv4 probe still failed at the same lookup. The closed parent keeps the strict filter. Simulated subprocess success does not qualify that native combination.
+The pinned Codex 0.174.0 binary uses an anonymous Unix socket pair during Tokio signal setup. With that available, the bundled Bubblewrap must find the private `lo` interface and use a `NETLINK_ROUTE` socket to initialise it. The previous deny-all socket policy prevented those operations. A controlled probe without route netlink reached a distinct failure at that socket creation. The reviewed native policy keeps Unix and IPv4 sockets inside a private network namespace and admits only route netlink for namespace setup. It still rejects other socket families, non-Unix pairs and io_uring. The Phase 10B.1 offline evaluator keeps the deny-all policy.
 
-A provider broker and HTTPS/WebSocket compatibility are outstanding. A future reviewed policy must admit only the specific native setup IPC required inside the private namespace, retain denied host and candidate access, and verify nested credential and broker denial with the pinned runtime. A host-owned broker must carry only the approved destinations, resolve and validate public addresses before dialing, preserve end-to-end certificate validation, enforce time and concurrency bounds, and shut down with the invocation. Never inherit host proxy settings or substitute ordinary dispatch. No genuine subscription traffic was used to test this branch.
+Each approved transport is a committed authority-to-public-IP policy for HTTPS port 443. The trusted host binds a private Unix broker socket inside the denied runtime. A trusted bootstrap exposes its byte relay only on the parent's private loopback. The broker accepts exact CONNECT authorities, dials the approved numeric address directly and leaves TLS certificate and hostname checks to the client. It performs no runtime DNS or TLS interception. Each release policy must review the current DNS resolution and account-specific requirements before pinning an address. The reviewed runtime names `chatgpt.com` as the default subscription authority. Existing account binding also recognises the reviewed regional authority, which does not establish the full destination set for the current account. Version 0.174.0's WebSocket client supports an HTTP CONNECT tunnel. [Versioned default provider](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/model-provider-info/src/lib.rs) · [Versioned WebSocket dialer](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/websocket-client/src/dialer.rs) · [Bubblewrap loopback setup](https://github.com/containers/bubblewrap/blob/main/network.c)
+
+Initialisation and failure keep the broker under the invocation lifecycle. Denied and failed CONNECT requests return fixed statuses without recording payloads. The broker bounds connection count, request headers, connect time, idle time and tunnel lifetime. It interrupts active clients and joins its worker threads at shutdown. Bubblewrap owns the isolated parent and relay process lifetime. Nested tools inherit neither proxy environment settings nor the parent network. The native tool config supplies only the reviewed cache and Git environment settings. The exact launcher source, IP policy, executable and helper digests are bound to the hardened receipt.
+
+The disposable transport fixtures verify HTTPS, the secure WebSocket upgrade and payload, certificate hostname rejection, denied authorities and shutdown. A separate call-free probe checks parent TLS, then execs the pinned binary in the same closed parent. The Worker and read-only Reviewer use the native sandbox with the fixture login and both broker endpoints active. Run from a disposable WSL test environment with pytest and the reviewed source or installed wheel:
+
+```sh
+python tests/native_codex_transport_probe.py "$PINNED_CODEX"
+```
+
+Real account requirements, public production destination pins and authenticated transport remain unqualified. The compiled production policy table is empty and there is no operator override. The fixture dialer and TLS certificate never establish permission to contact a real host.
 
 ## Prospective acceptance and rollback
 
-After the exact runtime, tool and transport boundaries pass call-free qualification, obtain separate approval for one High shared-edit verification under the hardened scope, then one disposable High-only Rules task with one Worker, mandatory Reviewer, no exploration and a frozen independent evaluator. Allow zero verification retries. Stop on missing proof, configuration mismatch, receipt rejection, unqualified transport or an integrity failure. Check functional outcome, delivered file scope and automatic sealed observation and label ingestion. At the historical quote of USD 0.065 per launch, the expected four launches are USD 0.260 and the ceiling of five (one allowed Planner retry) is USD 0.325 API-equivalent. Confirm the Registry quote at approval time. There is no executable genuine hardened acceptance command while the gate is closed.
+After the reviewed production address policy and account binding pass call-free qualification, obtain separate approval for one High shared-edit verification under the hardened scope, then one disposable High-only Rules task with one Worker, mandatory Reviewer, no exploration and a frozen independent evaluator. Allow zero verification retries. Stop on missing proof, configuration mismatch, receipt rejection, unqualified transport or an integrity failure. Check functional outcome, delivered file scope and automatic sealed observation and label ingestion. At the historical quote of USD 0.065 per launch, the expected four launches are USD 0.260 and the ceiling of five (one allowed Planner retry) is USD 0.325 API-equivalent. Confirm the Registry quote at approval time. There is no executable genuine hardened acceptance command while the gate is closed.
 
 For rollback, omit the hardened option and use the existing ordinary qualified path. Preserve database history, archives and labels. Phase 10C must wait for genuine hardened qualification. A suitable initial objective is a small deterministic argument-validation test in a separate candidate checkout, with no production installation or self-merging. Genuine Low alternative dispatch and scope-clean controlled-exploration acceptance remain outstanding.
+
+### Commands staged for separate approvals
+
+Set `PROJECT` to the disposable checkout, `REGISTRY` to the reviewed candidate Registry,
+and `EXEC_DB`, `ARCHIVE` and `EVIDENCE_DB` to disposable run destinations.
+Prepare the independent exact-content and workspace-integrity evaluator outside the candidate
+workspace before review. Use the installed, reviewed `orch` and the pinned Codex from trusted PATH.
+
+```sh
+orch routing isolation-check
+python tests/native_codex_transport_probe.py "$PINNED_CODEX"
+orch models validate "$REGISTRY" --json
+
+# Run only once the production transport and account context are qualified,
+# with explicit approval for this one model-bearing verification.
+PROFILE=codex:gpt-6-luna:high
+orch routing verify --codex-execution hardened --scope shared-edit --auth subscription \
+  --qualify-runtime codex-0.174.0-linux-musl-v1 --registry "$REGISTRY" -C "$PROJECT" \
+  --agent "$PROFILE" --estimate-usd 0.065 --confirm-model-call
+
+# Requires an applicable hardened receipt and separate task approval.
+orch --db "$EXEC_DB" run --router rules --workspace shared --topology fanout \
+  --codex-execution hardened --codex-auth subscription --registry "$REGISTRY" \
+  --agent "$PROFILE" --planner "$PROFILE" --allow-codex-request "$PROFILE" \
+  --agents 1 --max-tasks 1 --max-attempts 1 --max-cost 0.260 --no-tui \
+  --evidence-archive "$ARCHIVE" --evidence-db "$EVIDENCE_DB" -C "$PROJECT" "$TASK"
+```
+
+Run the frozen evaluator in a separate authenticated-by-operator offline environment.
+Attach its acceptance label through the existing evidence interface after checking automatic
+observation publication and ingestion. Archive preparation and label attachment use the same
+commands as [ordinary runtime qualification](codex-runtime-qualification.md). Stop on unsupported
+or changed runtime, account, destination or receipt. The genuine commands above currently refuse
+dispatch. There is no production broker destination policy in the release.

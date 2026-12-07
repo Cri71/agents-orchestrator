@@ -21,11 +21,17 @@ if closed_parent:
     assert not Path("/home/tianyizh/.codex/auth.json").exists()
     assert "ORCH_TEST_SECRET" not in os.environ
     try:
-        socket.socket(socket.AF_UNIX)
+        socket.socket(getattr(socket, "AF_VSOCK", 40))
     except PermissionError:
         pass
     else:
-        raise AssertionError("closed parent has a socket")
+        raise AssertionError("closed parent has a namespace-independent socket")
+    if proxy := os.environ.get("HTTPS_PROXY"):
+        from urllib.parse import urlsplit
+
+        with socket.create_connection(("127.0.0.1", urlsplit(proxy).port), timeout=3) as relay:
+            relay.sendall(b"CONNECT denied.invalid:443 HTTP/1.1\r\n\r\n")
+            assert relay.recv(256).startswith(b"HTTP/1.1 403")
 config_path = state.with_suffix(".scenario")
 scenario = json.loads(config_path.read_text()) if config_path.exists() else {}
 version = scenario.get("version", "0.172.0")

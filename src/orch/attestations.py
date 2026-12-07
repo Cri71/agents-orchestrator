@@ -348,7 +348,7 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
             "operator_workspace": _digest(str(cfg.cwd.resolve(strict=True))),
             "login_source": _digest(str(account.source)),
             "sandbox": "workspace-only", "workspace": "shared", "approval": "never",
-            "arguments": codex_rules.arguments(cfg, profile, account.mode, contract),
+            "arguments": codex_rules.arguments(cfg, profile, account.mode, contract, hardened=invocation.parent is not None),
             "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
             **({"hardened_policy": invocation.parent.binding(), "registry_sha256": registry_sha256,
                 "workspace_identity": list(codex_hardened.workspace_identity(cfg.cwd))}
