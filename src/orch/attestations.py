@@ -408,7 +408,7 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
 
 
 async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None,
-                        qualify_runtime=None, hardened=False):
+                        qualify_runtime=None, hardened=False, provider_policy=None):
 
     if confirm is not True:
         raise live_routing.RoutingUnavailable("codex_model_call_confirmation_required")
@@ -432,10 +432,14 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
     if contract.binary_sha256:
         if estimate is None:
             raise live_routing.RoutingUnavailable("positive_attempt_estimate_required")
-        if not codex_rules.quote(snapshot, cfg, profile).usd:
+        quote = codex_rules.quote(snapshot, cfg, profile).usd
+        if not quote:
             raise live_routing.RoutingUnavailable("codex_api_equivalent_rate_unknown")
+        if (hardened or cfg.codex_execution == "hardened") and estimate < quote:
+            raise live_routing.RoutingUnavailable("codex_hardened_verification_estimate_below_quote")
     codex.require_scope(capability, authentication, "shared-edit")
-    invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened)
+    invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened,
+                                                provider_policy=provider_policy)
     with _storage(cfg, create=True) as (directory, fd, seal):
         method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
         binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,

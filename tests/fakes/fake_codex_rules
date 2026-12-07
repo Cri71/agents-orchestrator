@@ -32,9 +32,12 @@ if closed_parent:
         with socket.create_connection(("127.0.0.1", urlsplit(proxy).port), timeout=3) as relay:
             relay.sendall(b"CONNECT denied.invalid:443 HTTP/1.1\r\n\r\n")
             assert relay.recv(256).startswith(b"HTTP/1.1 403")
+        with socket.create_connection(("127.0.0.1", urlsplit(proxy).port), timeout=3) as relay:
+            relay.sendall(b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n")
+            assert relay.makefile("rb").read().endswith(b"fixture upstream")
 config_path = state.with_suffix(".scenario")
 scenario = json.loads(config_path.read_text()) if config_path.exists() else {}
-version = scenario.get("version", "0.172.0")
+version = "0.174.0" if closed_parent else scenario.get("version", "0.172.0")
 if args == ["--version"]:
     print(f"codex-cli {version}")
     sys.exit()

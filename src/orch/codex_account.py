@@ -149,6 +149,10 @@ def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Acc
                 with parent.command(argv, workspace, runtime, account, read_only=True) as (command, fds):
                     response = codex.rpc_account(command, runtime, REQUESTS, pass_fds=fds)
             binding = _account_scope(response)
+            if parent is not None and parent.provider_selection is not None:
+                authority = urlsplit(response["workspaceRouting"]["backendOrigin"]).hostname
+                if not any(host == authority for host, _ in parent.transport.destinations):
+                    raise RoutingUnavailable("codex_hardened_provider_account_context_mismatch")
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
             raise RoutingUnavailable("codex_subscription_account_probe_failed") from None
     if changes := account.context_changes(cfg) or codex.context_changes(cfg, capability):

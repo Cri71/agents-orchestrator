@@ -213,3 +213,24 @@ def test_broker_rejects_excess_connections_without_dialling(tmp_path, monkeypatc
         peer.sendall(b"b")
         assert active.recv(1) == b"b"
     assert calls == ["1.1.1.1"] and not endpoint.exists()
+
+
+def test_broker_rejects_new_tunnel_when_policy_expires_during_dial(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(transport.time, "time", lambda: now)
+    policy = transport.Policy((("fixture.invalid", "1.1.1.1"),), expires_at=now + 1)
+    calls = []
+
+    def dial(address):
+        nonlocal now
+        calls.append(address)
+        now += 1
+        left, right = socket.socketpair()
+        right.close()
+        return left
+
+    monkeypatch.setattr(transport, "_dial", dial)
+    with transport.broker(tmp_path, policy) as endpoint:
+        _connect(endpoint, expected=b"403").close()
+        _connect(endpoint, expected=b"403").close()
+    assert calls == ["1.1.1.1"]

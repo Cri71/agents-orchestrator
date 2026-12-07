@@ -168,7 +168,7 @@ class Supervisor:
         cfg_dict = {k: v for k, v in asdict(serializable_cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
                                  "cold_start", "performance_shadow", "exploration_shadow", "exploration_live", "topology_advice", "topology_explicit", "agents_explicit",
-                                 "evidence_archive", "evidence_db")}
+                                 "evidence_archive", "evidence_db", "provider_policy")}
         if self.cfg.codex_execution is None:
             del cfg_dict["codex_execution"]
         else:

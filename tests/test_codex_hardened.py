@@ -1,15 +1,18 @@
 """Exercise the committed closed parent via existing Codex receipt and Rules paths."""
 
 import asyncio
+import json
+import os
+import socket
 import subprocess
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from test_codex_rules import A, codex_setup, enroll, rules, saved_login  # noqa: F401
+from test_codex_rules import A, codex_setup, reviewed_runtime, rules, saved_login  # noqa: F401
 
 from orch import (
     attestations,
@@ -19,6 +22,7 @@ from orch import (
     codex_hardened,
     codex_rules,
     evidence_collection,
+    provider_policy,
     provider_transport,
 )
 from orch.agents import ClaudeBackend, run_agent
@@ -32,40 +36,145 @@ from orch.profiles import AgentProfile
 from orch.store import Store
 
 
-def test_hardened_runtime_gate_precedes_account_access():
+@pytest.fixture
+def candidate_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(provider_policy, "SANDBOX_TEMP_ROOTS", ())
+    path = tmp_path / "provider-policy.json"
+    document = {"version": 1, **codex_hardened.policy_context(), "reviewed_at": int(time.time()) - 60,
+                "expires_at": int(time.time()) + 3600, "destinations": [
+                    {"authority": "chatgpt.com", "port": 443, "address": "1.1.1.1",
+                     "provenance": "disposable transport fixture"}]}
+    return path, document
+
+
+def write_policy(path, document):
+    replacement = path.with_suffix(".pending")
+    replacement.touch(mode=0o600)
+    replacement.write_text(json.dumps(document))
+    replacement.replace(path)
+    return provider_policy.Selection(path, provider_policy._parse(path.read_bytes()).sha256)
+
+
+def test_hardened_runtime_gate_precedes_account_access(tmp_path):
     contract = codex_capability.CONTRACTS["0.174.0"]
     capability = codex_capability.Capability(installed=True, contract=contract, path=Path("/reviewed/codex"),
-                                             binary_sha256=contract.binary_sha256)
-    with pytest.raises(RoutingUnavailable, match="codex_hardened_transport_unqualified"):
-        codex_hardened.qualify(capability)
+                                             binary_sha256=contract.binary_sha256, reason="supported")
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_provider_policy_missing"):
+        codex_hardened.qualify(capability, None, tmp_path)
+    with pytest.raises(RoutingUnavailable, match="codex_scope_configuration_unverified"):
+        codex_hardened.qualify(replace(capability, reason="codex_scope_configuration_unverified"), None, tmp_path)
     with pytest.raises(RoutingUnavailable, match="codex_hardened_runtime_unsupported"):
-        codex_hardened.qualify(replace(capability, contract=None))
+        codex_hardened.qualify(replace(capability, contract=None), None, tmp_path)
 
 
-def test_hardened_runtime_rechecks_digest_and_policy_deadline(monkeypatch):
-    contract = codex_capability.CONTRACTS["0.174.0"]
-    capability = codex_capability.Capability(installed=True, contract=contract, path=Path("/reviewed/codex"),
-                                             binary_sha256=contract.binary_sha256)
-    expired = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),), expires_at=time.time() - 1)
-    monkeypatch.setitem(codex_hardened.REVIEWED_TRANSPORT, contract.identifier, expired)
-    with pytest.raises(RoutingUnavailable, match="codex_hardened_transport_policy_expired_or_undated"):
-        codex_hardened.qualify(capability)
-    fresh = replace(expired, expires_at=time.time() + 60)
-    monkeypatch.setitem(codex_hardened.REVIEWED_TRANSPORT, contract.identifier, fresh)
+@pytest.mark.parametrize(("field", "value", "status"), [
+    ("runtime_contract", "codex-0.172.0-v1", "runtime_mismatch"),
+    ("broker_sha256", "0" * 64, "broker_mismatch"),
+    ("tls_ca_bundle_sha256", "0" * 64, "tls_mismatch"),
+    ("expires_at", 0, "policy_invalid"),
+    ("destinations", [], "policy_invalid"),
+])
+def test_provider_policy_rejects_incompatible_fields(candidate_policy, tmp_path, field, value, status):
+    path, document = candidate_policy
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    document[field] = value
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(document))
+    selection = provider_policy.Selection(path, None)
+    if status == "policy_invalid":
+        with pytest.raises(RoutingUnavailable, match=status):
+            codex_hardened.inspect_policy(selection, workspace)
+    else:
+        assert codex_hardened.inspect_policy(selection, workspace)[1].endswith(status)
 
-    class ReplacedExecutable:
-        executable_identity = ((), "changed")
 
-    monkeypatch.setattr(codex_hardened.ClosedParent, "inspect", lambda *args, **kwargs: ReplacedExecutable())
-    with pytest.raises(RoutingUnavailable, match="codex_hardened_executable_changed"):
-        codex_hardened.qualify(capability)
+@pytest.mark.parametrize(("field", "value"), [
+    ("address", "127.0.0.1"), ("address", "::1"), ("address", "2606:4700::1%zone"),
+    ("address", "10.0.0.1"), ("authority", "chatgpt.com:443"), ("authority", "example.com"),
+    ("port", 80), ("provenance", "control\ncharacters"),
+])
+def test_provider_policy_rejects_unsafe_destinations(candidate_policy, field, value):
+    _, document = candidate_policy
+    document["destinations"][0][field] = value
+    with pytest.raises(ValueError):
+        provider_policy._parse(json.dumps(document).encode())
+
+
+def test_provider_policy_origin_approval_expiry_and_atomic_replacement(candidate_policy, tmp_path, capsys):
+    path, document = candidate_policy
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    command = ["routing", "provider-policy", str(path), "-C", str(workspace)]
+    assert cli.main(command) == 2
+    assert json.loads(capsys.readouterr().out)["status"].endswith("missing")
+    approval = write_policy(path, document)
+    assert cli.main(command) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["status"].endswith("approval_missing") and observed["sha256"] == approval.approval
+    assert cli.main([*command, "--approve-provider-policy", approval.approval]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "approved"
+    alias = tmp_path / "alias"
+    alias.symlink_to(path)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(replace(approval, path=alias), workspace)
+    alias.unlink()
+    alias.hardlink_to(path)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(approval, workspace)
+    alias.unlink()
+    path.chmod(0o644)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(approval, workspace)
+    path.chmod(0o600)
+    parent_alias = tmp_path / "parent-alias"
+    parent_alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(replace(approval, path=parent_alias / path.name), workspace)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(replace(approval, path=Path("~other-user/policy.json")), workspace)
+    inside = write_policy(workspace / "candidate-policy.json", document)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(inside, workspace)
+    pending = path.with_suffix(".pending")
+    pending.write_text("{")
+    pending.chmod(0o600)
+    assert codex_hardened.inspect_policy(approval, workspace)[1] == "approved"
+    pending.replace(path)
+    with pytest.raises(RoutingUnavailable, match="policy_invalid"):
+        codex_hardened.inspect_policy(approval, workspace)
+    expired = write_policy(path, dict(document, expires_at=int(time.time()) - 1))
+    assert codex_hardened.inspect_policy(expired, workspace)[1].endswith("policy_expired")
+
+
+def test_policy_open_rejects_ancestor_replaced_with_symlink(candidate_policy, tmp_path, monkeypatch):
+    _, document = candidate_policy
+    workspace, ancestor, replacement = (tmp_path / name for name in ("workspace", "trusted", "replacement"))
+    workspace.mkdir()
+    for directory in (ancestor, replacement):
+        (directory / "private").mkdir(parents=True)
+        write_policy(directory / "private/policy.json", document)
+    selection = write_policy(ancestor / "private/policy.json", document)
+    real_open = os.open
+
+    def replace_ancestor(name, *args, **kwargs):
+        if name in ("trusted", ancestor / "private"):
+            ancestor.rename(tmp_path / "old-trusted")
+            ancestor.symlink_to(replacement, target_is_directory=True)
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_ancestor)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(selection, workspace)
 
 
 def no_network(address):
     raise AssertionError(f"unexpected externally dialled fixture address {address}")
 
 
-async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_path, monkeypatch, capsys):  # noqa: F811
+async def test_closed_parent_rules_with_scoped_receipt(
+    rules, saved_login, reviewed_runtime, candidate_policy, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
     cfg, snapshot, binary = rules
     workspace = cfg.cwd
     workspace.chmod(0o700)
@@ -76,33 +185,50 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     for cmd in (("init", "-q"), ("add", "candidate.py"), ("commit", "-qm", "fixture baseline")):
         await asyncio.to_thread(subprocess.run, ["/usr/bin/git", *cmd], env=env, cwd=workspace, check=True)
 
+    path, document = candidate_policy
+    approval = write_policy(path, document)
     cfg = replace(cfg, codex_auth="subscription", codex_request_profiles=(A,), profiles=[A], agents=1,
-                  codex_execution="hardened")
-    ordinary_cfg = replace(cfg, codex_execution=None)
-    ordinary_receipt, = await enroll(ordinary_cfg, snapshot, A)
+                  codex_execution="hardened", provider_policy=approval)
+    ordinary_cfg = replace(cfg, codex_execution=None, provider_policy=None)
+    ordinary_receipt = await attestations.verify_shared(ordinary_cfg, snapshot, A, .01, confirm=True,
+                                                        authentication="subscription",
+                                                        qualify_runtime=reviewed_runtime.identifier)
     saved_login.write_text("synthetic hardened login")
     helper = binary.parents[1] / "codex-resources/bwrap"
     helper.parent.mkdir(exist_ok=True)
     helper.write_text("#!/bin/sh\nexit 1\n")
     helper.chmod(0o700)
-    policy = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),))
-    parent = codex_hardened.ClosedParent.inspect(binary, transport=policy)
-    monkeypatch.setattr(provider_transport, "_dial", no_network)
-    monkeypatch.setattr(codex_hardened, "qualify", lambda cap: parent)
+    dials = []
+
+    def fixture_dial(address):
+        dials.append(address)
+        left, right = socket.socketpair()
+        with right:
+            right.sendall(b"fixture upstream")
+        return left
+
+    monkeypatch.setattr(provider_transport, "_dial", fixture_dial)
 
     def no_fallback(*args):
         pytest.fail("hardened invocation selected the ordinary launcher")
 
     monkeypatch.setattr(codex_account.Account, "launch", no_fallback)
+    hardened_quote = codex_rules.quote(snapshot, cfg, A).usd
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_verification_estimate_below_quote"):
+        await attestations.verify_shared(cfg, snapshot, A, hardened_quote / 2, confirm=True,
+                                         authentication="subscription", qualify_runtime=reviewed_runtime.identifier)
+    assert not dials
     capability = codex_capability.inspect(cfg)
     invocation = codex_rules.Invocation.resolve(cfg, capability, "subscription")
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_missing"
-    receipt, = await enroll(cfg, snapshot, A)
+    parent = invocation.parent
+    receipt = await attestations.verify_shared(cfg, snapshot, A, hardened_quote, confirm=True,
+                                                authentication="subscription",
+                                                qualify_runtime=reviewed_runtime.identifier)
     assert receipt["scope"] == "hardened_shared_edit"
     assert receipt["attestation"] != ordinary_receipt["attestation"]
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_request_verified"
     for changed in (replace(parent, mounts=(*parent.mounts, "/changed-fixture-policy")),
-                    replace(parent, transport=provider_transport.Policy((("fixture.invalid", "1.0.0.1"),))),
                     replace(parent, ca_sha256="changed-fixture-ca")):
         mismatch = attestations.shared_compatibility(cfg, snapshot, A, replace(invocation, parent=changed), time.time())
         assert mismatch["status"] == "attestation_invocation_changed"
@@ -131,6 +257,7 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     command = [
         "--db", str(execution), "run", "--workspace", "shared", "--topology", "fanout",
         "--router", "rules", "--backend", "codex", "--codex-execution", "hardened", "--codex-auth", "subscription",
+        "--provider-policy", str(path), "--approve-provider-policy", approval.approval,
         "--agent", A.spec, "--planner", A.spec, "--allow-codex-request", A.spec, "--agents", "1",
         "--max-tasks", "1", "--max-attempts", "1", "--max-cost", "1", "--no-tui",
         "--registry", str(trusted_registry), "-C", str(workspace),
@@ -168,6 +295,82 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
     with closing(Store(evidence, read_only=True)) as store:
         assert list(validated_records(store.conn)) == [(record, [label])]
     assert saved_login.read_text() == "synthetic hardened login"
+    assert dials and set(dials) == {"1.1.1.1"}
+
+    document["destinations"][0]["address"] = "1.0.0.1"
+    replacement = write_policy(path, document)
+    with pytest.raises(RoutingUnavailable, match="provider_policy_mismatch"):
+        invocation.require_current(cfg)
+    with pytest.raises(RoutingUnavailable, match="provider_policy_mismatch"):
+        codex_rules.Invocation.resolve(cfg, capability, "subscription")
+    changed_cfg = replace(cfg, provider_policy=replacement)
+    changed = codex_rules.Invocation.resolve(changed_cfg, capability, "subscription")
+    assert attestations.shared_compatibility(changed_cfg, snapshot, A, changed, time.time())["status"] == (
+        "attestation_invocation_changed")
+    flags = ["--auth", "subscription", "--codex-execution", "hardened", "--provider-policy", str(path),
+             "--approve-provider-policy", replacement.approval, "--registry", str(trusted_registry),
+             "-C", str(workspace), "--agent", A.spec]
+    capabilities = ["routing", "capabilities", *flags, "--json"]
+    capsys.readouterr()
+    assert await asyncio.to_thread(cli.main, capabilities) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["account_binding"] == "account_binding_available"
+    assert report["provider_policy_sha256"] == replacement.approval
+    assert report["profiles"][0]["status"] == "attestation_invocation_changed"
+    assert await asyncio.to_thread(cli.main, ["routing", "verify", *flags, "--scope", "shared-edit",
+                                              "--qualify-runtime", reviewed_runtime.identifier,
+                                              "--estimate-usd", str(hardened_quote), "--confirm-model-call"]) == 0
+    assert json.loads(capsys.readouterr().out)["scope"] == "hardened_shared_edit"
+    assert attestations.shared_compatibility(changed_cfg, snapshot, A, changed, time.time())["status"] == (
+        "attestation_request_verified")
+    assert set(dials) == {"1.1.1.1", "1.0.0.1"}
+
+    document["destinations"].append({**document["destinations"][0], "authority": "us.chatgpt.com"})
+    document["destinations"].pop(0)
+    # The fixture origin is the default authority. Exercise the account binding
+    # independently of fixture traffic by returning a validated no-refresh reply.
+    regional = write_policy(path, document)
+    with monkeypatch.context() as patch:
+        def local_account(*args, **kwargs):
+            assert args[2][-1]["params"] == {"refreshToken": False}
+            return {"account": {"type": "chatgpt"}, "userId": "fixture-user", "workspaceRouting": {
+                "chatgptAccountId": "fixture-account", "backendOrigin": "https://chatgpt.com",
+                "accountRoutingOverride": "NO_CONSTRAINT"}}
+
+        patch.setattr(codex_capability, "rpc_account", local_account)
+        with pytest.raises(RoutingUnavailable, match="provider_account_context_mismatch"):
+            codex_rules.Invocation.resolve(replace(cfg, provider_policy=regional), capability, "subscription")
+
+
+def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
+    binary_dir, helpers, workspace, runtime = (
+        tmp_path / name for name in ("bin", "codex-resources", "workspace", "runtime"))
+    for directory in (binary_dir, helpers, workspace, runtime):
+        directory.mkdir(mode=0o700)
+    executable, helper, login = binary_dir / "codex", helpers / "bwrap", tmp_path / "login"
+    for path in (executable, helper):
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o700)
+    login.touch(mode=0o600)
+    ca = tmp_path / "ca"
+    ca.write_bytes(b"approved CA")
+    monkeypatch.setattr(codex_hardened, "_ca_contents", ca.read_bytes)
+
+    @contextmanager
+    def replace_ca(root, policy):
+        ca.write_bytes(b"replacement CA")
+        yield root / "p.sock"
+
+    monkeypatch.setattr(provider_transport, "broker", replace_ca)
+    policy = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),))
+    parent = codex_hardened.ClosedParent.inspect(executable, transport=policy)
+    account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))
+    with parent.command([str(executable)], workspace, runtime, account, read_only=True) as (argv, fds):
+        index = argv.index("--ro-bind-data")
+        descriptor = int(argv[index + 1])
+        assert descriptor in fds and argv[index + 2] == str(codex_hardened.CA_BUNDLE)
+        assert os.pread(descriptor, 64, 0) == b"approved CA"
+        assert ca.read_bytes() == b"replacement CA"
 
 
 async def test_cancel_reaps_parent_and_transport(tmp_path, monkeypatch):

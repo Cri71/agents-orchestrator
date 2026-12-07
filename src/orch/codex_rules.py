@@ -47,14 +47,14 @@ class Invocation:
     parent: codex_hardened.ClosedParent | None = None
 
     @classmethod
-    def resolve(cls, cfg, capability, authentication, *, hardened=False):
+    def resolve(cls, cfg, capability, authentication, *, hardened=False, provider_policy=None):
         from .codex_account import resolve
 
         if cfg.codex_execution is None and not hardened:
             return cls(capability, resolve(cfg, capability, authentication))
         if authentication != "subscription":
             raise RoutingUnavailable("codex_hardened_subscription_required")
-        parent = codex_hardened.qualify(capability)
+        parent = codex_hardened.qualify(capability, provider_policy or cfg.provider_policy, cfg.cwd)
         return cls(capability, resolve(cfg, capability, authentication, parent=parent), parent)
 
     @property
@@ -71,6 +71,8 @@ class Invocation:
         if changes := self.context_changes(cfg):
             raise InvocationContextChanged(changes)
         codex.require_scope(self.capability, self.account.mode, "shared-edit")
+        if self.parent is not None:
+            self.parent.require_current_policy()
 
 
 def project_check(cwd: Path):
