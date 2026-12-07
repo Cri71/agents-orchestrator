@@ -32,6 +32,26 @@ EXIT_BUDGET = 3  # --max-cost stopped the run before every task ran
 EXIT_USAGE_LIMIT = 4  # an agent CLI hit the account's usage limit
 
 
+def _provider_policy_options(parser, *, inspect=False):
+    parser.add_argument("policy" if inspect else "--provider-policy", type=Path,
+                        help="absolute path to an operator-owned hardened CONNECT policy",
+                        **({"nargs": "?"} if inspect else {}))
+    parser.add_argument("--approve-provider-policy", metavar="SHA256",
+                        help="explicitly approve the exact reviewed canonical provider policy")
+
+
+def _provider_selection(args):
+    from .provider_policy import Selection
+
+    if args.provider_policy is None:
+        if args.approve_provider_policy is not None:
+            raise ValueError("--approve-provider-policy requires --provider-policy")
+        return None
+    if args.codex_execution != "hardened":
+        raise ValueError("--provider-policy requires --codex-execution hardened")
+    return Selection(args.provider_policy, args.approve_provider_policy)
+
+
 def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--router", choices=("off", "shadow", "rules", "adaptive"), default="off",
                    help="observe model selection or opt in to live rules routing (default: off)")
@@ -55,6 +75,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--codex-auth", choices=("subscription", "api-key"))
     p.add_argument("--codex-execution", choices=("hardened",),
                    help="require the separately qualified hardened subscription launcher")
+    _provider_policy_options(p)
     p.add_argument("--allow-codex-request", action="append", default=[], metavar="CODEX:MODEL:EFFORT",
                    help="approve this exact Rules profile with unknown provider-served identity")
     p.add_argument("--codex-input-tokens", default=100_000, type=int, help="per-attempt API-equivalent input estimate")
@@ -338,10 +359,16 @@ def build_parser() -> argparse.ArgumentParser:
                               help="inspect account binding for shared-edit verification")
     capabilities.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     capabilities.add_argument("--json", action="store_true")
+    capabilities.add_argument("--codex-execution", choices=("hardened",))
+    _provider_policy_options(capabilities)
+    policy = routing_commands.add_parser("provider-policy", help="inspect a hardened provider policy without connecting")
+    _provider_policy_options(policy, inspect=True)
+    policy.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
     verify_access.add_argument("--auth", choices=("api-key", "subscription"), help="required for Codex verification")
     verify_access.add_argument("--codex-execution", choices=("hardened",))
+    _provider_policy_options(verify_access)
     verify_access.add_argument("--qualify-runtime", metavar="CONTRACT",
                                help="confirm the exact reviewed runtime contract for a newer shared-edit verifier")
     verify_access.add_argument("--scope", choices=("disposable-read-only", "shared-edit"),
@@ -860,6 +887,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             router=args.router,
             codex_request_profiles=tuple(p for spec in args.allow_codex_request for p in parse_spec(spec)),
             codex_auth=args.codex_auth, codex_execution=args.codex_execution,
+            provider_policy=_provider_selection(args),
             codex_input_tokens=args.codex_input_tokens,
             codex_output_tokens=args.codex_output_tokens,
             registry_path=args.registry,
@@ -964,6 +992,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
         return cmd_prospective(args)
     if args.routing_cmd in ("validate", "evaluate", "promotion-status"):
         return cmd_adaptive_analysis(args)
+    if args.routing_cmd == "provider-policy":
+        return _cmd_provider_policy(args)
     if args.routing_cmd == "capabilities":
         return _cmd_codex_capabilities(args)
     if args.routing_cmd == "isolation-check":
@@ -983,6 +1013,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
 
         diagnostics = None
         try:
+            selection = _provider_selection(args)
             profiles = parse_spec(args.agent)
             if len(profiles) != 1:
                 raise ValueError("--agent must specify one exact profile")
@@ -1016,7 +1047,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     verifier = attestations.verify_shared
                     options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime)
                     if args.codex_execution:
-                        options["hardened"] = True
+                        options.update(hardened=True, provider_policy=selection)
                 outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd, **options))
             else:
                 if args.auth or args.scope:
@@ -1068,11 +1099,35 @@ def cmd_routing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_provider_policy(args: argparse.Namespace) -> int:
+    from . import codex_hardened, provider_policy
+    from .live_routing import RoutingUnavailable
+
+    try:
+        if args.policy is None:
+            if args.approve_provider_policy is not None:
+                raise RoutingUnavailable("codex_hardened_provider_policy_missing")
+            report = {"status": "no_policy_selected", "required_context": codex_hardened.policy_context()}
+        else:
+            policy, status = codex_hardened.inspect_policy(
+                provider_policy.Selection(args.policy, args.approve_provider_policy), args.cwd)
+            report = {"status": status, "sha256": policy.sha256, "policy": json.loads(policy.canonical)}
+    except (OSError, RoutingUnavailable, RuntimeError) as exc:
+        report = {"status": str(exc) if isinstance(exc, RoutingUnavailable)
+                  else "codex_hardened_provider_context_unavailable"}
+    print(json.dumps(report, indent=2))
+    return 0 if report["status"] in ("approved", "no_policy_selected",
+                                    "codex_hardened_provider_policy_approval_missing") else 2
+
+
 def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
     from . import attestations, codex_capability, registry
     from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable
 
     try:
+        selection = _provider_selection(args)
+        if args.codex_execution and (args.auth != "subscription" or args.attestation):
+            raise ValueError("hardened capability inspection requires --auth subscription without --attestation")
         cfg = Config(cwd=args.cwd.resolve(), workspace="shared")
         profiles = tuple(dict.fromkeys(p for spec in args.agent for p in parse_spec(spec)))
         if any(p.backend != "codex" for p in profiles):
@@ -1091,7 +1146,11 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
 
                 try:
                     project_check(cfg.cwd)
-                    invocation = Invocation(capability, resolve(cfg, capability, args.auth))
+                    if args.codex_execution:
+                        invocation = Invocation.resolve(cfg, capability, args.auth, hardened=True,
+                                                        provider_policy=selection)
+                    else:
+                        invocation = Invocation(capability, resolve(cfg, capability, args.auth))
                     auth_status = "account_binding_available"
                 except RoutingUnavailable as exc:
                     auth_status = str(exc)
@@ -1112,6 +1171,9 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
             if args.auth:
                 report.update(authentication=args.auth, account_binding=auth_status,
                               subscription_quota=None)
+                if args.codex_execution:
+                    report["codex_execution"] = "hardened"
+                    report["provider_policy_sha256"] = invocation.parent.provider_sha256 if invocation else None
                 if context_changes:
                     report["context_changes"] = list(context_changes)
     except (OSError, ValueError, RoutingUnavailable, KeyError, TypeError, RecursionError) as exc:

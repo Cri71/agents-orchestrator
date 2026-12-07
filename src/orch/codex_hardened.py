@@ -8,36 +8,49 @@ import platform
 import stat
 import sys
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import isolation, provider_transport
+from . import isolation, provider_policy, provider_transport
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
 
 POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
 RUNTIME = "codex-0.174.0-linux-musl-v1"
 CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
-# A contract entry requires an independently reviewed authority and address policy,
-# including account-mode prerequisites. Fixture policies are never supplied here.
-REVIEWED_TRANSPORT: dict[str, provider_transport.Policy] = {}
 
 
-def qualify(capability):
-    """No real subscription transport has passed qualification for this policy."""
+def policy_context():
+    return {"runtime_contract": RUNTIME,
+            "broker_sha256": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
+            "tls_ca_bundle_sha256": _ca_digest()}
+
+
+def inspect_policy(selection, workspace):
+    policy = provider_policy.load(selection, workspace)
+    context = policy_context()
+    return policy, policy.status(selection, runtime=context["runtime_contract"], broker=context["broker_sha256"],
+                                 ca_bundle=context["tls_ca_bundle_sha256"])
+
+
+def qualify(capability, selection, workspace):
     if (not capability.contract or capability.contract.identifier != RUNTIME
+            or not capability.contract.binary_sha256
             or capability.binary_sha256 != capability.contract.binary_sha256
             or capability.path is None):
         raise RoutingUnavailable("codex_hardened_runtime_unsupported")
-    policy = REVIEWED_TRANSPORT.get(capability.contract.identifier)
-    if policy is None:
-        raise RoutingUnavailable("codex_hardened_transport_unqualified")
-    if policy.expires_at is None or not policy.current():
-        raise RoutingUnavailable("codex_hardened_transport_policy_expired_or_undated")
-    parent = ClosedParent.inspect(capability.path, transport=policy)
+    policy, status = inspect_policy(selection, workspace)
+    if status != "approved":
+        raise RoutingUnavailable(status)
+    parent = ClosedParent.inspect(capability.path, transport=policy.transport)
     if parent.executable_identity[1] != capability.binary_sha256:
         raise RoutingUnavailable("codex_hardened_executable_changed")
-    return parent
+    status = policy.status(selection, runtime=RUNTIME, broker=dict(parent.implementation)["transport_source"],
+                           ca_bundle=parent.ca_sha256)
+    if status != "approved":
+        raise RoutingUnavailable(status)
+    return replace(parent, provider_selection=selection, provider_workspace=workspace,
+                   provider_sha256=policy.sha256)
 
 
 def validate_run_paths(cfg):
@@ -101,6 +114,10 @@ class ClosedParent:
     transport: provider_transport.Policy | None = None
     ca_sha256: str | None = None
 
+    provider_selection: provider_policy.Selection | None = None
+    provider_workspace: Path | None = None
+    provider_sha256: str | None = None
+
     @classmethod
     def inspect(cls, executable, *, transport=None):
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
@@ -123,8 +140,18 @@ class ClosedParent:
             **dict(self.implementation),
             "tls_ca_bundle": self.ca_sha256,
             "provider_destinations": [list(item) for item in self.transport.destinations] if self.transport else None,
+            "provider_policy_sha256": self.provider_sha256,
             "provider_expires_at": self.transport.expires_at if self.transport else None,
         }
+
+    def require_current_policy(self):
+        if self.provider_selection is None:
+            return
+        policy, status = inspect_policy(self.provider_selection, self.provider_workspace)
+        if status != "approved":
+            raise RoutingUnavailable(status)
+        if policy.sha256 != self.provider_sha256 or policy.transport != self.transport:
+            raise RoutingUnavailable("codex_hardened_provider_policy_mismatch")
 
     @contextmanager
     def command(self, argv, workspace, root, account, *, read_only):
@@ -139,6 +166,7 @@ class ClosedParent:
                 (isolation.BWRAP, self.launcher_identity))):
             raise RoutingUnavailable("codex_hardened_executable_changed")
         try:
+            self.require_current_policy()
             if _implementation_binding() != self.implementation:
                 raise RoutingUnavailable("codex_hardened_launcher_changed")
             if self.transport is not None and not self.transport.current():
