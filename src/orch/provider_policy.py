@@ -84,7 +84,7 @@ def _parse(raw):
 def load(selection, workspace):
     if selection is None:
         raise RoutingUnavailable("codex_hardened_provider_policy_missing")
-    path = selection.path.expanduser()
+    path = selection.path
     if not path.is_absolute() or ".." in path.parts or not path.name:
         raise RoutingUnavailable("codex_hardened_provider_policy_origin_untrusted")
     try:

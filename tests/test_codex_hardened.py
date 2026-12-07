@@ -57,9 +57,11 @@ def write_policy(path, document):
 def test_hardened_runtime_gate_precedes_account_access(tmp_path):
     contract = codex_capability.CONTRACTS["0.174.0"]
     capability = codex_capability.Capability(installed=True, contract=contract, path=Path("/reviewed/codex"),
-                                             binary_sha256=contract.binary_sha256)
+                                             binary_sha256=contract.binary_sha256, reason="supported")
     with pytest.raises(RoutingUnavailable, match="codex_hardened_provider_policy_missing"):
         codex_hardened.qualify(capability, None, tmp_path)
+    with pytest.raises(RoutingUnavailable, match="codex_scope_configuration_unverified"):
+        codex_hardened.qualify(replace(capability, reason="codex_scope_configuration_unverified"), None, tmp_path)
     with pytest.raises(RoutingUnavailable, match="codex_hardened_runtime_unsupported"):
         codex_hardened.qualify(replace(capability, contract=None), None, tmp_path)
 
@@ -124,6 +126,12 @@ def test_provider_policy_origin_approval_expiry_and_atomic_replacement(candidate
     with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
         provider_policy.load(approval, workspace)
     path.chmod(0o600)
+    parent_alias = tmp_path / "parent-alias"
+    parent_alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(replace(approval, path=parent_alias / path.name), workspace)
+    with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
+        provider_policy.load(replace(approval, path=Path("~other-user/policy.json")), workspace)
     inside = write_policy(workspace / "candidate-policy.json", document)
     with pytest.raises(RoutingUnavailable, match="origin_untrusted"):
         provider_policy.load(inside, workspace)

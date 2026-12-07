@@ -21,9 +21,12 @@ CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
 def policy_context():
-    return {"runtime_contract": RUNTIME,
-            "broker_sha256": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
-            "tls_ca_bundle_sha256": _ca_digest()}
+    try:
+        return {"runtime_contract": RUNTIME,
+                "broker_sha256": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
+                "tls_ca_bundle_sha256": _ca_digest()}
+    except (isolation.IsolationUnavailable, OSError):
+        raise RoutingUnavailable("codex_hardened_provider_context_unavailable") from None
 
 
 def inspect_policy(selection, workspace):
@@ -39,6 +42,8 @@ def qualify(capability, selection, workspace):
             or capability.binary_sha256 != capability.contract.binary_sha256
             or capability.path is None):
         raise RoutingUnavailable("codex_hardened_runtime_unsupported")
+    if capability.reason != "supported":
+        raise RoutingUnavailable(capability.reason)
     policy, status = inspect_policy(selection, workspace)
     if status != "approved":
         raise RoutingUnavailable(status)
