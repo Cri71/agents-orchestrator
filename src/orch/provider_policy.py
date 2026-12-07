@@ -7,7 +7,9 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,15 +83,38 @@ def _parse(raw):
     return ReviewedPolicy(canonical, hashlib.sha256(canonical).hexdigest(), policy)
 
 
+@contextmanager
+def _trusted_directory(path):
+    # Validate the directories we actually traverse, even during rename or replacement.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        trusted = {os.fstat(fd).st_uid, os.getuid()}
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid not in trusted or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+                raise ValueError
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def load(selection, workspace):
     if selection is None:
         raise RoutingUnavailable("codex_hardened_provider_policy_missing")
     path = selection.path
-    if not path.is_absolute() or ".." in path.parts or not path.name:
+    if path.anchor != "/" or ".." in path.parts or not path.name:
         raise RoutingUnavailable("codex_hardened_provider_policy_origin_untrusted")
     try:
-        registry._safe_state_path(path.parent, (workspace.resolve(strict=True), *SANDBOX_TEMP_ROOTS))
-        with registry._state_dir(path.parent) as directory, registry._state_file(path.name, directory) as stream:
+        if any(path.parent.is_relative_to(root) for root in (workspace.resolve(strict=True), *SANDBOX_TEMP_ROOTS)):
+            raise ValueError
+        with _trusted_directory(path.parent) as directory, registry._state_file(path.name, directory) as stream:
             identity = os.fstat(stream.fileno())
             if identity.st_mode & 0o077:
                 raise ValueError

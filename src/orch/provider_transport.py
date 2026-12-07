@@ -197,6 +197,9 @@ class _Connect(socketserver.BaseRequestHandler):
             client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             return
         with upstream:
+            if not self.server.policy.current():
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                return
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if payload:
                 upstream.sendall(payload)

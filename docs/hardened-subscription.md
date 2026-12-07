@@ -42,7 +42,9 @@ execution. An ordinary receipt has no hardened scope.
    `--approve-provider-policy "$APPROVED_DIGEST"` as a separate trusted CLI
    argument. The digest covers all fields in canonical JSON (sorted keys,
    compact separators, ASCII escaped Unicode and no trailing newline).
-   Capture the approved digest in a trusted runbook or operator record.
+   Capture the approved digest in a trusted runbook or operator record. The
+   digest verifies the selected content. Authorisation comes from the operator
+   who reviewed it and supplied that digest on a trusted command line.
    Do not derive the approval from the live file inside a launch command.
    Project configuration and environment variables cannot grant this authority.
 4. Check status by running the same inspection with the approved digest. Renew
@@ -51,7 +53,8 @@ execution. An ordinary receipt has no hardened scope.
    approving its new digest. Never reuse the previous approval or receipt.
    No package rebuild or unrelated configuration change is needed. Keep draft
    files and the last reviewed copy for audit; existing tunnels keep their
-   normal bounds and new tunnels stop opening after expiry.
+   normal bounds. The broker checks expiry before dialing and again before
+   returning success, so an upstream dial that finishes after expiry is refused.
 
 
 ## Boundary and recording
@@ -71,7 +74,10 @@ Each approved transport uses an exact authority-to-public-IP policy for HTTPS po
 The CONNECT boundary enforces the approved authority and numeric peer before the tunnel opens. It cannot authenticate the encrypted HTTP authority, request path or WebSocket frames. On a shared address, the peer can serve multiple TLS identities. The trusted pinned client must verify the expected certificate and hostname and use the intended subscription endpoint. A new connection after a redirect is checked against the same allowlist. The broker does not decrypt TLS, inspect SNI or treat a successful fixture TLS handshake as genuine Codex subscription qualification.
 
 The immutable approved address set drives the broker. Launch revalidates the
-selected file and installed identities before broker startup. An atomic
+selected file and installed identities before broker startup. Policy traversal
+opens each checked directory by descriptor and refuses symlinks. Bubblewrap
+mounts the CA bytes checked at launch rather than reopening the mutable host
+path. An atomic
 replacement cannot switch the in-memory policy behind an admitted invocation.
 Changes to pins, expiry, provenance, runtime, broker or TLS trust bundle
 invalidate incompatible receipts. No network resolution occurs during launch.
@@ -91,7 +97,7 @@ Real account routing and authenticated transport remain to be verified. A fixtur
 
 ## Prospective acceptance and rollback
 
-After the reviewed production address policy and account binding pass call-free qualification, obtain separate approval for one High shared-edit verification under the hardened scope, then one disposable High-only Rules task with one Worker, mandatory Reviewer, no exploration and a frozen independent evaluator. Allow zero verification retries. Stop on missing proof, configuration mismatch, receipt rejection, unqualified transport or an integrity failure. Check functional outcome, delivered file scope and automatic sealed observation and label ingestion. At the historical quote of USD 0.065 per launch, the expected four launches are USD 0.260 and the ceiling of five (one allowed Planner retry) is USD 0.325 API-equivalent. Confirm the Registry quote at approval time.
+After the reviewed production address policy and account binding pass call-free qualification, obtain separate approval for one High shared-edit verification under the hardened scope. The verifier requires an explicit model-call confirmation and a planning estimate at or above the current Registry quote, and can issue the first hardened receipt. A separate approval is required for one disposable High-only Rules task with one Worker, mandatory Reviewer, no exploration and a frozen independent evaluator. Allow zero verification retries. Stop on missing proof, configuration mismatch, receipt rejection, unqualified transport or an integrity failure. Check functional outcome, delivered file scope and automatic sealed observation and label ingestion. At the historical quote of USD 0.065 per launch, the expected four launches are USD 0.260 and the ceiling of five (one allowed Planner retry) is USD 0.325 API-equivalent. Confirm the Registry quote at approval time.
 
 For rollback, omit the hardened option and use the existing ordinary qualified path. Preserve database history, archives and labels. Phase 10C must wait for genuine hardened qualification. A suitable initial objective is a small deterministic argument-validation test in a separate candidate checkout, with no production installation or self-merging. Genuine Low alternative dispatch and scope-clean controlled-exploration acceptance remain outstanding.
 

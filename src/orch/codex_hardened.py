@@ -10,6 +10,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from . import isolation, provider_policy, provider_transport
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
@@ -95,9 +96,13 @@ def _identity(path):
         raise RoutingUnavailable("codex_hardened_executable_untrusted") from exc
 
 
-def _ca_digest():
+def _ca_contents():
     isolation._system_path(CA_BUNDLE)
-    return hashlib.sha256(CA_BUNDLE.read_bytes()).hexdigest()
+    return CA_BUNDLE.read_bytes()
+
+
+def _ca_digest():
+    return hashlib.sha256(_ca_contents()).hexdigest()
 
 
 def _implementation_binding():
@@ -203,14 +208,20 @@ class ClosedParent:
                 args += ["--setenv", key, value]
             with ExitStack() as resources:
                 fd = resources.enter_context(isolation._offline_filter(native_parent=True))
+                pass_fds = (fd,)
                 if self.transport is not None:
-                    if _ca_digest() != self.ca_sha256:
+                    ca = _ca_contents()
+                    if hashlib.sha256(ca).hexdigest() != self.ca_sha256:
                         raise RoutingUnavailable("codex_hardened_ca_bundle_changed")
                     endpoint = resources.enter_context(provider_transport.broker(root, self.transport))
                     bootstrap = "/orch-provider-transport.py"
-                    args += ["--ro-bind", str(CA_BUNDLE), str(CA_BUNDLE),
+                    bundle = resources.enter_context(TemporaryFile())
+                    bundle.write(ca)
+                    bundle.seek(0)
+                    pass_fds += (bundle.fileno(),)
+                    args += ["--ro-bind-data", str(bundle.fileno()), str(CA_BUNDLE),
                              "--ro-bind", provider_transport.__file__, bootstrap]
                     argv = ["/usr/bin/python3", "-I", bootstrap, str(endpoint), *argv]
-                yield [*args, "--seccomp", str(fd), "--", *argv], (fd,)
+                yield [*args, "--seccomp", str(fd), "--", *argv], pass_fds
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_boundary_unavailable") from exc
