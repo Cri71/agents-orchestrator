@@ -31,6 +31,9 @@ def upstream(tmp_path, monkeypatch):
             if cmd == b"GET /health HTTP/1.1\r\n":
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
             elif cmd == b"GET /stream HTTP/1.1\r\n":
+                assert headers[b"upgrade"] == b"websocket"
+                assert headers[b"connection"] == b"Upgrade"
+                assert headers[b"sec-websocket-version"] == b"13"
                 accept = base64.b64encode(hashlib.sha1(
                     headers[b"sec-websocket-key"] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11", usedforsecurity=False,
                 ).digest())
@@ -89,12 +92,18 @@ def test_broker_passes_https_and_websocket_preserving_tls(tmp_path, monkeypatch)
         assert calls == []
         for path in ("/health", "/stream"):
             with _connect(endpoint) as raw, tls.wrap_socket(raw, server_hostname="fixture.invalid") as peer:
-                peer.sendall(f"GET {path} HTTP/1.1\r\nHost: fixture.invalid\r\n".encode() +
-                             b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                request = f"GET {path} HTTP/1.1\r\nHost: fixture.invalid\r\n".encode()
+                if path == "/stream":
+                    request += (b"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                peer.sendall(request + b"\r\n")
                 with peer.makefile("rb") as stream:
                     status = stream.readline(128)
-                    while stream.readline(256) not in (b"\r\n", b""):
-                        pass
+                    headers = []
+                    while (line := stream.readline(256)) not in (b"\r\n", b""):
+                        headers.append(line)
+                    if path == "/stream":
+                        assert b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" in headers
                     assert stream.read(2 if path == "/health" else 4) == (
                         b"OK" if path == "/health" else b"\x81\x02OK")
                     assert status.startswith(b"HTTP/1.1 " + (b"200" if path == "/health" else b"101"))
@@ -117,3 +126,90 @@ def test_broker_shutdown_interrupts_incomplete_request(tmp_path):
             pass
     assert not endpoint.exists()
     assert time.monotonic() - started < 3
+
+
+def test_broker_rejects_malformed_and_conflicting_connect_headers(tmp_path, monkeypatch):
+    calls = []
+
+    def dial(address):
+        calls.append(address)
+        raise OSError
+
+    monkeypatch.setattr(transport, "_dial", dial)
+    start = b"CONNECT fixture.invalid:443 HTTP/1.1"
+    invalid = (
+        b"Host: other.invalid:443",
+        b"Host: fixture.invalid:443\r\nHost: fixture.invalid:443",
+        b"Host : fixture.invalid:443",
+        b" User-Agent: fixture",
+        b"X-Invalid: abc\x00def",
+        b"Transfer-Encoding: chunked",
+        b"Content-Length: 5",
+        b"header without a colon",
+        b"X-Long: " + b"x" * transport.HEADER_LIMIT,
+    )
+    with transport.broker(tmp_path, transport.Policy((("fixture.invalid", "1.1.1.1"),))) as endpoint:
+        for headers in invalid:
+            _connect(endpoint, start + b"\r\n" + headers, expected=b"403").close()
+    assert calls == []
+
+
+def test_partial_broker_startup_unlinks_its_endpoint(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    chmod = Path.chmod
+
+    def deny(path, mode):
+        if path == tmp_path / "p.sock":
+            raise PermissionError("fixture startup failure")
+        chmod(path, mode)
+
+    monkeypatch.setattr(Path, "chmod", deny)
+    with pytest.raises(PermissionError, match="fixture startup failure"), transport.broker(
+        tmp_path, transport.Policy((("fixture.invalid", "1.1.1.1"),)),
+    ):
+        pytest.fail("a partially started broker was yielded")
+    assert not (tmp_path / "p.sock").exists()
+
+
+def test_expired_policy_rejects_new_connect_without_dialling(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(transport.time, "time", lambda: clock[0])
+
+    def unexpected_dial(address):
+        pytest.fail(f"expired policy dialled {address}")
+
+    monkeypatch.setattr(transport, "_dial", unexpected_dial)
+    policy = transport.Policy((("fixture.invalid", "1.1.1.1"),), expires_at=101)
+    with transport.broker(tmp_path, policy) as endpoint:
+        clock[0] = 101
+        _connect(endpoint, expected=b"403").close()
+    with pytest.raises(OSError, match="provider_policy_expired"), transport.broker(tmp_path, policy):
+        pytest.fail("expired broker was yielded")
+
+
+def test_broker_rejects_excess_connections_without_dialling(tmp_path, monkeypatch):
+    monkeypatch.setattr(transport, "MAX_CONNECTIONS", 1)
+    calls = []
+    pending, peer = socket.socketpair()
+
+    def dial(address):
+        calls.append(address)
+        return pending
+
+    monkeypatch.setattr(transport, "_dial", dial)
+    policy = transport.Policy((("fixture.invalid", "1.1.1.1"),))
+    with pending, peer, transport.broker(tmp_path, policy) as endpoint, _connect(endpoint) as active:
+        with socket.socket(socket.AF_UNIX) as excess:
+            excess.settimeout(2)
+            excess.connect(str(endpoint))
+            try:
+                assert excess.recv(1) == b""
+            except ConnectionResetError:
+                pass
+        active.sendall(b"a")
+        peer.settimeout(2)
+        assert peer.recv(1) == b"a"
+        peer.sendall(b"b")
+        assert active.recv(1) == b"b"
+    assert calls == ["1.1.1.1"] and not endpoint.exists()

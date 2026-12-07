@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import select
@@ -22,6 +23,8 @@ IDLE_TIMEOUT = 30
 MAX_LIFETIME = 600
 MAX_CONNECTIONS = 8
 PUBLIC_IPV6 = ipaddress.ip_network("2000::/3")
+HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+HEADER_VALUE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*")
 HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 
 
@@ -30,8 +33,11 @@ class Policy:
     """Reviewed exact authorities and public numeric destinations. No runtime DNS."""
 
     destinations: tuple[tuple[str, str], ...]
+    expires_at: float | None = None
 
     def __post_init__(self):
+        if self.expires_at is not None and (not math.isfinite(self.expires_at) or self.expires_at <= 0):
+            raise ValueError("provider_expiry_invalid")
         if not self.destinations or len({host for host, _ in self.destinations}) != len(self.destinations):
             raise ValueError("provider_authorities_invalid")
         for host, address in self.destinations:
@@ -45,7 +51,12 @@ class Policy:
                     or not public):
                 raise ValueError("provider_destination_invalid")
 
+    def current(self):
+        return self.expires_at is None or time.time() < self.expires_at
+
     def address(self, authority):
+        if not self.current():
+            return None
         for host, address in self.destinations:
             if authority == f"{host}:443".encode("ascii"):
                 return address
@@ -81,6 +92,10 @@ def _tunnel(left, right, stopping):
             target = peers[source]
             block = source.recv(65536)
             if block:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                target.settimeout(min(CONNECT_TIMEOUT, remaining))
                 target.sendall(block)
             else:
                 target.shutdown(socket.SHUT_WR)
@@ -90,12 +105,12 @@ def _tunnel(left, right, stopping):
 class _Server(socketserver.ThreadingMixIn):
     daemon_threads = False
 
-    def __init__(self, *args):
+    def __init__(self, *args, **kwargs):
         self.stopping = threading.Event()
         self._limit = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._clients = set()
         self._lock = threading.Lock()
-        super().__init__(*args)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, client, address):
         if not self._limit.acquire(blocking=False):
@@ -133,6 +148,30 @@ class _Server(socketserver.ThreadingMixIn):
         pass
 
 
+def _connect_authority(header):
+    line, *headers = header.split(b"\r\n")
+    request = line.split(b" ")
+    if len(request) != 3 or request[0] != b"CONNECT" or request[2] not in (b"HTTP/1.0", b"HTTP/1.1"):
+        return None
+    authority = request[1]
+    seen = set()
+    for field in headers:
+        name, sep, value = field.partition(b":")
+        if not sep or not HEADER_NAME.fullmatch(name) or not HEADER_VALUE.fullmatch(value):
+            return None
+        name = name.lower()
+        value = value.strip(b" \t")
+        if name in (b"host", b"content-length", b"transfer-encoding"):
+            if name in seen or name == b"transfer-encoding":
+                return None
+            if name == b"host" and value not in (authority, authority.removesuffix(b":443")):
+                return None
+            if name == b"content-length" and value != b"0":
+                return None
+            seen.add(name)
+    return authority
+
+
 class _Connect(socketserver.BaseRequestHandler):
     def handle(self):
         client = self.request
@@ -147,10 +186,8 @@ class _Connect(socketserver.BaseRequestHandler):
             if not block:
                 return
             header.extend(block)
-        raw, end, payload = header.partition(b"\r\n\r\n")
-        request = raw.split(b"\r\n", 1)[0].split(b" ")
-        address = (self.server.policy.address(request[1]) if end and len(request) == 3
-                   and request[0] == b"CONNECT" and request[2] in (b"HTTP/1.0", b"HTTP/1.1") else None)
+        raw, end, payload = bytes(header).partition(b"\r\n\r\n")
+        address = self.server.policy.address(_connect_authority(raw)) if end else None
         if address is None:
             client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
             return
@@ -198,14 +235,18 @@ def _serving(server):
 @contextmanager
 def broker(root: Path, policy: Policy):
     endpoint = root / "p.sock"
-    with _Broker(str(endpoint), _Connect) as server:
-        endpoint.chmod(0o600)
-        server.policy = policy
+    if not policy.current():
+        raise OSError("provider_policy_expired")
+    with _Broker(str(endpoint), _Connect, bind_and_activate=False) as server:
+        server.server_bind()
         try:
+            endpoint.chmod(0o600)
+            server.policy = policy
+            server.server_activate()
             with _serving(server):
                 yield endpoint
         finally:
-            endpoint.unlink()
+            endpoint.unlink(missing_ok=True)
 
 
 def _launch(endpoint, argv):
