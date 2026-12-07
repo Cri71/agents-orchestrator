@@ -42,6 +42,25 @@ def test_hardened_runtime_gate_precedes_account_access():
         codex_hardened.qualify(replace(capability, contract=None))
 
 
+def test_hardened_runtime_rechecks_digest_and_policy_deadline(monkeypatch):
+    contract = codex_capability.CONTRACTS["0.174.0"]
+    capability = codex_capability.Capability(installed=True, contract=contract, path=Path("/reviewed/codex"),
+                                             binary_sha256=contract.binary_sha256)
+    expired = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),), expires_at=time.time() - 1)
+    monkeypatch.setitem(codex_hardened.REVIEWED_TRANSPORT, contract.identifier, expired)
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_transport_policy_expired_or_undated"):
+        codex_hardened.qualify(capability)
+    fresh = replace(expired, expires_at=time.time() + 60)
+    monkeypatch.setitem(codex_hardened.REVIEWED_TRANSPORT, contract.identifier, fresh)
+
+    class ReplacedExecutable:
+        executable_identity = ((), "changed")
+
+    monkeypatch.setattr(codex_hardened.ClosedParent, "inspect", lambda *args, **kwargs: ReplacedExecutable())
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_executable_changed"):
+        codex_hardened.qualify(capability)
+
+
 def no_network(address):
     raise AssertionError(f"unexpected externally dialled fixture address {address}")
 
@@ -88,6 +107,18 @@ async def test_closed_parent_rules_with_scoped_receipt(rules, saved_login, tmp_p
         mismatch = attestations.shared_compatibility(cfg, snapshot, A, replace(invocation, parent=changed), time.time())
         assert mismatch["status"] == "attestation_invocation_changed"
         assert mismatch["context_changes"] == ["hardened_policy"]
+
+    filesystem = codex_rules._filesystem
+
+    def changed_reader(*args, read_only=False):
+        result = filesystem(*args, read_only=read_only)
+        return result + "changed-read-policy" if read_only else result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(codex_rules, "_filesystem", changed_reader)
+        mismatch = attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())
+        assert mismatch["status"] == "attestation_invocation_changed"
+        assert mismatch["context_changes"] == ["permission_scope"]
 
     trusted_registry = tmp_path / "trusted-registry.json"
     cfg.registry_path.rename(trusted_registry)

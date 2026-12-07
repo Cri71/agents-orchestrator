@@ -351,7 +351,10 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
             "arguments": codex_rules.arguments(cfg, profile, account.mode, contract, hardened=invocation.parent is not None),
             "sandbox_policy": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path)),
             **({"hardened_policy": invocation.parent.binding(), "registry_sha256": registry_sha256,
-                "workspace_identity": list(codex_hardened.workspace_identity(cfg.cwd))}
+                "workspace_identity": list(codex_hardened.workspace_identity(cfg.cwd)),
+                "read_only_sandbox_policy": _digest(codex_rules._filesystem(
+                    Path("/orch-runtime"), account, capability.path, read_only=True
+                ))}
                if invocation.parent else {}),
             **({"runtime_contract": contract.identifier} if contract and contract.binary_sha256 else {}),
         },
@@ -385,7 +388,7 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
                 "credential_state": ("login_source",),
                 "executable_identity": ("executable",),
                 "cli_version": ("cli_version",),
-                "permission_scope": ("sandbox", "approval", "sandbox_policy"),
+                "permission_scope": ("sandbox", "approval", "sandbox_policy", "read_only_sandbox_policy"),
                 "invocation_configuration": ("arguments", "runtime_contract"),
                 "hardened_policy": ("hardened_policy",),
                 "registry_identity": ("registry_sha256",),

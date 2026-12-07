@@ -32,7 +32,12 @@ def qualify(capability):
     policy = REVIEWED_TRANSPORT.get(capability.contract.identifier)
     if policy is None:
         raise RoutingUnavailable("codex_hardened_transport_unqualified")
-    return ClosedParent.inspect(capability.path, transport=policy)
+    if policy.expires_at is None or not policy.current():
+        raise RoutingUnavailable("codex_hardened_transport_policy_expired_or_undated")
+    parent = ClosedParent.inspect(capability.path, transport=policy)
+    if parent.executable_identity[1] != capability.binary_sha256:
+        raise RoutingUnavailable("codex_hardened_executable_changed")
+    return parent
 
 
 def validate_run_paths(cfg):
@@ -65,6 +70,8 @@ def _identity(path):
             digest = hashlib.sha256()
             while chunk := stream.read(1024 * 1024):
                 digest.update(chunk)
+            if _executable_identity(os.fstat(stream.fileno())) != _executable_identity(info):
+                raise ValueError
             return _executable_identity(info), digest.hexdigest()
     except (OSError, ValueError) as exc:
         raise RoutingUnavailable("codex_hardened_executable_untrusted") from exc
@@ -75,6 +82,13 @@ def _ca_digest():
     return hashlib.sha256(CA_BUNDLE.read_bytes()).hexdigest()
 
 
+def _implementation_binding():
+    return tuple((label, hashlib.sha256(Path(path).read_bytes()).hexdigest()) for label, path in (
+        ("launcher_source", __file__), ("isolation_source", isolation.__file__),
+        ("transport_source", provider_transport.__file__),
+    ))
+
+
 @dataclass(frozen=True)
 class ClosedParent:
     executable: Path
@@ -83,6 +97,7 @@ class ClosedParent:
     helper_identity: tuple
     launcher_identity: tuple
     mounts: tuple[str, ...]
+    implementation: tuple[tuple[str, str], ...]
     transport: provider_transport.Policy | None = None
     ca_sha256: str | None = None
 
@@ -97,7 +112,7 @@ class ClosedParent:
             isolation._system_path(isolation.BWRAP)
             ca_sha256 = _ca_digest() if transport is not None else None
             return cls(executable, helper, _identity(executable), _identity(helper),
-                       _identity(isolation.BWRAP), mounts, transport, ca_sha256)
+                       _identity(isolation.BWRAP), mounts, _implementation_binding(), transport, ca_sha256)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_mount_policy_unavailable") from exc
 
@@ -105,11 +120,10 @@ class ClosedParent:
         return {
             "policy": POLICY, "executable": self.executable_identity[1], "native_helper": self.helper_identity[1],
             "bubblewrap": self.launcher_identity[1], "mounts": list(self.mounts),
-            "launcher_source": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "isolation_source": hashlib.sha256(Path(isolation.__file__).read_bytes()).hexdigest(),
+            **dict(self.implementation),
             "tls_ca_bundle": self.ca_sha256,
-            "transport_source": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
             "provider_destinations": [list(item) for item in self.transport.destinations] if self.transport else None,
+            "provider_expires_at": self.transport.expires_at if self.transport else None,
         }
 
     @contextmanager
@@ -125,6 +139,10 @@ class ClosedParent:
                 (isolation.BWRAP, self.launcher_identity))):
             raise RoutingUnavailable("codex_hardened_executable_changed")
         try:
+            if _implementation_binding() != self.implementation:
+                raise RoutingUnavailable("codex_hardened_launcher_changed")
+            if self.transport is not None and not self.transport.current():
+                raise RoutingUnavailable("codex_hardened_transport_policy_expired_or_undated")
             isolation._check_workspace(workspace)
             isolation._check_workspace(root)
             isolation._no_submounts(self.mounts)
