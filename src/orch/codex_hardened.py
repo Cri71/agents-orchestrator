@@ -78,7 +78,7 @@ def workspace_identity(workspace):
     return info.st_dev, info.st_ino
 
 
-def _identity(path):
+def _identity(path, *, snapshot=None):
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o111
@@ -90,6 +90,8 @@ def _identity(path):
             digest = hashlib.sha256()
             while chunk := stream.read(1024 * 1024):
                 digest.update(chunk)
+                if snapshot is not None:
+                    snapshot.write(chunk)
             if _executable_identity(os.fstat(stream.fileno())) != _executable_identity(info):
                 raise ValueError
             return _executable_identity(info), digest.hexdigest()
@@ -176,6 +178,8 @@ class ClosedParent:
 
     @contextmanager
     def command(self, argv, workspace, root, account, *, read_only):
+        import fcntl
+
         if (not argv or argv[0] != str(self.executable) or account.source is None
                 or workspace.resolve(strict=True) != workspace or root.resolve(strict=True) != root
                 or workspace.is_relative_to(root) or root.is_relative_to(workspace)
@@ -184,7 +188,6 @@ class ClosedParent:
             raise RoutingUnavailable("codex_hardened_path_out_of_scope")
         if any(_identity(path) != expected for path, expected in (
                 (self.executable, self.executable_identity), (self.helper, self.helper_identity),
-                (self.code_mode_host, self.code_mode_host_identity),
                 (isolation.BWRAP, self.launcher_identity))):
             raise RoutingUnavailable("codex_hardened_executable_changed")
         try:
@@ -213,15 +216,23 @@ class ClosedParent:
                 args += ["--ro-bind", str(git), str(git)]
             args += ["--ro-bind", str(self.executable), str(self.executable),
                      "--ro-bind", str(self.helper), str(self.helper),
-                     "--ro-bind", str(self.code_mode_host), str(self.code_mode_host),
                      "--ro-bind", str(account.source), str(root / "codex/auth.json"),
                      "--chdir", str(workspace)]
             env = {**account.environment(root), **isolation.DEVELOPMENT_ENV}
             for key, value in env.items():
                 args += ["--setenv", key, value]
             with ExitStack() as resources:
+                host_fd = os.memfd_create("orch-code-mode-host", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+                host = resources.enter_context(os.fdopen(host_fd, "w+b"))
+                if _identity(self.code_mode_host, snapshot=host) != self.code_mode_host_identity:
+                    raise RoutingUnavailable("codex_hardened_executable_changed")
+                host.flush()
+                fcntl.fcntl(host_fd, fcntl.F_ADD_SEALS,
+                            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+                host.seek(0)
+                args += ["--perms", "0555", "--ro-bind-data", str(host_fd), str(self.code_mode_host)]
                 fd = resources.enter_context(isolation._offline_filter(native_parent=True))
-                pass_fds = (fd,)
+                pass_fds = (fd, host_fd)
                 if self.transport is not None:
                     ca = _ca_contents()
                     if hashlib.sha256(ca).hexdigest() != self.ca_sha256:

@@ -65,11 +65,18 @@ The parent runs in Bubblewrap under private mount, PID and network namespaces, w
 
 The Linux Codex 0.174.0 package includes a sibling `codex-code-mode-host`.
 Hardened execution verifies the companion against the reviewed release digest,
-mounts only that file read-only in the closed parent, and binds its digest to
-the hardened receipt. The nested tool sandbox cannot access the companion.
+mounts a sealed copy of those bytes read-only in the closed parent, and binds
+its digest to the hardened receipt. Neither the companion path nor the snapshot
+descriptor is available to nested tools.
 Without it, Codex can emit a pre-turn Code Mode warning and fail closed for
 tools even when the model completes a text reply. The verification parser
 still rejects out-of-order events.
+
+Verification diagnostics retain allowlisted event and item types, parser position,
+explicit root attribution when available, and fixed tool failure categories.
+An observed command or file-change event is provisional. Verification still
+requires a completed valid turn and the exact challenge bytes at the host path.
+The report omits provider messages, commands, session IDs and challenge bytes.
 
 The model command uses the existing strict event parser, requested-profile rollout checks, Supervisor admission and Reviewer reserve, subprocess cleanup and evidence recorder. Verification uses the same parent as execution. Its separate signed receipt binds the complete Registry identity, account, scope, launcher and helper digests, policy, and workspace identity. The ordinary receipt slot is unchanged. The stable hardened policy name is recorded only when selected. Abort or cancel using the normal Supervisor mechanism. Bubblewrap ties the namespace to the launcher, and routine subprocess cleanup remains bounded. The historical Python 3.10 transport-finalisation warning remains open.
 

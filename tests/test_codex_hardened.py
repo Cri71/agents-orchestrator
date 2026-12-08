@@ -1,6 +1,7 @@
 """Exercise the committed closed parent via existing Codex receipt and Rules paths."""
 
 import asyncio
+import fcntl
 import json
 import os
 import socket
@@ -384,10 +385,15 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
     ca = tmp_path / "ca"
     ca.write_bytes(b"approved CA")
     monkeypatch.setattr(codex_hardened, "_ca_contents", ca.read_bytes)
+    approved_host = host.read_bytes()
 
     @contextmanager
     def replace_ca(root, policy):
         ca.write_bytes(b"replacement CA")
+        replacement = host.with_suffix(".replacement")
+        replacement.write_text("#!/bin/sh\nexit 1\n")
+        replacement.chmod(0o700)
+        replacement.replace(host)
         yield root / "p.sock"
 
     monkeypatch.setattr(provider_transport, "broker", replace_ca)
@@ -396,14 +402,19 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
     account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))
     with parent.command([str(executable)], workspace, runtime, account, read_only=True) as (argv, fds):
         index = argv.index(str(host))
-        assert argv[index - 1:index + 2] == ["--ro-bind", str(host), str(host)]
+        assert argv[index - 4:index - 1] == ["--perms", "0555", "--ro-bind-data"]
+        host_fd = int(argv[index - 1])
+        assert host_fd in fds
+        assert os.pread(host_fd, 1024, 0) == approved_host != host.read_bytes()
+        assert fcntl.fcntl(host_fd, fcntl.F_GET_SEALS) & fcntl.F_SEAL_WRITE
+        with pytest.raises(PermissionError):
+            os.pwrite(host_fd, b"x", 0)
         assert parent.binding()["code_mode_host"] == codex_hardened.CODE_MODE_HOST_SHA256
-        index = argv.index("--ro-bind-data")
-        descriptor = int(argv[index + 1])
-        assert descriptor in fds and argv[index + 2] == str(codex_hardened.CA_BUNDLE)
+        index = argv.index(str(codex_hardened.CA_BUNDLE))
+        descriptor = int(argv[index - 1])
+        assert descriptor in fds and argv[index - 2] == "--ro-bind-data"
         assert os.pread(descriptor, 64, 0) == b"approved CA"
         assert ca.read_bytes() == b"replacement CA"
-    host.write_text("#!/bin/sh\nexit 1\n")
     with pytest.raises(RoutingUnavailable, match="codex_hardened_executable_changed"):
         with parent.command([str(executable)], workspace, runtime, account, read_only=True):
             pytest.fail("replaced code-mode host was admitted")

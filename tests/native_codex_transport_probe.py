@@ -32,7 +32,14 @@ from urllib.parse import urlsplit
 login, cert, endpoint, protected, host_port, inherited, code_mode_host, *argv = sys.argv[1:]
 assert Path(login).read_text() == 'simulated login'
 assert Path(code_mode_host).is_file() and os.access(code_mode_host, os.X_OK)
+assert not os.access(code_mode_host, os.W_OK)
 assert not Path(protected).exists()
+for fd in os.listdir('/proc/self/fd'):
+    try:
+        target = os.readlink(f'/proc/self/fd/{fd}')
+    except FileNotFoundError:
+        continue
+    assert 'memfd:orch-code-mode-host' not in target
 try:
     os.fstat(int(inherited))
 except OSError:
@@ -97,6 +104,8 @@ if mode == 'read':
         raise AssertionError('reviewer was able to write')
 else:
     path.write_text('worker artifact')
+    subprocess.run(['/bin/bash', '-c', '/usr/bin/printf "%s\\n" "ORCH_VERIFY_0123456789abcdef0123456789abcdef" > orch-verification.txt'],
+                   check=True)
 print('native boundary passed')
 """
 
@@ -148,7 +157,8 @@ def probe(binary):
                     assert not (runtime / "p.sock").exists()
             assert requests == ["1.1.1.1"] * 2
         assert saved_login.read_text() == "simulated login" and protected.read_text() == "protected canary"
-        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt"}
+        assert (workspace / "orch-verification.txt").read_bytes() == b"ORCH_VERIFY_0123456789abcdef0123456789abcdef\n"
+        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt", "orch-verification.txt"}
         print("pinned Codex native Worker and read-only Reviewer, parent TLS and candidate transport denial passed")
 
 

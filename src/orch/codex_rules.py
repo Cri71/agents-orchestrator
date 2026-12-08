@@ -29,6 +29,8 @@ TOOL_STATUSES = {
     "file_change": ("in_progress", "completed", "failed"),
     "command_execution": ("in_progress", "completed", "failed", "declined"),
 }
+ITEM_EVENTS = ("item.started", "item.updated", "item.completed")
+ORDERED_EVENTS = ("thread.started", "turn.started", "turn.completed", *ITEM_EVENTS)
 STANDARD = "Standard text tokens (untiered table)"
 USAGE_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens",
               "cache_write_input_tokens", "reasoning_output_tokens")
@@ -135,6 +137,8 @@ class Backend(CodexBackend):
         self.phase = 0
         self.bad_stream = False
         self.stream_rejection = None
+        self.edit_event_seen = False
+        self.first_tool_failure = None
         self.observed_edits = dict.fromkeys(TOOL_STATUSES, 0)
         self.edits = dict.fromkeys(TOOL_STATUSES, 0)
         self.edit_statuses = {kind: {} for kind in TOOL_STATUSES}
@@ -172,22 +176,59 @@ class Backend(CodexBackend):
                                                   read_only=read_only)
         return super().launcher(command, cwd, read_only=read_only)
 
-    def _reject(self, category, result):
+    def _reject(self, category, result, obj):
         self.bad_stream = True
         if self.stream_rejection is None:
-            self.stream_rejection = {"category": category, "position": result.events, "stage": self.phase}
+            kind = obj.get("type")
+            item = mapping(obj.get("item"))
+            contract = self.invocation.capability.contract
+            item_types = (contract.shared_item_types if contract and contract.shared_item_types
+                          else (*TOOL_STATUSES, "agent_message", "reasoning", "error"))
+            roots = [row["thread_id"] for row in (obj, item) if "thread_id" in row]
+            self.stream_rejection = {
+                "category": category, "position": result.events, "stage": self.phase,
+                "event_type": kind if kind in (*ORDERED_EVENTS, "error", "turn.failed") else "unknown",
+                "item_type": (item["type"] if item.get("type") in item_types else "unknown") if item else None,
+                "root_attributed": all(root == result.session_id for root in roots)
+                if roots and result.session_id else None,
+            }
+
+    def _observe_tool(self, kind, item):
+        item_type = item.get("type")
+        if kind in ITEM_EVENTS and item_type in tuple(TOOL_STATUSES):
+            self.edit_event_seen = True
+        if kind != "item.completed" or self.first_tool_failure is not None:
+            return
+        for field, markers in (
+            ("message", (("code mode is unavailable", "code_mode_unavailable"),)),
+            ("aggregated_output", (("read-only file system", "read_only_filesystem"),
+                                   ("permission denied", "permission_denied"))),
+        ):
+            output = item.get(field)
+            if isinstance(output, str) and (item_type == "error" or item_type in tuple(TOOL_STATUSES)):
+                for marker, category in markers:
+                    if marker in output[:1024].lower():
+                        self.first_tool_failure = category
+                        return
+        if item_type in tuple(TOOL_STATUSES):
+            status = item.get("status")
+            if status in ("failed", "declined"):
+                self.first_tool_failure = status
+            elif item_type == "command_execution" and count(item.get("exit_code")) not in (None, 0):
+                self.first_tool_failure = "nonzero_exit"
 
     def handle(self, obj, state, result):
         kind = obj.get("type")
+        self._observe_tool(kind, mapping(obj.get("item")))
         if {"model", "model_version", "reasoning_effort"} & obj.keys():
-            self._reject("unexpected_identity_field", result)
+            self._reject("unexpected_identity_field", result, obj)
             return
         if kind == "thread.started" and self.phase == 0:
             session = obj.get("thread_id")
             if isinstance(session, str) and codex.THREAD_ID.fullmatch(session):
                 self.phase = 1
             else:
-                self._reject("invalid_root_thread", result)
+                self._reject("invalid_root_thread", result, obj)
                 return
         elif kind == "turn.started" and self.phase == 1:
             self.phase = 2
@@ -198,26 +239,26 @@ class Backend(CodexBackend):
             if any(count(usage.get(key)) is None for key in USAGE_KEYS[:2]) or any(
                 key in usage and count(usage[key]) is None for key in USAGE_KEYS[2:]
             ):
-                self._reject("invalid_terminal_usage", result)
+                self._reject("invalid_terminal_usage", result, obj)
                 result.facts.truncated()
                 return
             self.phase = 3
-        elif kind in ("item.started", "item.updated", "item.completed") and self.phase == 2:
+        elif kind in ITEM_EVENTS and self.phase == 2:
             item = mapping(obj.get("item"))
             if not item or not isinstance(item.get("type"), str):
-                self._reject("invalid_item", result)
+                self._reject("invalid_item", result, obj)
                 return
             item_type = item["type"]
             contract = self.invocation.capability.contract
             if (contract and contract.shared_item_types
                     and any(row.get("thread_id", result.session_id) != result.session_id for row in (obj, item))):
-                self._reject("item_thread_mismatch", result)
+                self._reject("item_thread_mismatch", result, obj)
                 return
             if contract and contract.shared_item_types and item_type not in contract.shared_item_types:
-                self._reject("unknown_item_type", result)
+                self._reject("unknown_item_type", result, obj)
                 return
             if item_type == "error":
-                self._reject("error_item", result)
+                self._reject("error_item", result, obj)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:
@@ -225,16 +266,15 @@ class Backend(CodexBackend):
                 if kind == "item.completed":
                     self._completed_tool(item_type, item)
         elif kind in ("turn.failed", "error"):
-            self._reject("terminal_failure", result)
+            self._reject("terminal_failure", result, obj)
             error = mapping(obj.get("error"))
             message = error.get("message", obj.get("message", ""))
             if isinstance(message, str):
                 self.auth_failed = any(marker in message.lower() for marker in ("401", "unauthorized",
                                                                                "authentication", "sign in"))
         else:
-            category = ("invalid_order" if kind in ("thread.started", "turn.started", "turn.completed",
-                                                   "item.started", "item.updated", "item.completed") else "unknown_event")
-            self._reject(category, result)
+            category = "invalid_order" if kind in ORDERED_EVENTS else "unknown_event"
+            self._reject(category, result, obj)
             return
         super().handle(obj, state, result)
 
@@ -366,6 +406,8 @@ def _check_edit(cwd, workspace, challenge, backend, result, report):
     checks, reasons, observations = report["checks"], report["reasons"], report["observations"]
     checks["completed_edit_event"] = any(backend.edits.values())
     observations["observed_edit_events"] = backend.observed_edits
+    observations["edit_event_seen"] = backend.edit_event_seen
+    observations["first_tool_failure"] = backend.first_tool_failure
     observations["completed_edit_events"] = backend.edits
     observations["terminal_tool_statuses"] = backend.edit_statuses
     observations["rejected_edit_events"] = {

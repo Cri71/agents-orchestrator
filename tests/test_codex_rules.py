@@ -1102,7 +1102,10 @@ async def test_stream_rejection_diagnostics_are_bounded_and_sanitised(rules, mod
     assert report["runtime_contract"] == "codex-0.172.0-v1"
     assert report["checks"]["structured_stream_valid"] is False
     event = report["observations"]["stream_rejection"]
-    assert event == {"category": rejection, "position": event["position"], "stage": 2}
+    expected_type = {"unknown_event": "unknown", "invalid_order": "turn.started",
+                     "invalid_terminal_usage": "turn.completed"}
+    assert event == {"category": rejection, "position": event["position"], "stage": 2,
+                     "event_type": expected_type[rejection], "item_type": None, "root_attributed": None}
     assert 0 < event["position"] < 20
     assert "private-" not in json.dumps(report)
 
@@ -1118,6 +1121,7 @@ async def test_new_runtime_rejects_unknown_item_with_valid_proof(rules, reviewed
     assert report["checks"]["proof_content_match"] and report["checks"]["reply_match"]
     assert report["observations"]["stream_rejection"]["category"] == "unknown_item_type"
     assert "private-item" not in json.dumps(report)
+    assert report["observations"]["stream_rejection"]["item_type"] == "unknown"
     cap = codex_capability.inspect(cfg)
     invocation = codex_rules.Invocation(cap, codex_account.resolve(cfg, cap, "subscription"))
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_missing"
@@ -1183,6 +1187,7 @@ def test_reviewed_runtime_rechecks_selection_and_workspace_before_spawn(rules, r
 
 
 @pytest.mark.parametrize(("mode", "category"), [("unknown-then-malformed", "unknown_event"),
+                                                ("malformed", "invalid_jsonl"),
                                                 ("oversized", "structured_line_too_long"),
                                                 ("foreign-tool", "item_thread_mismatch")])
 async def test_diagnostics_keep_first_safe_failure(rules, reviewed_runtime, saved_login, monkeypatch, mode, category):
@@ -1198,6 +1203,33 @@ async def test_diagnostics_keep_first_safe_failure(rules, reviewed_runtime, save
     assert report["checks"]["structured_stream_valid"] is False
     info = report["observations"]["stream_rejection"]
     assert info["category"] == category and 2 < info["position"] < 20 and info["stage"] == 2
+    if mode == "foreign-tool":
+        assert info["item_type"] == "file_change" and info["root_attributed"] is False
+    assert "private-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("mode", "failure"), [("pre-turn-warning", "code_mode_unavailable"),
+                                               ("failed-command", "nonzero_exit")])
+async def test_tool_failure_diagnostics_preserve_proof_and_rejection(rules, mode, failure):
+    cfg, snapshot, binary = rules
+    scenario(binary, mode=mode)
+    report = codex_rules.verification_diagnostics()
+    if mode == "pre-turn-warning":
+        with pytest.raises(RoutingUnavailable, match="codex_verification_stream_invalid"):
+            await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True,
+                                             authentication="api-key", diagnostics=report)
+    else:
+        receipt = await attestations.verify_shared(cfg, snapshot, A, .01, confirm=True,
+                                                    authentication="api-key", diagnostics=report)
+        assert receipt["verified_request"]["provenance"]["edit"] == "fresh_workspace_challenge"
+    assert report["checks"]["proof_content_match"] and report["checks"]["root_session_valid"]
+    observations = report["observations"]
+    assert observations["edit_event_seen"] is True and observations["first_tool_failure"] == failure
+    if mode == "pre-turn-warning":
+        assert observations["stream_rejection"] == {
+            "category": "invalid_order", "event_type": "item.completed", "item_type": "error",
+            "position": 2, "stage": 1, "root_attributed": None,
+        }
     assert "private-" not in json.dumps(report)
 
 
