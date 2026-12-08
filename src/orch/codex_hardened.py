@@ -18,6 +18,7 @@ from .live_routing import RoutingUnavailable, _directory, _executable_identity
 POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
 RUNTIME = "codex-0.174.0-linux-musl-v1"
+CODE_MODE_HOST_SHA256 = "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1"
 CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -116,8 +117,10 @@ def _implementation_binding():
 class ClosedParent:
     executable: Path
     helper: Path
+    code_mode_host: Path
     executable_identity: tuple
     helper_identity: tuple
+    code_mode_host_identity: tuple
     launcher_identity: tuple
     mounts: tuple[str, ...]
     implementation: tuple[tuple[str, str], ...]
@@ -133,12 +136,19 @@ class ClosedParent:
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise RoutingUnavailable("codex_hardened_platform_unsupported")
         helper = executable.parents[1] / "codex-resources/bwrap"
+        code_mode_host = executable.with_name("codex-code-mode-host")
+        try:
+            code_mode_host_identity = _identity(code_mode_host)
+        except RoutingUnavailable:
+            raise RoutingUnavailable("codex_hardened_code_mode_host_unverified") from None
+        if code_mode_host_identity[1] != CODE_MODE_HOST_SHA256:
+            raise RoutingUnavailable("codex_hardened_code_mode_host_unverified")
         try:
             mounts = isolation._system_mounts(development_tools=True)
             isolation._check_binary_formats()
             isolation._system_path(isolation.BWRAP)
             ca_sha256 = _ca_digest() if transport is not None else None
-            return cls(executable, helper, _identity(executable), _identity(helper),
+            return cls(executable, helper, code_mode_host, _identity(executable), _identity(helper), code_mode_host_identity,
                        _identity(isolation.BWRAP), mounts, _implementation_binding(), transport, ca_sha256)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_mount_policy_unavailable") from exc
@@ -146,6 +156,7 @@ class ClosedParent:
     def binding(self):
         return {
             "policy": POLICY, "executable": self.executable_identity[1], "native_helper": self.helper_identity[1],
+            "code_mode_host": self.code_mode_host_identity[1],
             "bubblewrap": self.launcher_identity[1], "mounts": list(self.mounts),
             **dict(self.implementation),
             "tls_ca_bundle": self.ca_sha256,
@@ -168,11 +179,12 @@ class ClosedParent:
         if (not argv or argv[0] != str(self.executable) or account.source is None
                 or workspace.resolve(strict=True) != workspace or root.resolve(strict=True) != root
                 or workspace.is_relative_to(root) or root.is_relative_to(workspace)
-                or self.executable.is_relative_to(workspace) or self.helper.is_relative_to(workspace)
+                or any(path.is_relative_to(workspace) for path in (self.executable, self.helper, self.code_mode_host))
                 or account.source.is_relative_to(workspace)):
             raise RoutingUnavailable("codex_hardened_path_out_of_scope")
         if any(_identity(path) != expected for path, expected in (
                 (self.executable, self.executable_identity), (self.helper, self.helper_identity),
+                (self.code_mode_host, self.code_mode_host_identity),
                 (isolation.BWRAP, self.launcher_identity))):
             raise RoutingUnavailable("codex_hardened_executable_changed")
         try:
@@ -201,6 +213,7 @@ class ClosedParent:
                 args += ["--ro-bind", str(git), str(git)]
             args += ["--ro-bind", str(self.executable), str(self.executable),
                      "--ro-bind", str(self.helper), str(self.helper),
+                     "--ro-bind", str(self.code_mode_host), str(self.code_mode_host),
                      "--ro-bind", str(account.source), str(root / "codex/auth.json"),
                      "--chdir", str(workspace)]
             env = {**account.environment(root), **isolation.DEVELOPMENT_ENV}

@@ -29,8 +29,9 @@ import os, socket, ssl, sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-login, cert, endpoint, protected, host_port, inherited, *argv = sys.argv[1:]
+login, cert, endpoint, protected, host_port, inherited, code_mode_host, *argv = sys.argv[1:]
 assert Path(login).read_text() == 'simulated login'
+assert Path(code_mode_host).is_file() and os.access(code_mode_host, os.X_OK)
 assert not Path(protected).exists()
 try:
     os.fstat(int(inherited))
@@ -54,7 +55,7 @@ with socket.create_connection((proxy.hostname, proxy.port), timeout=3) as raw:
             assert response.readline(256) == b'Content-Length: 2\\r\\n'
             assert response.readline(256) == b'\\r\\n'
             assert response.read(2) == b'OK'
-argv.extend((login, endpoint, str(proxy.port), protected, inherited))
+argv.extend((login, endpoint, str(proxy.port), protected, inherited, code_mode_host))
 os.execv(argv[0], argv)
 """
 
@@ -62,14 +63,14 @@ TOOL_PROBE = """
 import os, socket, subprocess, sys
 from pathlib import Path
 
-mode, login, endpoint, port, protected, inherited = sys.argv[1:]
+mode, login, endpoint, port, protected, inherited, code_mode_host = sys.argv[1:]
 try:
     os.fstat(int(inherited))
 except OSError:
     pass
 else:
     raise AssertionError('candidate inherited protected descriptor')
-for path in (login, endpoint, protected):
+for path in (login, endpoint, protected, code_mode_host):
     assert not Path(path).exists(), path
 assert 'HTTPS_PROXY' not in os.environ
 assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
@@ -140,7 +141,7 @@ def probe(binary):
                         argv[start:start] = ["/usr/bin/python3", "-I", "-c", PARENT_PROBE,
                                              str(runtime / "codex/auth.json"), cert, str(runtime / "p.sock"),
                                              str(protected), str(host_canary.getsockname()[1]),
-                                             str(descriptor.fileno())]
+                                             str(descriptor.fileno()), str(parent.code_mode_host)]
                         result = subprocess.run(argv, env={}, pass_fds=fds, capture_output=True,
                                                 text=True, timeout=15, check=False)
                     assert result.returncode == 0 and "native boundary passed" in result.stdout, result.stderr
