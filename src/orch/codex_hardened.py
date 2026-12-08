@@ -18,6 +18,10 @@ from .live_routing import RoutingUnavailable, _directory, _executable_identity
 POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
 RUNTIME = "codex-0.174.0-linux-musl-v1"
+CODE_MODE_HOST_SHA256 = "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1"
+# Linux UAPI values, including on Python builds without the fcntl constants.
+F_ADD_SEALS = 1033
+IMMUTABLE_FILE_SEALS = 0x0F  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -77,7 +81,7 @@ def workspace_identity(workspace):
     return info.st_dev, info.st_ino
 
 
-def _identity(path):
+def _identity(path, *, snapshot=None):
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o111
@@ -89,6 +93,8 @@ def _identity(path):
             digest = hashlib.sha256()
             while chunk := stream.read(1024 * 1024):
                 digest.update(chunk)
+                if snapshot is not None:
+                    snapshot.write(chunk)
             if _executable_identity(os.fstat(stream.fileno())) != _executable_identity(info):
                 raise ValueError
             return _executable_identity(info), digest.hexdigest()
@@ -116,8 +122,10 @@ def _implementation_binding():
 class ClosedParent:
     executable: Path
     helper: Path
+    code_mode_host: Path
     executable_identity: tuple
     helper_identity: tuple
+    code_mode_host_identity: tuple
     launcher_identity: tuple
     mounts: tuple[str, ...]
     implementation: tuple[tuple[str, str], ...]
@@ -133,12 +141,19 @@ class ClosedParent:
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise RoutingUnavailable("codex_hardened_platform_unsupported")
         helper = executable.parents[1] / "codex-resources/bwrap"
+        code_mode_host = executable.with_name("codex-code-mode-host")
+        try:
+            code_mode_host_identity = _identity(code_mode_host)
+        except RoutingUnavailable:
+            raise RoutingUnavailable("codex_hardened_code_mode_host_unverified") from None
+        if code_mode_host_identity[1] != CODE_MODE_HOST_SHA256:
+            raise RoutingUnavailable("codex_hardened_code_mode_host_unverified")
         try:
             mounts = isolation._system_mounts(development_tools=True)
             isolation._check_binary_formats()
             isolation._system_path(isolation.BWRAP)
             ca_sha256 = _ca_digest() if transport is not None else None
-            return cls(executable, helper, _identity(executable), _identity(helper),
+            return cls(executable, helper, code_mode_host, _identity(executable), _identity(helper), code_mode_host_identity,
                        _identity(isolation.BWRAP), mounts, _implementation_binding(), transport, ca_sha256)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_mount_policy_unavailable") from exc
@@ -146,6 +161,7 @@ class ClosedParent:
     def binding(self):
         return {
             "policy": POLICY, "executable": self.executable_identity[1], "native_helper": self.helper_identity[1],
+            "code_mode_host": self.code_mode_host_identity[1],
             "bubblewrap": self.launcher_identity[1], "mounts": list(self.mounts),
             **dict(self.implementation),
             "tls_ca_bundle": self.ca_sha256,
@@ -165,10 +181,12 @@ class ClosedParent:
 
     @contextmanager
     def command(self, argv, workspace, root, account, *, read_only):
+        import fcntl
+
         if (not argv or argv[0] != str(self.executable) or account.source is None
                 or workspace.resolve(strict=True) != workspace or root.resolve(strict=True) != root
                 or workspace.is_relative_to(root) or root.is_relative_to(workspace)
-                or self.executable.is_relative_to(workspace) or self.helper.is_relative_to(workspace)
+                or any(path.is_relative_to(workspace) for path in (self.executable, self.helper, self.code_mode_host))
                 or account.source.is_relative_to(workspace)):
             raise RoutingUnavailable("codex_hardened_path_out_of_scope")
         if any(_identity(path) != expected for path, expected in (
@@ -207,8 +225,16 @@ class ClosedParent:
             for key, value in env.items():
                 args += ["--setenv", key, value]
             with ExitStack() as resources:
+                host_fd = os.memfd_create("orch-code-mode-host", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+                host = resources.enter_context(os.fdopen(host_fd, "w+b"))
+                if _identity(self.code_mode_host, snapshot=host) != self.code_mode_host_identity:
+                    raise RoutingUnavailable("codex_hardened_executable_changed")
+                host.flush()
+                fcntl.fcntl(host_fd, F_ADD_SEALS, IMMUTABLE_FILE_SEALS)
+                host.seek(0)
+                args += ["--perms", "0555", "--ro-bind-data", str(host_fd), str(self.code_mode_host)]
                 fd = resources.enter_context(isolation._offline_filter(native_parent=True))
-                pass_fds = (fd,)
+                pass_fds = (fd, host_fd)
                 if self.transport is not None:
                     ca = _ca_contents()
                     if hashlib.sha256(ca).hexdigest() != self.ca_sha256:

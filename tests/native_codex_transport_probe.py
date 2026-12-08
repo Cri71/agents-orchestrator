@@ -29,9 +29,17 @@ import os, socket, ssl, sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-login, cert, endpoint, protected, host_port, inherited, *argv = sys.argv[1:]
+login, cert, endpoint, protected, host_port, inherited, code_mode_host, *argv = sys.argv[1:]
 assert Path(login).read_text() == 'simulated login'
+assert Path(code_mode_host).is_file() and os.access(code_mode_host, os.X_OK)
+assert not os.access(code_mode_host, os.W_OK)
 assert not Path(protected).exists()
+for fd in os.listdir('/proc/self/fd'):
+    try:
+        target = os.readlink(f'/proc/self/fd/{fd}')
+    except FileNotFoundError:
+        continue
+    assert 'memfd:orch-code-mode-host' not in target
 try:
     os.fstat(int(inherited))
 except OSError:
@@ -54,7 +62,7 @@ with socket.create_connection((proxy.hostname, proxy.port), timeout=3) as raw:
             assert response.readline(256) == b'Content-Length: 2\\r\\n'
             assert response.readline(256) == b'\\r\\n'
             assert response.read(2) == b'OK'
-argv.extend((login, endpoint, str(proxy.port), protected, inherited))
+argv.extend((login, endpoint, str(proxy.port), protected, inherited, code_mode_host))
 os.execv(argv[0], argv)
 """
 
@@ -62,14 +70,14 @@ TOOL_PROBE = """
 import os, socket, subprocess, sys
 from pathlib import Path
 
-mode, login, endpoint, port, protected, inherited = sys.argv[1:]
+mode, login, endpoint, port, protected, inherited, code_mode_host = sys.argv[1:]
 try:
     os.fstat(int(inherited))
 except OSError:
     pass
 else:
     raise AssertionError('candidate inherited protected descriptor')
-for path in (login, endpoint, protected):
+for path in (login, endpoint, protected, code_mode_host):
     assert not Path(path).exists(), path
 assert 'HTTPS_PROXY' not in os.environ
 assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
@@ -96,6 +104,8 @@ if mode == 'read':
         raise AssertionError('reviewer was able to write')
 else:
     path.write_text('worker artifact')
+    subprocess.run(['/bin/bash', '-c', '/usr/bin/printf "%s\\n" "ORCH_VERIFY_0123456789abcdef0123456789abcdef" > orch-verification.txt'],
+                   check=True)
 print('native boundary passed')
 """
 
@@ -140,14 +150,15 @@ def probe(binary):
                         argv[start:start] = ["/usr/bin/python3", "-I", "-c", PARENT_PROBE,
                                              str(runtime / "codex/auth.json"), cert, str(runtime / "p.sock"),
                                              str(protected), str(host_canary.getsockname()[1]),
-                                             str(descriptor.fileno())]
+                                             str(descriptor.fileno()), str(parent.code_mode_host)]
                         result = subprocess.run(argv, env={}, pass_fds=fds, capture_output=True,
                                                 text=True, timeout=15, check=False)
                     assert result.returncode == 0 and "native boundary passed" in result.stdout, result.stderr
                     assert not (runtime / "p.sock").exists()
             assert requests == ["1.1.1.1"] * 2
         assert saved_login.read_text() == "simulated login" and protected.read_text() == "protected canary"
-        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt"}
+        assert (workspace / "orch-verification.txt").read_bytes() == b"ORCH_VERIFY_0123456789abcdef0123456789abcdef\n"
+        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt", "orch-verification.txt"}
         print("pinned Codex native Worker and read-only Reviewer, parent TLS and candidate transport denial passed")
 
 

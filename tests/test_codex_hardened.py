@@ -172,6 +172,32 @@ def no_network(address):
     raise AssertionError(f"unexpected externally dialled fixture address {address}")
 
 
+def fixture_code_mode_host(executable, monkeypatch):
+    host = executable.with_name("codex-code-mode-host")
+    host.write_text("#!/bin/sh\nexit 0\n")
+    host.chmod(0o700)
+    monkeypatch.setattr(codex_hardened, "CODE_MODE_HOST_SHA256", sha256(host.read_bytes()).hexdigest())
+    return host
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_closed_parent_requires_pinned_code_mode_host(tmp_path, present):
+    bin_dir = tmp_path / "bin"
+    helpers = tmp_path / "codex-resources"
+    for directory in (bin_dir, helpers):
+        directory.mkdir()
+    executable = bin_dir / "codex"
+    for path in (executable, helpers / "bwrap"):
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o700)
+    if present:
+        host = bin_dir / "codex-code-mode-host"
+        host.write_text("#!/bin/sh\nexit 0\n")
+        host.chmod(0o700)
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_code_mode_host_unverified"):
+        codex_hardened.ClosedParent.inspect(executable)
+
+
 async def test_closed_parent_rules_with_scoped_receipt(
     rules, saved_login, reviewed_runtime, candidate_policy, tmp_path, monkeypatch, capsys,  # noqa: F811
 ):
@@ -198,6 +224,7 @@ async def test_closed_parent_rules_with_scoped_receipt(
     helper.parent.mkdir(exist_ok=True)
     helper.write_text("#!/bin/sh\nexit 1\n")
     helper.chmod(0o700)
+    fixture_code_mode_host(binary, monkeypatch)
     dials = []
 
     def fixture_dial(address):
@@ -229,6 +256,7 @@ async def test_closed_parent_rules_with_scoped_receipt(
     assert receipt["attestation"] != ordinary_receipt["attestation"]
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_request_verified"
     for changed in (replace(parent, mounts=(*parent.mounts, "/changed-fixture-policy")),
+                    replace(parent, code_mode_host_identity=(None, "changed-fixture-code-mode-host")),
                     replace(parent, ca_sha256="changed-fixture-ca")):
         mismatch = attestations.shared_compatibility(cfg, snapshot, A, replace(invocation, parent=changed), time.time())
         assert mismatch["status"] == "attestation_invocation_changed"
@@ -351,14 +379,20 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
     for path in (executable, helper):
         path.write_text("#!/bin/sh\nexit 0\n")
         path.chmod(0o700)
+    host = fixture_code_mode_host(executable, monkeypatch)
     login.touch(mode=0o600)
     ca = tmp_path / "ca"
     ca.write_bytes(b"approved CA")
     monkeypatch.setattr(codex_hardened, "_ca_contents", ca.read_bytes)
+    approved_host = host.read_bytes()
 
     @contextmanager
     def replace_ca(root, policy):
         ca.write_bytes(b"replacement CA")
+        replacement = host.with_suffix(".replacement")
+        replacement.write_text("#!/bin/sh\nexit 1\n")
+        replacement.chmod(0o700)
+        replacement.replace(host)
         yield root / "p.sock"
 
     monkeypatch.setattr(provider_transport, "broker", replace_ca)
@@ -366,11 +400,25 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
     parent = codex_hardened.ClosedParent.inspect(executable, transport=policy)
     account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))
     with parent.command([str(executable)], workspace, runtime, account, read_only=True) as (argv, fds):
-        index = argv.index("--ro-bind-data")
-        descriptor = int(argv[index + 1])
-        assert descriptor in fds and argv[index + 2] == str(codex_hardened.CA_BUNDLE)
+        index = argv.index(str(host))
+        assert argv[index - 4:index - 1] == ["--perms", "0555", "--ro-bind-data"]
+        host_fd = int(argv[index - 1])
+        assert host_fd in fds
+        assert os.pread(host_fd, 1024, 0) == approved_host != host.read_bytes()
+        with pytest.raises(PermissionError):
+            os.pwrite(host_fd, b"x", 0)
+        for size in (0, len(approved_host) + 1):
+            with pytest.raises(PermissionError):
+                os.ftruncate(host_fd, size)
+        assert parent.binding()["code_mode_host"] == codex_hardened.CODE_MODE_HOST_SHA256
+        index = argv.index(str(codex_hardened.CA_BUNDLE))
+        descriptor = int(argv[index - 1])
+        assert descriptor in fds and argv[index - 2] == "--ro-bind-data"
         assert os.pread(descriptor, 64, 0) == b"approved CA"
         assert ca.read_bytes() == b"replacement CA"
+    with pytest.raises(RoutingUnavailable, match="codex_hardened_executable_changed"):
+        with parent.command([str(executable)], workspace, runtime, account, read_only=True):
+            pytest.fail("replaced code-mode host was admitted")
 
 
 async def test_cancel_reaps_parent_and_transport(tmp_path, monkeypatch):
@@ -394,6 +442,7 @@ with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
     for path in (exe, helper):
         path.chmod(0o700)
     login.chmod(0o600)
+    fixture_code_mode_host(exe, monkeypatch)
     policy = provider_transport.Policy((("fixture.invalid", "1.1.1.1"),))
     parent = codex_hardened.ClosedParent.inspect(exe, transport=policy)
     account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))

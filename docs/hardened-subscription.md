@@ -63,6 +63,21 @@ The trusted host owns the installed Orch, Registry, SQLite databases, archive, r
 
 The parent runs in Bubblewrap under private mount, PID and network namespaces, with a clean environment and private IPv4 loopback. Its only upstream route is the dedicated broker. It mounts the selected executable, its adjacent bundled sandbox helper, approved OS/tool dependencies, the staged workspace and a dedicated runtime. The expected login file is mounted read-only inside the runtime. No general host root or home is mounted. Git metadata is read-only, as is the entire workspace for Planner and Reviewer. Worker edits are confined to the staged workspace. Python and pytest cache controls redirect incidental artifacts to private temporary storage. External evaluation should compare the complete quiesced manifest, preserve unexpected files and bind the evidence label to the artifact and evaluator.
 
+The Linux Codex 0.174.0 package includes a sibling `codex-code-mode-host`.
+Hardened execution verifies the companion against the reviewed release digest,
+mounts a sealed copy of those bytes read-only in the closed parent, and binds
+its digest to the hardened receipt. Neither the companion path nor the snapshot
+descriptor is available to nested tools.
+Without it, Codex can emit a pre-turn Code Mode warning and fail closed for
+tools even when the model completes a text reply. The verification parser
+still rejects out-of-order events.
+
+Verification diagnostics retain allowlisted event and item types, parser position,
+explicit root attribution when available, and fixed tool failure categories.
+An observed command or file-change event is provisional. Verification still
+requires a completed valid turn and the exact challenge bytes at the host path.
+The report omits provider messages, commands, session IDs and challenge bytes.
+
 The model command uses the existing strict event parser, requested-profile rollout checks, Supervisor admission and Reviewer reserve, subprocess cleanup and evidence recorder. Verification uses the same parent as execution. Its separate signed receipt binds the complete Registry identity, account, scope, launcher and helper digests, policy, and workspace identity. The ordinary receipt slot is unchanged. The stable hardened policy name is recorded only when selected. Abort or cancel using the normal Supervisor mechanism. Bubblewrap ties the namespace to the launcher, and routine subprocess cleanup remains bounded. The historical Python 3.10 transport-finalisation warning remains open.
 
 ## Native runtime and transport

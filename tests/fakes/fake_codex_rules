@@ -119,8 +119,11 @@ def emit(kind, **values):
 
 
 emit("thread.started", thread_id=thread)
-emit("turn.started")
 mode = scenario.get("mode")
+if mode == "pre-turn-warning":
+    emit("item.completed", item={"type": "error", "id": "private-id",
+                                 "message": "Code Mode is unavailable: private-companion-path"})
+emit("turn.started")
 if role == "reviewer" and mode == "review-failure":
     emit("turn.failed", error={"message": "private-fixture-error"})
     sys.exit(1)
@@ -203,6 +206,8 @@ else:
 if mode in ("unknown-event", "unknown-then-malformed"):
     emit("private-unreviewed-event-name", payload="private-event-content")
 if mode == "unknown-then-malformed":
+    print("private-malformed-line", flush=True)
+if mode == "malformed":
     print("private-malformed-line", flush=True)
 if mode == "oversized":
     print("private-oversized" * 100000, flush=True)
