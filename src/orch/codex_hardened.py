@@ -19,6 +19,9 @@ POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
 RUNTIME = "codex-0.174.0-linux-musl-v1"
 CODE_MODE_HOST_SHA256 = "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1"
+# Linux UAPI values, including on Python builds without the fcntl constants.
+F_ADD_SEALS = 1033
+IMMUTABLE_FILE_SEALS = 0x0F  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -227,8 +230,7 @@ class ClosedParent:
                 if _identity(self.code_mode_host, snapshot=host) != self.code_mode_host_identity:
                     raise RoutingUnavailable("codex_hardened_executable_changed")
                 host.flush()
-                fcntl.fcntl(host_fd, fcntl.F_ADD_SEALS,
-                            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+                fcntl.fcntl(host_fd, F_ADD_SEALS, IMMUTABLE_FILE_SEALS)
                 host.seek(0)
                 args += ["--perms", "0555", "--ro-bind-data", str(host_fd), str(self.code_mode_host)]
                 fd = resources.enter_context(isolation._offline_filter(native_parent=True))

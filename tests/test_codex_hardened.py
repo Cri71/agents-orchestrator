@@ -1,7 +1,6 @@
 """Exercise the committed closed parent via existing Codex receipt and Rules paths."""
 
 import asyncio
-import fcntl
 import json
 import os
 import socket
@@ -406,9 +405,11 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
         host_fd = int(argv[index - 1])
         assert host_fd in fds
         assert os.pread(host_fd, 1024, 0) == approved_host != host.read_bytes()
-        assert fcntl.fcntl(host_fd, fcntl.F_GET_SEALS) & fcntl.F_SEAL_WRITE
         with pytest.raises(PermissionError):
             os.pwrite(host_fd, b"x", 0)
+        for size in (0, len(approved_host) + 1):
+            with pytest.raises(PermissionError):
+                os.ftruncate(host_fd, size)
         assert parent.binding()["code_mode_host"] == codex_hardened.CODE_MODE_HOST_SHA256
         index = argv.index(str(codex_hardened.CA_BUNDLE))
         descriptor = int(argv[index - 1])
