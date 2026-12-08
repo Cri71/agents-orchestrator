@@ -340,6 +340,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     routing = sub.add_parser("routing", help="verify local access or inspect routing decisions")
     routing_commands = routing.add_subparsers(dest="routing_cmd", required=True)
+    usage = routing_commands.add_parser("usage", help="report model usage and routing for one run")
+    usage.add_argument("--run-id", required=True, type=int)
+    usage.add_argument("--evidence-db", type=Path, help="existing persistent evidence Store (read-only)")
+    usage.add_argument("--json", action="store_true", help="print deterministic JSON")
     routing_show = routing_commands.add_parser("show")
     routing_commands.add_parser("isolation-check", help="run disposable, call-free offline role probes")
     from .exploration_cli import options as exploration_options
@@ -969,6 +973,25 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "usage":
+        from contextlib import closing
+        from .routing_usage import human, report
+
+        try:
+            execution_path = args.db or default_db_path()
+            with closing(Store(execution_path, read_only=True)) as store:
+                if args.evidence_db is None:
+                    data = report(store, args.run_id, store_path=execution_path)
+                else:
+                    with closing(Store(args.evidence_db, read_only=True)) as evidence_store:
+                        data = report(store, args.run_id, evidence_store=evidence_store,
+                                      store_path=execution_path)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print(f"orch routing usage: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+              if args.json else human(data))
+        return 0
     if args.routing_cmd == "exploration":
         from .exploration_cli import run
 
