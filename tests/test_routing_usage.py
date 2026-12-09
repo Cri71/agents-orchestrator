@@ -3,8 +3,8 @@ import json
 import pytest
 
 from orch.cli import main
-from orch.routing_usage import _acceptance, _attempt, _decision, report
 from orch.evidence_archive import Archive
+from orch.routing_usage import _acceptance, _attempt, _decision, report
 from orch.store import Store
 
 
@@ -26,7 +26,7 @@ def _db(path):
                  "version": 1,
                  "process": {"started": True, "status": "ok"},
                  "usage": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
-                 "identity": {"model": "served-model", "effort": "high", "model_sources": ["codex_rollout"],
+                 "identity": {"model": "served-model", "effort": "high", "model_sources": ["codex_turn_completed"], "effort_sources": ["codex_turn_completed"],
                               "model_conflict": False, "effort_conflict": False},
              }})))
         store.conn.execute("""INSERT INTO routing_decisions
@@ -90,7 +90,7 @@ def test_retry_context_failure_invalidates_confirmation_and_cost_but_keeps_usage
         row["result_json"] = json.dumps(facts)
         row["retry_reason"] = retry_reason
 
-        attempt = _attempt(row)
+        attempt = _attempt(row, "subscription")
 
         assert attempt["requested"] == {"backend": "codex", "model": "requested-model", "effort": "low"}
         assert attempt["locally_confirmed"] == expected_confirmed
@@ -184,10 +184,10 @@ def test_acceptance_rejects_colliding_or_mismatched_sealed_identity(monkeypatch)
 def test_imported_label_persists_and_binds_by_sealed_identity(tmp_path):
     import time
 
+    from test_evidence_collection import make_archive, registered
+
     from orch import evidence_collection, evidence_db
     from orch.calibration import digest
-
-    from test_evidence_collection import make_archive, registered
 
     execution, evidence_store = Store(tmp_path / "execution.db"), Store(tmp_path / "evidence.db")
     decoy = Store(tmp_path / "decoy.db")
@@ -278,7 +278,8 @@ def test_decision_preserves_exact_exploration_propensities(
                                                           "effort": "high", "exploration_outcome": outcome},
                     **saved}
 
-    result = _decision(DecisionStore(), 3)
+    result = _decision(DecisionStore(), 3, {4: {"process_started": True, "actual_profile": {
+        "backend": "codex", "model": "choice", "effort": "high"}}})
     assert result["exploration_mode"] == expected_mode
     assert result["proposal_propensity"] == proposal
     assert result["actual_action_propensity"] == action
@@ -293,4 +294,122 @@ def test_abstained_decision_has_no_actual_profile():
                     "selection": {"profile": {"backend": "codex", "model": "base", "effort": "low"}},
                     "reason": "baseline_invalid", "abstained": True, "actual": None}
 
-    assert _decision(DecisionStore(), 3)["actual_profile"] is None
+    assert _decision(DecisionStore(), 3, {})["actual_profile"] is None
+
+
+@pytest.mark.parametrize(("direct", "expected"), [(False, None), (True, "provider-model")])
+def test_review_provider_identity_requires_direct_event(direct, expected):
+    from orch.execution_facts import KEY, ExecutionFacts
+
+    store, run = _db(":memory:")
+    try:
+        facts = ExecutionFacts(process_started=True, process_status="ok")
+        facts.codex({"type": "turn.started"})
+        event = {"type": "turn.completed", "usage": {"input_tokens": 4, "output_tokens": 2,
+                                                     "cached_input_tokens": 0}}
+        if direct:
+            event["model"] = "provider-model"
+        facts.codex(event)
+        facts.codex_log({"type": "turn_context", "payload": {
+            "reasoning_effort": "high", "model": "provider-model" if direct else "requested-model"}})
+        with store.conn:
+            store.conn.execute("UPDATE attempts SET result_json=?", (json.dumps({
+                KEY: facts.record("codex", read_only=False, cli_version="0.174.0", custom_config=False)}),))
+        attempt, = report(store, run)["attempts"]
+        assert attempt["provider_served"] == (
+            {"backend": "codex", "model": expected, "effort": None} if expected else None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("started", [True, False, None])
+def test_review_distinguishes_selection_and_actual_start(started):
+    store, run = _db(":memory:")
+    try:
+        row = store.attempts(run)[0]
+        facts = json.loads(row["result_json"])
+        facts["_execution_facts"]["process"]["started"] = started
+        with store.conn:
+            store.conn.execute("UPDATE attempts SET result_json=?, routing_decision_id=1", (json.dumps(facts),))
+        data = report(store, run)
+        decision, = data["decisions"]
+        assert (decision["actual_profile"] is not None) is (started is True)
+        assert decision["selected_profile"] == {"backend": "codex", "model": "requested-model", "effort": "low"}
+        assert decision["process_started"] is started
+        assert data["attempts"][0]["process_started"] is started
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("auth", "valid"), [("api-key", False), (None, False), ("subscription", True)])
+def test_review_confirmation_requires_matching_run_authentication(auth, valid):
+    store, run = _db(":memory:")
+    try:
+        row = store.attempts(run)[0]
+        raw = json.loads(row["result_json"])
+        facts = raw["_execution_facts"]
+        facts.update(context={"cli_version_probe": "0.174.0"}, codex_request={
+            "authentication": "subscription", "status": "ok", "evidence_level": "request_verified",
+            "requested": {"model": row["model"], "effort": row["effort"]},
+            "locally_confirmed": {"model": row["model"], "effort": row["effort"]},
+            "api_equivalent_usd": 0.0000185})
+        facts["usage"]["status"] = "complete"
+        with store.conn:
+            store.conn.execute("UPDATE runs SET config_json=?", (json.dumps({"codex_auth": auth}),))
+            store.conn.execute("UPDATE attempts SET result_json=?", (json.dumps(raw),))
+        attempt, = report(store, run)["attempts"]
+        assert (attempt["locally_confirmed"] is not None) is valid
+        assert attempt["api_equivalent_usd"] == (0.0000185 if valid else None)
+        assert attempt["requested"]["model"] == row["model"] and attempt["input_tokens"] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    (None, (None, None, None)),
+    ({"status": "partial", "input_tokens": 0, "known_partial_subtotals": {"output_tokens": 2}}, (0, None, 2)),
+    ({"status": "ambiguous", "input_tokens": 17}, (None, None, None)),
+])
+def test_review_inflight_defaults_and_partial_usage(usage, expected):
+    store, run = _db(":memory:")
+    try:
+        row = store.attempts(run)[0]
+        attempt_id = store.start_attempt(run, row["task_id"], "worker", "agent-1", "codex")
+        if usage is not None:
+            facts = {"version": 1, "process": {"started": True, "status": "running"}, "usage": usage}
+            with store.conn:
+                store.conn.execute("UPDATE attempts SET result_json=? WHERE id=?",
+                                   (json.dumps({"_execution_facts": facts}), attempt_id))
+        attempt = report(store, run)["attempts"][-1]
+        assert tuple(attempt[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens")) == expected
+        assert attempt["timing"] == "censored"
+    finally:
+        store.close()
+
+
+def test_review_reports_pre_v4_store_without_mutation(tmp_path, capsys):
+    from test_schema import unversioned_db
+
+    path = tmp_path / "historical.db"
+    unversioned_db(path)
+    before = path.read_bytes()
+    assert main(["--db", str(path), "routing", "usage", "--run-id", "2", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["attempts"]) == 3
+    assert all(a["routing_decision_id"] is None for a in result["attempts"])
+    assert result["decisions"] == [] and path.read_bytes() == before
+
+
+
+def test_review_unsupported_store_schema_returns_compatibility_error(tmp_path, capsys):
+    path = tmp_path / "future.db"
+    store, run = _db(path)
+    try:
+        with store.conn:
+            store.conn.execute("PRAGMA user_version=99")
+    finally:
+        store.close()
+    before = path.read_bytes()
+    assert main(["--db", str(path), "routing", "usage", "--run-id", str(run), "--json"]) == 2
+    assert "unsupported execution Store schema 99" in capsys.readouterr().err
+    assert path.read_bytes() == before

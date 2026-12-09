@@ -975,6 +975,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 def cmd_routing(args: argparse.Namespace) -> int:
     if args.routing_cmd == "usage":
         from contextlib import closing
+
         from .routing_usage import human, report
 
         try:
