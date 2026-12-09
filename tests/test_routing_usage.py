@@ -66,6 +66,43 @@ def test_run_report_preserves_zero_and_separates_requested_from_served(tmp_path)
     assert data["independent_acceptance"] == {"functional": None, "integrity": None}
 
 
+@pytest.mark.parametrize(("retry_reason", "api_cost", "expected_confirmed", "expected_cost"), [
+    ("live_context_changed", 0.0000185, None, None),
+    ("codex_invocation_context_changed", 0.0000185, None, None),
+    (None, 0.0000185, {"backend": "codex", "model": "requested-model", "effort": "low"}, 0.0000185),
+    (None, 0, {"backend": "codex", "model": "requested-model", "effort": "low"}, 0),
+    (None, None, {"backend": "codex", "model": "requested-model", "effort": "low"}, None),
+])
+def test_retry_context_failure_invalidates_confirmation_and_cost_but_keeps_usage(
+        retry_reason, api_cost, expected_confirmed, expected_cost):
+    store, run = _db(":memory:")
+    try:
+        row = dict(store.attempts(run)[0])
+        facts = json.loads(row["result_json"])
+        facts["_execution_facts"]["context"] = {"cli_version_probe": "1.2.3"}
+        facts["_execution_facts"]["usage"]["status"] = "complete"
+        facts["_execution_facts"]["codex_request"] = {
+            "authentication": "subscription", "status": "ok", "evidence_level": "request_verified",
+            "requested": {"model": "requested-model", "effort": "low"},
+            "locally_confirmed": {"model": "requested-model", "effort": "low"},
+            "api_equivalent_usd": api_cost,
+        }
+        row["result_json"] = json.dumps(facts)
+        row["retry_reason"] = retry_reason
+
+        attempt = _attempt(row)
+
+        assert attempt["requested"] == {"backend": "codex", "model": "requested-model", "effort": "low"}
+        assert attempt["locally_confirmed"] == expected_confirmed
+        assert attempt["api_equivalent_usd"] == expected_cost
+        assert attempt["input_tokens"] == attempt["cached_input_tokens"] == attempt["output_tokens"] == 0
+        assert attempt["retry_reason"] == retry_reason
+        assert attempt["operational_outcome"] == "ok"
+        assert attempt["wall_ms"] == 200 and attempt["timing"] == "measured"
+    finally:
+        store.close()
+
+
 def test_routing_usage_cli_is_deterministic_and_missing_run_is_clear(tmp_path, capsys):
     store, run = _db(tmp_path / "exec.db")
     store.close()

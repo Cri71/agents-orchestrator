@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .execution_facts import KEY, identifier, mapping
+from .requested_evidence import context_failure
 from .store import file_identity
 
 
@@ -39,7 +40,9 @@ def _attempt(row):
     confirmed_raw = mapping(request.get("locally_confirmed"))
     asked_raw = mapping(request.get("requested"))
     cli_version = mapping(facts.get("context")).get("cli_version_probe")
-    confirmed = (row["backend"] == "codex" and request.get("authentication") in ("subscription", "api-key")
+    invalidated = context_failure(row["retry_reason"])
+    confirmed = (not invalidated and row["backend"] == "codex"
+                 and request.get("authentication") in ("subscription", "api-key")
                  and request.get("status") == "ok" and request.get("evidence_level") == "request_verified"
                  and isinstance(cli_version, str) and bool(cli_version) and process.get("started") is True
                  and process.get("status") == "ok" and not request.get("context_changes")
@@ -71,7 +74,7 @@ def _attempt(row):
         cached_tokens = _valid_count(row["cache_read_tokens"])
     if started is not False and output_tokens is None and row["output_tokens"] is not None:
         output_tokens = _valid_count(row["output_tokens"])
-    cost = request.get("api_equivalent_usd") if (locally_confirmed is not None
+    cost = request.get("api_equivalent_usd") if (not invalidated and locally_confirmed is not None
              and usage.get("status") == "complete") else None
     if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
         cost = None
