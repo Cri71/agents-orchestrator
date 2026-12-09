@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -45,33 +46,34 @@ def _attempt(row):
                  and asked_raw == confirmed_raw == {"model": row["model"], "effort": row["effort"]}
                  and identifier(confirmed_raw.get("model")) and identifier(confirmed_raw.get("effort")))
     locally_confirmed = _profile(row["backend"], confirmed_raw.get("model"), confirmed_raw.get("effort")) if confirmed else None
+    started = process.get("started")
     # Stream/runtime identity is direct evidence only when singular and conflict-free.
     sources = set(identity.get("model_sources") or ())
     direct_sources = {"claude_assistant", "claude_result_model_usage", "codex_turn_completed", "codex_rollout"}
-    direct_model = (identity.get("model") if facts.get("version") == 1
+    direct_model = (identity.get("model") if started is not False and facts.get("version") == 1
                     and not identity.get("model_conflict") and sources & direct_sources
                     and identifier(identity.get("model")) else None)
     direct_effort = (identity.get("effort") if direct_model and not identity.get("effort_conflict")
                      and identifier(identity.get("effort")) else None)
     provider_served = _profile(row["backend"], direct_model, direct_effort) if direct_model else None
     actual_profile = provider_served
-    started = process.get("started")
     status = process.get("status") or row["status"]
-    timing = ("censored" if row["finished_at"] is None or status in
+    timing = ("missing" if started is False else "censored" if row["finished_at"] is None or status in
               ("timeout", "stalled", "cancelled", "interrupted") else
               "measured" if row["wall_ms"] is not None else "missing")
-    input_tokens = _valid_count(usage.get("input_tokens"))
-    cached_tokens = _valid_count(usage.get("cache_read_tokens"))
-    output_tokens = _valid_count(usage.get("output_tokens"))
+    input_tokens = _valid_count(usage.get("input_tokens")) if started is not False else None
+    cached_tokens = _valid_count(usage.get("cache_read_tokens")) if started is not False else None
+    output_tokens = _valid_count(usage.get("output_tokens")) if started is not False else None
     # Historical counters remain useful when no portable fact is available.
-    if input_tokens is None and row["input_tokens"] not in (None, 0):
+    if started is not False and input_tokens is None and row["input_tokens"] is not None:
         input_tokens = _valid_count(row["input_tokens"])
-    if cached_tokens is None and row["cache_read_tokens"] not in (None, 0):
+    if started is not False and cached_tokens is None and row["cache_read_tokens"] is not None:
         cached_tokens = _valid_count(row["cache_read_tokens"])
-    if output_tokens is None and row["output_tokens"] not in (None, 0):
+    if started is not False and output_tokens is None and row["output_tokens"] is not None:
         output_tokens = _valid_count(row["output_tokens"])
-    cost = request.get("api_equivalent_usd")
-    if type(cost) not in (int, float) or cost < 0:
+    cost = request.get("api_equivalent_usd") if (locally_confirmed is not None
+             and usage.get("status") == "complete") else None
+    if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
         cost = None
     return {
         "attempt_id": row["id"], "task_id": row["task_id"], "task_key": row["task_key"],
@@ -81,7 +83,7 @@ def _attempt(row):
                              or mapping(facts.get("context")).get("runtime_contract")),
         "actual_profile": actual_profile, "input_tokens": input_tokens,
         "cached_input_tokens": cached_tokens, "output_tokens": output_tokens,
-        "wall_ms": row["wall_ms"], "timing": timing, "api_equivalent_usd": cost,
+        "wall_ms": None if started is False else row["wall_ms"], "timing": timing, "api_equivalent_usd": cost,
         "retry_reason": row["retry_reason"], "exit_code": row["exit_code"],
         "operational_outcome": status, "routing_decision_id": row["routing_decision_id"],
         "_started": started,
@@ -129,27 +131,35 @@ def _acceptance(store, evidence_store, run_id, marker):
     unknown = {"functional": None, "integrity": None}
     if evidence_store is None or not isinstance(marker, dict):
         return unknown
-    source, uid = marker.get("source"), marker.get("uid")
-    if not source or not uid:
+    source, uid, mode = marker.get("source"), marker.get("uid"), marker.get("mode")
+    if not source or not uid or mode not in ("observational", "controlled", "synthetic"):
         return unknown
     from . import evidence_collection as collection
     from . import evidence_db
 
     conn = evidence_store.conn
     evidence_db.require_schema(conn)
-    # UID and source are the sealed publication identity; local_run_id is an
-    # additional exact binding. This query is indexed and never inventories archives.
-    rows = conn.execute("SELECT * FROM evidence_observations WHERE source=? AND uid=? AND local_run_id=?",
-                        (source, uid, run_id)).fetchall()
+    # The sealed envelope ID is stable across imports; local_run_id is optional
+    # and numeric run IDs are local to one Store.
+    from .calibration import digest
+    identity = digest([mode, source, uid])
+    rows = conn.execute("SELECT * FROM evidence_observations WHERE id=?", (identity,)).fetchall()
     if not rows:
         return unknown
     verdicts = []
     for row in rows:
         doc = evidence_db._load_observation(row)
-        if (doc["source"] != source or doc["uid"] != uid
-                or evidence_db.native_link(store, doc) != run_id):
+        if (doc["id"] != identity or doc["source"] != source or doc["uid"] != uid
+                or doc["provenance"] != mode):
             continue
-        for label in evidence_db._labels(conn, doc):
+        # When this observation carries a native execution projection, prove
+        # that projection against the current marker and execution facts.
+        if doc.get("record") is not None and evidence_db.native_link(store, doc) != run_id:
+            continue
+        labels = evidence_db._labels(conn, doc)
+        if any(not evidence_db._compatible_label(a, b) for i, a in enumerate(labels) for b in labels[i + 1:]):
+            return unknown
+        for label in labels:
             if label["provenance"] != "independent_attestation":
                 continue
             verdicts.append(label)
@@ -169,6 +179,8 @@ def _acceptance(store, evidence_store, run_id, marker):
 def _summaries(attempts, key):
     groups = defaultdict(list)
     for attempt in attempts:
+        if attempt.get("_started") is False:
+            continue
         if key == "by_profile":
             identity = attempt.get("actual_profile")
             group = json.dumps(identity, sort_keys=True, separators=(",", ":")) if identity is not None else "null"

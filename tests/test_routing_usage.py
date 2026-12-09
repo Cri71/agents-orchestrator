@@ -3,13 +3,15 @@ import json
 import pytest
 
 from orch.cli import main
-from orch.routing_usage import _acceptance, _decision, report
+from orch.routing_usage import _acceptance, _attempt, _decision, report
+from orch.evidence_archive import Archive
 from orch.store import Store
 
 
 def _db(path):
     store = Store(path)
-    run = store.create_run("private prompt", ".", {"_evidence_collection": {"source": "s1", "uid": "u1"}})
+    run = store.create_run("private prompt", ".", {"_evidence_collection": {
+        "source": "s1", "mode": "observational", "uid": "u1"}})
     with store.conn:
         store.conn.execute("UPDATE runs SET status='done', finished_at=20 WHERE id=?", (run,))
         task = store.conn.execute(
@@ -87,12 +89,44 @@ def test_report_does_not_echo_private_prompt_or_paths(tmp_path):
     assert str(tmp_path) not in encoded
 
 
-def test_independent_acceptance_uses_separate_functional_and_integrity_verdicts(monkeypatch):
+def test_independent_acceptance_uses_imported_sealed_identity_without_local_linkage(monkeypatch):
     from orch import evidence_db
+    from orch.calibration import digest
 
     class Cursor:
         def fetchall(self):
             return [object()]
+
+    class Connection:
+        def execute(self, sql, params):
+            assert "WHERE id=?" in sql
+            assert params == (digest(["observational", "s1", "u1"]),)
+            return Cursor()
+
+    class EvidenceStore:
+        conn = Connection()
+
+    doc = {"id": digest(["observational", "s1", "u1"]), "source": "s1", "uid": "u1",
+           "provenance": "observational", "record": None}
+    label = {"provenance": "independent_attestation", "result": {
+        "verdict": "functional_pass", "functional_tests": True, "integrity": True,
+        "available_at": 5, "artifact": "a"}, "sha256": "a" * 64}
+    monkeypatch.setattr(evidence_db, "require_schema", lambda _conn: 5)
+    monkeypatch.setattr(evidence_db, "_load_observation", lambda _row: doc)
+    monkeypatch.setattr(evidence_db, "_labels", lambda _conn, _doc: [label])
+    monkeypatch.setattr(evidence_db, "native_link", lambda _store, _doc: 7)
+    assert _acceptance(object(), EvidenceStore(), 7, {
+        "source": "s1", "mode": "observational", "uid": "u1"}) == {
+        "functional": "pass", "integrity": "pass"}
+
+
+def test_acceptance_rejects_colliding_or_mismatched_sealed_identity(monkeypatch):
+    from orch import evidence_db
+    from orch.calibration import digest
+
+    class Cursor:
+        def fetchall(self):
+            return [1]
 
     class Connection:
         def execute(self, _sql, _params):
@@ -101,16 +135,92 @@ def test_independent_acceptance_uses_separate_functional_and_integrity_verdicts(
     class EvidenceStore:
         conn = Connection()
 
-    doc = {"source": "s1", "uid": "u1", "provenance": "observational"}
-    label = {"provenance": "independent_attestation", "result": {
-        "verdict": "functional_pass", "functional_tests": True, "integrity": True,
-        "available_at": 5, "artifact": "a"}}
+    doc = {"id": digest(["observational", "other-source", "u1"]), "source": "other-source",
+           "uid": "u1", "provenance": "observational", "record": None}
     monkeypatch.setattr(evidence_db, "require_schema", lambda _conn: 5)
     monkeypatch.setattr(evidence_db, "_load_observation", lambda _row: doc)
-    monkeypatch.setattr(evidence_db, "_labels", lambda _conn, _doc: [label])
-    monkeypatch.setattr(evidence_db, "native_link", lambda _store, _doc: 7)
-    assert _acceptance(object(), EvidenceStore(), 7, {"source": "s1", "uid": "u1"}) == {
-        "functional": "pass", "integrity": "pass"}
+    assert _acceptance(object(), EvidenceStore(), 7, {
+        "source": "s1", "mode": "observational", "uid": "u1"}) == {
+        "functional": None, "integrity": None}
+
+
+def test_imported_label_persists_and_binds_by_sealed_identity(tmp_path):
+    import time
+
+    from orch import evidence_collection, evidence_db
+    from orch.calibration import digest
+
+    from test_evidence_collection import make_archive, registered
+
+    execution, evidence_store = Store(tmp_path / "execution.db"), Store(tmp_path / "evidence.db")
+    decoy = Store(tmp_path / "decoy.db")
+    archive_path = make_archive(tmp_path)
+    try:
+        with Archive(archive_path) as archive:
+            run = registered(execution, archive)
+            marker = json.loads(execution.run(run)["config_json"])["_evidence_collection"]
+            doc = evidence_collection.project_run(
+                execution, run, marker["source"], marker["mode"], time.time() + 1)
+            assert doc is not None
+            finished = doc["record"]["finished_at"]
+            label = evidence_collection.label_document(doc, {
+                "verdict": "functional_pass", "artifact": digest("artifact"),
+                "protocol": digest("protocol"), "evidence": digest("evidence"),
+                "observed_at": finished + 1, "available_at": finished + 2,
+                "functional_tests": True, "integrity": True})
+        with evidence_store.conn:
+            evidence_db._insert_observation(evidence_store.conn, doc, digest("origin"),
+                                            time.time(), None, check_native=False)
+            evidence_db._insert_label(evidence_store.conn, label, digest("origin"), time.time())
+        saved = evidence_store.conn.execute(
+            "SELECT local_run_id FROM evidence_observations WHERE id=?", (doc["id"],)).fetchone()
+        assert saved["local_run_id"] is None
+        assert _acceptance(execution, evidence_store, run, marker) == {
+            "functional": "pass", "integrity": "pass"}
+        decoy_run = decoy.create_run("unrelated", ".", {"_evidence_collection": {
+            "source": "s2", "mode": marker["mode"], "uid": digest("other-uid")}})
+        assert decoy_run == run
+        assert _acceptance(decoy, evidence_store, decoy_run, marker) == {
+            "functional": None, "integrity": None}
+    finally:
+        execution.close()
+        evidence_store.close()
+        decoy.close()
+
+
+def test_historical_null_and_literal_zero_counters_remain_distinct():
+    store, run = _db(":memory:")
+    try:
+        rows = store.attempts(run)
+        with store.conn:
+            store.conn.execute("UPDATE attempts SET result_json='{}', input_tokens=NULL, output_tokens=NULL, cache_read_tokens=NULL WHERE id=?",
+                               (rows[0]["id"],))
+        row = store.attempts(run)[0]
+        attempt = _attempt(row)
+        assert attempt["input_tokens"] is attempt["cached_input_tokens"] is attempt["output_tokens"] is None
+        with store.conn:
+            store.conn.execute("UPDATE attempts SET input_tokens=0, output_tokens=0, cache_read_tokens=0 WHERE id=?",
+                               (rows[0]["id"],))
+        attempt = _attempt(store.attempts(run)[0])
+        assert attempt["input_tokens"] == attempt["cached_input_tokens"] == attempt["output_tokens"] == 0
+    finally:
+        store.close()
+
+
+def test_unstarted_attempt_is_not_reported_as_usage_or_timing():
+    store, run = _db(":memory:")
+    try:
+        row = store.attempts(run)[0]
+        facts = json.loads(row["result_json"])
+        facts["_execution_facts"]["process"]["started"] = False
+        row = dict(row)
+        row["result_json"] = json.dumps(facts)
+        attempt = _attempt(row)
+        assert attempt["provider_served"] is None
+        assert attempt["input_tokens"] is attempt["cached_input_tokens"] is attempt["output_tokens"] is None
+        assert attempt["wall_ms"] is None and attempt["timing"] == "missing"
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize(("saved", "outcome", "expected_mode", "proposal", "action"), [
