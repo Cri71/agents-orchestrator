@@ -450,11 +450,16 @@ def test_zero_with_large_exponent_has_bounded_representation(tmp_path):
     assert json.loads(r.stdout)["resources"]["measured_api_equivalent_usd"] == "0"
 
 
-def test_shared_milestone_record_cannot_double_count_cost(tmp_path):
+@pytest.mark.parametrize(("measurements", "alias_path", "cost", "wall"), [
+    ({"api_equivalent_usd": "0.5", "wall_ms": 100}, True, "0.5", 100),
+    ({"api_equivalent_usd": 0, "wall_ms": 0}, False, "0", 0),
+    ({}, True, None, None),
+])
+def test_shared_milestone_record_cannot_double_count_cost(tmp_path, measurements, alias_path, cost, wall):
     digest = "a" * 64
-    record = {"artifact_sha256": digest, "api_equivalent_usd": "0.5", "wall_ms": 100}
+    record = {"artifact_sha256": digest, **measurements}
     ref = _write_record(tmp_path, "shared.json", record)
-    alias = _write_record(tmp_path, "shared-copy.json", record)
+    alias = _write_record(tmp_path, "shared-copy.json", record) if alias_path else ref
     manifest = {"version": 1, "episode_id": "shared-milestones", "milestones": [
         {"kind": "independent_evaluation", "artifact": digest, "record": ref},
         {"kind": "external_review", "artifact": digest, "record": alias}]}
@@ -468,8 +473,42 @@ def test_shared_milestone_record_cannot_double_count_cost(tmp_path):
     assert [m["wall_ms"] for m in data["milestones"]] == [None, None]
     assert data["resources"]["external_cost_coverage"]["measured"] == 0
     assert data["resources"]["measured_api_equivalent_usd"] is None
+    assert data["resources"]["complete_episode_cost"] is False
+    assert data["resources"]["episode_elapsed_ms"] is None
 
     del manifest["milestones"][1]
     result = _lifecycle_cli(tmp_path, manifest)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["resources"]["measured_api_equivalent_usd"] == "0.5"
+    data = json.loads(result.stdout)
+    assert data["milestones"][0]["api_equivalent_usd"] == cost
+    assert data["milestones"][0]["wall_ms"] == wall
+    assert data["milestones"][0]["explicitly_scoped"] is True
+    assert data["resources"]["measured_api_equivalent_usd"] == cost
+
+
+def test_distinct_milestone_records_keep_equal_measurements(tmp_path):
+    digest = "b" * 64
+    kinds = ("independent_evaluation", "external_review")
+    milestones = []
+    for kind in kinds:
+        ref = _write_record(tmp_path, f"{kind}.json", {
+            "kind": kind, "artifact_sha256": digest, "api_equivalent_usd": "0.5", "wall_ms": 100})
+        milestones.append({"kind": kind, "artifact": digest, "record": ref})
+    manifest = {"version": 1, "episode_id": "distinct-milestones", "milestones": milestones}
+
+    result = _lifecycle_cli(tmp_path, manifest)
+
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert {m["record_sha256"] for m in data["milestones"]} == {
+        milestone["record"]["sha256"] for milestone in milestones}
+    assert all(m["explicitly_scoped"] for m in data["milestones"])
+    assert [(m["api_equivalent_usd"], m["wall_ms"]) for m in data["milestones"]] == [("0.5", 100)] * 2
+    assert data["resources"]["measured_api_equivalent_usd"] == "1.0"
+    assert data["resources"]["complete_episode_cost"] is False
+    assert data["resources"]["episode_elapsed_ms"] is None
+
+    (tmp_path / "external_review.json").write_text("{}")
+    invalid = _lifecycle_cli(tmp_path, manifest)
+    assert invalid.returncode == 2
+    assert "digest mismatch" in invalid.stderr

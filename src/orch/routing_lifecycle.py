@@ -360,6 +360,7 @@ def _validate_milestone_links(kind, identity, record, deliveries, audits):
 
 def _milestones(base, entries, deliveries=(), verifications=()):
     result, seen = [], set()
+    measurements = {}
     by_uid = {d["execution_uid"]: d for d in deliveries}
     audit_digests = {v["record_sha256"] for v in verifications}
     for item in entries:
@@ -402,15 +403,19 @@ def _milestones(base, entries, deliveries=(), verifications=()):
                           for names in _MILESTONE_IDENTITIES.values() for field in names
                           if field != "artifact_sha256")
         scoped = bool(claims) and not other_event
-        wall = _number(record.get("wall_ms"), "wall_ms", integer=True) if scoped else None
-        cost = _currency(record.get("api_equivalent_usd"), "api_equivalent_usd") if scoped else None
-        result.append({"kind": kind, "artifact": identity, "record_sha256": item["record"]["sha256"],
-                       "wall_ms": wall, "api_equivalent_usd": cost, "explicitly_scoped": scoped,
+        digest = item["record"]["sha256"]
+        if scoped:
+            measurements[digest] = (_number(record.get("wall_ms"), "wall_ms", integer=True),
+                                    _currency(record.get("api_equivalent_usd"), "api_equivalent_usd"))
+        result.append({"kind": kind, "artifact": identity, "record_sha256": digest,
+                       "wall_ms": None, "api_equivalent_usd": None, "explicitly_scoped": False,
                        "identity_confirmed": bool(claims)})
     references = Counter(event["record_sha256"] for event in result)
     for event in result:
-        if references[event["record_sha256"]] > 1:
-            event.update(explicitly_scoped=False, wall_ms=None, api_equivalent_usd=None)
+        digest = event["record_sha256"]
+        if references[digest] == 1 and digest in measurements:
+            wall, cost = measurements[digest]
+            event.update(explicitly_scoped=True, wall_ms=wall, api_equivalent_usd=cost)
     return result
 
 
