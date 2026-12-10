@@ -1,0 +1,380 @@
+"""Read-only, manifest-linked development episode reporting."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from decimal import Decimal, InvalidOperation
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from . import evidence_db
+from .registry import _constant, _object
+from .routing_usage import report as run_report
+from .store import Store
+
+_HEX = set("0123456789abcdef")
+_LISTS = ("deliveries", "verifications", "milestones", "reviewer_assessments")
+_REVIEW = ("confirmed_detected", "confirmed_missed", "unconfirmed", "out_of_scope", "unknown")
+
+
+def _hash(value, name):
+    if not isinstance(value, str) or len(value) != 64 or any(c not in _HEX for c in value):
+        raise ValueError(f"invalid {name}")
+    return value
+
+
+def _read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object,
+                           parse_constant=_constant)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON input: {path.name}") from None
+
+
+def _digest_bytes(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _record(base, ref, what):
+    if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+        raise ValueError(f"invalid {what} reference")
+    if not isinstance(ref["path"], str) or not ref["path"]:
+        raise ValueError(f"invalid {what} path")
+    expected = _hash(ref["sha256"], f"{what} digest")
+    path = (base / ref["path"]).resolve()
+    if not path.is_file() or _digest_bytes(path) != expected:
+        raise ValueError(f"{what} digest mismatch or file unavailable")
+    return _read_json(path)
+
+
+def _number(value, name, *, integer=False, nullable=True):
+    if value is None and nullable:
+        return None
+    if integer:
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid {name}")
+        return value
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"invalid {name}")
+    return value
+
+
+def _currency(value, name):
+    if isinstance(value, str):
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
+            raise ValueError(f"invalid {name}")
+        try:
+            parsed = Decimal(value)
+        except InvalidOperation:
+            raise ValueError(f"invalid {name}") from None
+        if not parsed.is_finite() or parsed < 0:
+            raise ValueError(f"invalid {name}")
+        return value
+    return _number(value, name)
+
+
+def _sum_currency(values):
+    if not values:
+        return 0
+    total = sum((Decimal(str(value)) for value in values), Decimal(0))
+    if any(isinstance(value, str) for value in values):
+        return format(total, "f")
+    return float(total)
+
+
+def _manifest(path):
+    path = Path(path).resolve()
+    data = _read_json(path)
+    if not isinstance(data, dict) or data.get("version") != 1 or type(data.get("version")) is not int:
+        raise ValueError("manifest must be a version 1 object")
+    episode = data.get("episode_id")
+    if not isinstance(episode, str) or not episode.strip():
+        raise ValueError("manifest episode_id must be nonempty")
+    if set(data) - {"version", "episode_id", *_LISTS}:
+        raise ValueError("manifest contains unsupported fields")
+    for field in _LISTS:
+        if field in data and not isinstance(data[field], list):
+            raise ValueError(f"manifest {field} must be a list")
+    return path.parent, data
+
+
+def _link_delivery(base, item):
+    required = {"kind", "execution_db", "run_id", "execution_uid", "evidence_db", "observation_id",
+                "observation_sha256", "label_sha256", "artifact_sha256"}
+    if not isinstance(item, dict) or not required <= item.keys() or set(item) - required:
+        raise ValueError("invalid delivery fields")
+    kind = item["kind"]
+    if kind not in ("original", "repair"):
+        raise ValueError("delivery kind must be original or repair")
+    for key in ("execution_uid",):
+        if not isinstance(item[key], str) or not item[key]:
+            raise ValueError(f"invalid delivery {key}")
+    if type(item["run_id"]) is not int or item["run_id"] < 1:
+        raise ValueError("invalid delivery run_id")
+    _hash(item["observation_sha256"], "observation digest")
+    _hash(item["artifact_sha256"], "artifact digest")
+    if item["label_sha256"] is not None:
+        _hash(item["label_sha256"], "label digest")
+    execution_path = (base / item["execution_db"]).resolve()
+    evidence_path = (base / item["evidence_db"]).resolve()
+    with closing(Store(execution_path, read_only=True)) as execution, closing(Store(evidence_path, read_only=True)) as evidence:
+        if not execution_path.is_file() or not evidence_path.is_file():
+            raise ValueError("delivery Store unavailable")
+        run = execution.run(item["run_id"])
+        if run is None:
+            raise ValueError("delivery run unavailable")
+        config = json.loads(run["config_json"] or "{}", object_pairs_hook=_object, parse_constant=_constant)
+        marker = config.get("_evidence_collection")
+        if (not isinstance(marker, dict) or marker.get("uid") != item["execution_uid"]
+                or marker.get("mode") != "observational"):
+            raise ValueError("execution UID or mode does not match indexed run identity")
+        row = evidence.conn.execute("SELECT * FROM evidence_observations WHERE id=?", (item["observation_id"],)).fetchone()
+        if row is None:
+            raise ValueError("sealed observation unavailable")
+        doc = evidence_db._load_observation(row)
+        from .calibration import digest
+        expected_id = digest(["observational", marker.get("source"), item["execution_uid"]])
+        if (doc["id"] != expected_id or doc["sha256"] != item["observation_sha256"]
+                or doc["uid"] != item["execution_uid"] or doc["source"] != marker.get("source")
+                or doc["provenance"] != "observational"):
+            raise ValueError("sealed observation identity mismatch")
+        linked_run = evidence_db.native_link(execution, doc)
+        if doc.get("record") is not None and linked_run != item["run_id"]:
+            raise ValueError("sealed observation native link mismatch")
+        labels = evidence_db._labels(evidence.conn, doc)
+        if any(not evidence_db._compatible_label(a, b) for i, a in enumerate(labels) for b in labels[i + 1:]):
+            raise ValueError("conflicting sealed labels")
+        independent = [label for label in labels if label["provenance"] == "independent_attestation"]
+        if item["label_sha256"] is None:
+            acceptance, artifact_label = None, None
+        else:
+            matches = [label for label in independent if label["sha256"] == item["label_sha256"]]
+            if len(matches) != 1:
+                raise ValueError("claimed independent label unavailable or mismatched")
+            label = matches[0]
+            if label["result"]["artifact"] != item["artifact_sha256"]:
+                raise ValueError("delivery artifact does not match sealed label")
+            artifact_label = label
+            verdict = label["result"]["verdict"]
+            acceptance = True if verdict == "functional_pass" and label["result"].get("integrity") is True else (
+                False if verdict in ("functional_failure", "integrity_failure") else None)
+        run_data = run_report(execution, item["run_id"], evidence_store=evidence, store_path=execution_path)
+        attempts = run_data["attempts"]
+        reservations = {}
+        for decision_row in execution.conn.execute(
+                "SELECT id FROM routing_decisions WHERE run_id=? ORDER BY sequence_no", (item["run_id"],)):
+            raw = execution.routing_decision(decision_row[0])
+            actual = (raw or {}).get("actual") or {}
+            attempt_id = actual.get("attempt_id")
+            if actual.get("process_started") is not True or attempt_id is None:
+                continue
+            selection = (raw or {}).get("selection") or {}
+            selected = selection.get("profile")
+            candidates = [c for c in (raw or {}).get("candidates", ()) if c.get("profile") == selected]
+            if len(candidates) != 1:
+                continue
+            admission = candidates[0].get("budget_admission") or {}
+            reserve = admission.get("planning_reservation_usd", admission.get("reserved_usd"))
+            if reserve is not None:
+                reservations[attempt_id] = _currency(reserve, "planning reservation")
+        for attempt in attempts:
+            reservation = reservations.get(attempt["attempt_id"])
+            attempt["planning_reservation_usd"] = reservation
+            actual = attempt.get("api_equivalent_usd")
+            if actual is None or reservation is None:
+                overrun = None
+            else:
+                gap = max(Decimal(0), Decimal(str(actual)) - Decimal(str(reservation)))
+                overrun = format(gap, "f") if isinstance(actual, str) or isinstance(reservation, str) else float(gap)
+            attempt["reservation_overrun_usd"] = overrun
+    return {"execution_uid": item["execution_uid"], "kind": kind, "artifact_sha256": item["artifact_sha256"],
+            "observation_id": doc["id"], "observation_sha256": doc["sha256"],
+            "label_sha256": item["label_sha256"], "independent_acceptance": acceptance,
+            "artifact_linkage": "independent_sealed_label" if artifact_label else "operator_linked_unverified",
+            "label_verdict": artifact_label["result"]["verdict"] if artifact_label else None,
+            "wall_ms": doc["record"].get("wall_ms") if doc.get("record") else None,
+            "attempts": attempts, "_run": run_data}
+
+
+def _audit(base, item):
+    if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
+        raise ValueError("invalid verification reference")
+    audit = _record(base, item, "verification")
+    required = {"id", "source_sha256", "process_started", "outcome", "exit_status", "requested_profile",
+                "provider_served", "input_tokens", "cached_input_tokens", "output_tokens", "wall_ms",
+                "api_equivalent_usd", "planning_reservation_usd"}
+    if not isinstance(audit, dict) or set(audit) != required:
+        raise ValueError("invalid verification audit fields")
+    if not isinstance(audit["id"], str) or not audit["id"]:
+        raise ValueError("invalid verification id")
+    _hash(audit["source_sha256"], "verification source digest")
+    if audit["process_started"] is not None and type(audit["process_started"]) is not bool:
+        raise ValueError("invalid verification process_started")
+    if not isinstance(audit["requested_profile"], dict) or not {"backend", "model", "effort"} <= audit["requested_profile"].keys():
+        raise ValueError("invalid verification requested_profile")
+    if audit["provider_served"] is not None:
+        raise ValueError("provider_served requires separate independent support")
+    if not isinstance(audit["outcome"], str) or not audit["outcome"]:
+        raise ValueError("invalid verification outcome")
+    for k in ("input_tokens", "cached_input_tokens", "output_tokens", "wall_ms"):
+        _number(audit[k], k, integer=True)
+    for k in ("api_equivalent_usd", "planning_reservation_usd"):
+        audit[k] = _currency(audit[k], k)
+    if audit["exit_status"] is not None and type(audit["exit_status"]) is not int:
+        raise ValueError("invalid verification exit_status")
+    return {**audit, "record_sha256": item["sha256"]}
+
+
+def _milestones(base, entries):
+    result, seen = [], set()
+    allowed = {"independent_evaluation", "external_review", "external_correction", "publication", "merge", "deployment"}
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {"kind", "artifact", "record"}:
+            raise ValueError("invalid milestone fields")
+        kind, artifact = item["kind"], item["artifact"]
+        if kind not in allowed or not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
+            raise ValueError("invalid milestone identity")
+        digest = _hash(artifact["sha256"], "milestone artifact digest")
+        key = kind, digest
+        if key in seen:
+            raise ValueError("duplicate milestone event")
+        seen.add(key)
+        record = _record(base, item["record"], "milestone record")
+        if not isinstance(record, dict):
+            raise ValueError("invalid milestone record")
+        for k in ("wall_ms", "api_equivalent_usd"):
+            if k in record:
+                _number(record[k], k)
+        # Costs are included only when the record explicitly names this milestone and artifact.
+        scoped = record.get("kind") == kind and record.get("artifact_sha256") == digest
+        result.append({"kind": kind, "artifact": artifact, "record_sha256": item["record"]["sha256"],
+                       "wall_ms": record.get("wall_ms") if scoped else None,
+                       "api_equivalent_usd": record.get("api_equivalent_usd") if scoped else None,
+                       "explicitly_scoped": scoped})
+    return result
+
+
+def _review(base, entries, deliveries):
+    counts = Counter({key: 0 for key in _REVIEW})
+    seen = {}
+    uid_to_delivery = {d["execution_uid"]: d for d in deliveries}
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {"execution_uid", "defect_id", "status", "record"}:
+            raise ValueError("invalid reviewer annotation")
+        uid, defect, status = item["execution_uid"], item["defect_id"], item["status"]
+        if not isinstance(uid, str) or not isinstance(defect, str) or status not in _REVIEW:
+            raise ValueError("invalid reviewer annotation identity")
+        key = uid, defect
+        if key in seen and seen[key] != status:
+            raise ValueError("conflicting reviewer annotations")
+        seen[key] = status
+        record = _record(base, item["record"], "reviewer record")
+        if not isinstance(record, dict) or any(record.get(k) != v for k, v in
+                (("execution_uid", uid), ("defect_id", defect), ("status", status))):
+            raise ValueError("reviewer record does not bind annotation")
+        if status in ("confirmed_detected", "confirmed_missed"):
+            evidence_ref = record.get("independent_evidence")
+            if not isinstance(evidence_ref, dict) or set(evidence_ref) != {"path", "sha256"}:
+                raise ValueError("confirmed reviewer claim lacks applicable independent evidence")
+            evidence = _record(base, evidence_ref, "independent reviewer evidence")
+            if (not isinstance(evidence, dict) or evidence.get("execution_uid") != uid
+                    or evidence.get("defect_id") != defect
+                    or evidence.get("provenance") not in ("independent", "independent_attestation")):
+                raise ValueError("reviewer evidence does not independently bind delivery and defect")
+            if uid not in uid_to_delivery:
+                raise ValueError("reviewer evidence has no linked delivery")
+        counts[status] += 1
+    total = len(entries)
+    return {"counts": dict(sorted(counts.items())), "inventory": None,
+            "reviewed_annotations": total, "coverage": {"denominator": None, "reviewed": total,
+            "unknown": True}, "precision": None, "recall": None, "accuracy": None}
+
+
+def report(manifest):
+    base, data = _manifest(manifest)
+    deliveries, seen_uid, seen_obs = [], set(), set()
+    for i, item in enumerate(data.get("deliveries", [])):
+        delivery = _link_delivery(base, item)
+        if delivery["execution_uid"] in seen_uid or delivery["observation_id"] in seen_obs:
+            raise ValueError("duplicate execution UID or observation ID")
+        seen_uid.add(delivery["execution_uid"]); seen_obs.add(delivery["observation_id"])
+        if i == 0 and delivery["kind"] != "original" or i > 0 and delivery["kind"] != "repair":
+            raise ValueError("delivery order must be original followed by repairs")
+        deliveries.append(delivery)
+    verifications, ids, sources, records = [], set(), set(), set()
+    for item in data.get("verifications", []):
+        audit = _audit(base, item)
+        if audit["id"] in ids or audit["source_sha256"] in sources or audit["record_sha256"] in records:
+            raise ValueError("duplicate verification identity")
+        ids.add(audit["id"]); sources.add(audit["source_sha256"]); records.add(audit["record_sha256"])
+        verifications.append(audit)
+    milestones = _milestones(base, data.get("milestones", []))
+    reviewer = _review(base, data.get("reviewer_assessments", []), deliveries)
+    development_wall, development_cost = [], []
+    roles, launch_count = Counter(), 0
+    missing_cost = missing_wall = 0
+    for delivery in deliveries:
+        for attempt in delivery["attempts"]:
+            if attempt["process_started"] is True:
+                launch_count += 1
+                roles[attempt["role"]] += 1
+                if attempt["api_equivalent_usd"] is None: missing_cost += 1
+                else: development_cost.append(attempt["api_equivalent_usd"])
+                if attempt["wall_ms"] is None or attempt["timing"] != "measured": missing_wall += 1
+                else: development_wall.append(attempt["wall_ms"])
+    verification_costs = [v["api_equivalent_usd"] for v in verifications
+                          if v["process_started"] is True and v["api_equivalent_usd"] is not None]
+    verification_rows = [v for v in verifications if v["process_started"] is True]
+    def measured_total(rows, field):
+        values = [row[field] for row in rows if row.get(field) is not None]
+        return sum(values) if values else (0 if not rows else None)
+    development_rows = [a for d in deliveries for a in d["attempts"] if a["process_started"] is True]
+    confirmed = sum(v["process_started"] is True for v in verifications)
+    unknown = sum(v["process_started"] is None for v in verifications)
+    accepted = [d for d in deliveries if d["independent_acceptance"] is True]
+    releases = [m["artifact"]["sha256"] for m in milestones
+                if m["kind"] in ("publication", "merge", "deployment") and m["explicitly_scoped"]]
+    quality = {"observed_repairs": sum(d["kind"] == "repair" for d in deliveries),
+               "initial_acceptance": deliveries[0]["independent_acceptance"] if deliveries else None,
+               "latest_independent_acceptance": deliveries[-1]["independent_acceptance"] if deliveries else None,
+               "accepted_delivery_artifact": accepted[-1]["artifact_sha256"] if accepted else None,
+               "final_artifact": releases[-1] if releases else None, "family": None, "difficulty": None}
+    resources = {"confirmed_launches": launch_count + confirmed, "launches_by_role": dict(sorted(roles.items()),),
+                 "measured_api_equivalent_usd": _sum_currency(development_cost) if development_cost else (0 if launch_count == 0 or missing_cost == 0 else None),
+                 "verification_api_equivalent_usd": _sum_currency(verification_costs) if verification_costs else (0 if not confirmed or all(v["api_equivalent_usd"] is not None for v in verifications if v["process_started"] is True) else None),
+                 "development_run_wall_ms": sum(development_wall) if development_wall else (0 if launch_count == 0 or missing_wall == 0 else None),
+                 "development_input_tokens": measured_total(development_rows, "input_tokens"),
+                 "development_cached_input_tokens": measured_total(development_rows, "cached_input_tokens"),
+                 "development_output_tokens": measured_total(development_rows, "output_tokens"),
+                 "verification_input_tokens": measured_total(verification_rows, "input_tokens"),
+                 "verification_cached_input_tokens": measured_total(verification_rows, "cached_input_tokens"),
+                 "verification_output_tokens": measured_total(verification_rows, "output_tokens"),
+                 "verification_wall_ms": measured_total(verification_rows, "wall_ms"),
+                 "episode_elapsed_ms": None, "complete_episode_cost": False,
+                 "provider_request_count": None, "subscription_charge_usd": None,
+                 "verification_confirmed_launches": confirmed, "verification_unknown_starts": unknown,
+                 "development_cost_coverage": {"measured": len(development_cost), "missing_or_censored": missing_cost},
+                 "development_wall_coverage": {"measured": len(development_wall), "missing_or_censored": missing_wall},
+                 "verification_cost_coverage": {"measured": len(verification_costs),
+                                                "missing_or_censored": sum(v["process_started"] is True and v["api_equivalent_usd"] is None for v in verifications)},
+                 "development_token_coverage": {field: {"measured": sum(a.get(field) is not None for a in development_rows),
+                                                        "missing_or_censored": sum(a.get(field) is None for a in development_rows)}
+                                                for field in ("input_tokens", "cached_input_tokens", "output_tokens")},
+                 "verification_token_coverage": {field: {"measured": sum(v.get(field) is not None for v in verification_rows),
+                                                         "missing_or_censored": sum(v.get(field) is None for v in verification_rows)}
+                                                 for field in ("input_tokens", "cached_input_tokens", "output_tokens")}}
+    public_deliveries = [{k: v for k, v in d.items() if k != "_run"} for d in deliveries]
+    return {"episode_id": data["episode_id"], "deliveries": public_deliveries, "verifications": verifications,
+            "milestones": milestones, "quality": quality, "reviewer": reviewer, "resources": resources}
+
+
+def human(data):
+    q, r = data["quality"], data["resources"]
+    lines = [f"Episode {data['episode_id']}", f"Deliveries: {len(data['deliveries'])}; verifications: {len(data['verifications'])}",
+             f"Repairs: {q['observed_repairs']}; initial acceptance: {q['initial_acceptance'] if q['initial_acceptance'] is not None else 'unknown'}",
+             f"Latest independent acceptance: {q['latest_independent_acceptance'] if q['latest_independent_acceptance'] is not None else 'unknown'}",
+             f"Confirmed launches: {r['confirmed_launches']}; development wall time: {r['development_run_wall_ms'] if r['development_run_wall_ms'] is not None else 'unknown'} ms"]
+    return "\n".join(lines)

@@ -344,6 +344,9 @@ def build_parser() -> argparse.ArgumentParser:
     usage.add_argument("--run-id", required=True, type=int)
     usage.add_argument("--evidence-db", type=Path, help="existing persistent evidence Store (read-only)")
     usage.add_argument("--json", action="store_true", help="print deterministic JSON")
+    lifecycle = routing_commands.add_parser("lifecycle", help="report a read-only development episode")
+    lifecycle.add_argument("--manifest", type=Path, required=True)
+    lifecycle.add_argument("--json", action="store_true", help="print deterministic JSON")
     routing_show = routing_commands.add_parser("show")
     routing_commands.add_parser("isolation-check", help="run disposable, call-free offline role probes")
     from .exploration_cli import options as exploration_options
@@ -973,6 +976,18 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_routing(args: argparse.Namespace) -> int:
+    if args.routing_cmd == "lifecycle":
+        from .routing_lifecycle import human, report
+
+        try:
+            data = report(args.manifest)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError,
+                RecursionError) as exc:
+            print(f"orch routing lifecycle: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+              if args.json else human(data))
+        return 0
     if args.routing_cmd == "usage":
         from contextlib import closing
 
