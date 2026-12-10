@@ -384,6 +384,11 @@ def test_installed_cli_reconciles_sealed_multidelivery_episode(tmp_path):
     assert data["reviewer"]["counts"]["unconfirmed"] == 1
     assert _lifecycle_cli(tmp_path, {**manifest, "reviewer_assessments": [annotation, annotation]}).returncode == 2
     assert _lifecycle_cli(tmp_path, {**manifest, "deliveries": [first, repair, repair]}).returncode == 2
+    other_artifact = "f" * 64
+    conflict = _write_record(tmp_path, "evaluation.json",
+                             {"execution_uid": first["execution_uid"], "artifact_sha256": other_artifact})
+    wrong_evaluation = {"kind": "independent_evaluation", "artifact": other_artifact, "record": conflict}
+    assert _lifecycle_cli(tmp_path, {**manifest, "milestones": [wrong_evaluation]}).returncode == 2
     assert {p: sha(p.read_bytes()) for p in tmp_path.rglob("*.db")} == before
 
 
@@ -434,3 +439,12 @@ def test_verified_record_is_not_reopened_to_parse(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", reject_second_open)
     assert _record(tmp_path, ref, "audit") == {"id": "a1"}
+
+
+def test_zero_with_large_exponent_has_bounded_representation(tmp_path):
+    raw = json.dumps(_audit()).replace('"0.002"', "0e-10000")
+    (tmp_path / "audit.json").write_text(raw)
+    ref = {"path": "audit.json", "sha256": sha(raw.encode())}
+    r = _lifecycle_cli(tmp_path, {"version": 1, "episode_id": "zero", "verifications": [ref]})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["resources"]["measured_api_equivalent_usd"] == "0"

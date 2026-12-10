@@ -47,7 +47,9 @@ def _bounded_bytes(path):
 def _money_number(text):
     _finite_float(text)
     value = Decimal(text)
-    if value and value.adjusted() < -324:
+    if not value:
+        return Decimal(0)
+    if value.adjusted() < -324:
         raise ValueError("number outside supported range")
     return value
 
@@ -344,13 +346,13 @@ def _artifact_identity(artifact, kind):
     raise ValueError(f"invalid {kind} artifact identity")
 
 
-def _validate_milestone_links(record, deliveries, audits):
+def _validate_milestone_links(kind, identity, record, deliveries, audits):
     if "execution_uid" in record or any(key in record for key in _DELIVERY_LINKS):
         uid = record.get("execution_uid")
         delivery = deliveries.get(uid) if isinstance(uid, str) else None
         if delivery is None or any(key in record and record[key] != delivery[key] for key in _DELIVERY_LINKS):
             raise ValueError("milestone evidence does not bind a linked delivery")
-        if record.get("kind") == "independent_evaluation" and record.get("artifact_sha256") != delivery["artifact_sha256"]:
+        if kind == "independent_evaluation" and identity != delivery["artifact_sha256"]:
             raise ValueError("evaluation evidence does not bind the linked artifact")
     if "audit_sha256" in record and _hash(record["audit_sha256"], "milestone audit digest") not in audits:
         raise ValueError("milestone evidence does not bind a linked verification")
@@ -384,7 +386,7 @@ def _milestones(base, entries, deliveries=(), verifications=()):
                 claims.append(record["merge_revision"])
         if any(claim != identity for claim in claims):
             raise ValueError(f"contradictory {kind} identity evidence")
-        _validate_milestone_links(record, by_uid, audit_digests)
+        _validate_milestone_links(kind, identity, record, by_uid, audit_digests)
         if kind == "external_correction":
             for field in ("author", "author_claim"):
                 if field in record:
