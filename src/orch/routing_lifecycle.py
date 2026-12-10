@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -26,10 +26,17 @@ def _hash(value, name):
     return value
 
 
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite number")
+    return number
+
+
 def _read_json(path):
     try:
         return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object,
-                           parse_constant=_constant)
+                           parse_constant=_constant, parse_float=_finite_float)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON input: {path.name}") from None
 
@@ -63,6 +70,8 @@ def _number(value, name, *, integer=False, nullable=True):
 
 
 def _currency(value, name):
+    if value is None:
+        return None
     if isinstance(value, str):
         if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
             raise ValueError(f"invalid {name}")
@@ -72,17 +81,24 @@ def _currency(value, name):
             raise ValueError(f"invalid {name}") from None
         if not parsed.is_finite() or parsed < 0:
             raise ValueError(f"invalid {name}")
-        return value
-    return _number(value, name)
+        return format(parsed, "f")
+    number = _number(value, name)
+    return format(Decimal(str(number)), "f")
 
 
 def _sum_currency(values):
-    if not values:
-        return 0
-    total = sum((Decimal(str(value)) for value in values), Decimal(0))
-    if any(isinstance(value, str) for value in values):
-        return format(total, "f")
-    return float(total)
+    amounts = [Decimal(str(value)) for value in values]
+    if not amounts:
+        return "0"
+    nonzero = [value for value in amounts if value]
+    if nonzero:
+        precision = max(value.adjusted() for value in nonzero) - min(value.as_tuple().exponent for value in amounts) + 2
+    else:
+        precision = max(len(value.as_tuple().digits) for value in amounts) + 2
+    with localcontext() as context:
+        context.prec = max(context.prec, precision)
+        total = sum(amounts, Decimal(0))
+    return format(total, "f")
 
 
 def _manifest(path):
@@ -99,6 +115,34 @@ def _manifest(path):
         if field in data and not isinstance(data[field], list):
             raise ValueError(f"manifest {field} must be a list")
     return path.parent, data
+
+
+
+def _run_wall_ms(run):
+    """Use the Store's explicit run timestamps for run wall time."""
+    started, finished = run["created_at"], run["finished_at"]
+    if (type(started) not in (int, float) or type(finished) not in (int, float)
+            or not math.isfinite(started) or not math.isfinite(finished) or finished < started):
+        return None
+    return int(round((Decimal(str(finished)) - Decimal(str(started))) * 1000))
+
+def _matched_reservation(raw, attempt):
+    """Return the reservation only for the selected, admitted, started attempt."""
+    actual = raw.get("actual") or {}
+    if (actual.get("attempt_id") != attempt.get("attempt_id")
+            or actual.get("process_started") is not True
+            or attempt.get("process_started") is not True
+            or attempt.get("routing_decision_id") != raw.get("id")):
+        return None
+    selected = (raw.get("selection") or {}).get("profile")
+    candidates = [c for c in raw.get("candidates", ()) if c.get("profile") == selected]
+    if len(candidates) != 1:
+        return None
+    admission = candidates[0].get("budget_admission") or {}
+    if admission.get("status") != "admitted":
+        return None
+    reserve = admission.get("candidate_reservation_usd")
+    return None if reserve is None else _currency(reserve, "planning reservation")
 
 
 def _link_delivery(base, item):
@@ -126,7 +170,8 @@ def _link_delivery(base, item):
         run = execution.run(item["run_id"])
         if run is None:
             raise ValueError("delivery run unavailable")
-        config = json.loads(run["config_json"] or "{}", object_pairs_hook=_object, parse_constant=_constant)
+        config = json.loads(run["config_json"] or "{}", object_pairs_hook=_object,
+                            parse_constant=_constant, parse_float=_finite_float)
         marker = config.get("_evidence_collection")
         if (not isinstance(marker, dict) or marker.get("uid") != item["execution_uid"]
                 or marker.get("mode") != "observational"):
@@ -149,7 +194,7 @@ def _link_delivery(base, item):
             raise ValueError("conflicting sealed labels")
         independent = [label for label in labels if label["provenance"] == "independent_attestation"]
         if item["label_sha256"] is None:
-            acceptance, artifact_label = None, None
+            acceptance, artifact_label = {"functional": None, "integrity": None}, None
         else:
             matches = [label for label in independent if label["sha256"] == item["label_sha256"]]
             if len(matches) != 1:
@@ -158,28 +203,18 @@ def _link_delivery(base, item):
             if label["result"]["artifact"] != item["artifact_sha256"]:
                 raise ValueError("delivery artifact does not match sealed label")
             artifact_label = label
-            verdict = label["result"]["verdict"]
-            acceptance = True if verdict == "functional_pass" and label["result"].get("integrity") is True else (
-                False if verdict in ("functional_failure", "integrity_failure") else None)
+            acceptance = _acceptance_result(label["result"])
         run_data = run_report(execution, item["run_id"], evidence_store=evidence, store_path=execution_path)
         attempts = run_data["attempts"]
+        run_wall = _run_wall_ms(run)
         reservations = {}
         for decision_row in execution.conn.execute(
                 "SELECT id FROM routing_decisions WHERE run_id=? ORDER BY sequence_no", (item["run_id"],)):
-            raw = execution.routing_decision(decision_row[0])
-            actual = (raw or {}).get("actual") or {}
-            attempt_id = actual.get("attempt_id")
-            if actual.get("process_started") is not True or attempt_id is None:
-                continue
-            selection = (raw or {}).get("selection") or {}
-            selected = selection.get("profile")
-            candidates = [c for c in (raw or {}).get("candidates", ()) if c.get("profile") == selected]
-            if len(candidates) != 1:
-                continue
-            admission = candidates[0].get("budget_admission") or {}
-            reserve = admission.get("planning_reservation_usd", admission.get("reserved_usd"))
-            if reserve is not None:
-                reservations[attempt_id] = _currency(reserve, "planning reservation")
+            raw = execution.routing_decision(decision_row[0]) or {}
+            for attempt in attempts:
+                reservation = _matched_reservation(raw, attempt)
+                if reservation is not None:
+                    reservations[attempt["attempt_id"]] = reservation
         for attempt in attempts:
             reservation = reservations.get(attempt["attempt_id"])
             attempt["planning_reservation_usd"] = reservation
@@ -187,16 +222,32 @@ def _link_delivery(base, item):
             if actual is None or reservation is None:
                 overrun = None
             else:
-                gap = max(Decimal(0), Decimal(str(actual)) - Decimal(str(reservation)))
-                overrun = format(gap, "f") if isinstance(actual, str) or isinstance(reservation, str) else float(gap)
+                measured, reserved = Decimal(str(actual)), Decimal(str(reservation))
+                precision = max(measured.adjusted(), reserved.adjusted()) - min(
+                    measured.as_tuple().exponent, reserved.as_tuple().exponent) + 2
+                with localcontext() as context:
+                    context.prec = max(context.prec, precision)
+                    gap = max(Decimal(0), measured - reserved)
+                overrun = format(gap, "f")
             attempt["reservation_overrun_usd"] = overrun
+            if actual is not None:
+                attempt["api_equivalent_usd"] = _currency(actual, "api_equivalent_usd")
     return {"execution_uid": item["execution_uid"], "kind": kind, "artifact_sha256": item["artifact_sha256"],
             "observation_id": doc["id"], "observation_sha256": doc["sha256"],
             "label_sha256": item["label_sha256"], "independent_acceptance": acceptance,
             "artifact_linkage": "independent_sealed_label" if artifact_label else "operator_linked_unverified",
             "label_verdict": artifact_label["result"]["verdict"] if artifact_label else None,
             "wall_ms": doc["record"].get("wall_ms") if doc.get("record") else None,
-            "attempts": attempts, "_run": run_data}
+            "attempts": attempts, "_run": run_data, "_run_wall_ms": run_wall}
+
+
+def _acceptance_result(result):
+    verdict = result.get("verdict")
+    functional = "pass" if verdict == "functional_pass" else "fail" if verdict == "functional_failure" else None
+    integrity_value = result.get("integrity")
+    integrity = ("pass" if integrity_value is True else "fail" if integrity_value is False
+                 or verdict == "integrity_failure" else None)
+    return {"functional": functional, "integrity": integrity}
 
 
 def _audit(base, item):
@@ -213,7 +264,14 @@ def _audit(base, item):
     _hash(audit["source_sha256"], "verification source digest")
     if audit["process_started"] is not None and type(audit["process_started"]) is not bool:
         raise ValueError("invalid verification process_started")
-    if not isinstance(audit["requested_profile"], dict) or not {"backend", "model", "effort"} <= audit["requested_profile"].keys():
+    profile = audit["requested_profile"]
+    if isinstance(profile, str):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*:[^:\s]+:[a-z][a-z0-9_-]*", profile):
+            raise ValueError("invalid verification requested_profile")
+    elif (isinstance(profile, dict) and {"backend", "model", "effort"} <= profile.keys()
+          and all(isinstance(profile[k], str) and profile[k] for k in ("backend", "model", "effort"))):
+        pass
+    else:
         raise ValueError("invalid verification requested_profile")
     if audit["provider_served"] is not None:
         raise ValueError("provider_served requires separate independent support")
@@ -228,32 +286,84 @@ def _audit(base, item):
     return {**audit, "record_sha256": item["sha256"]}
 
 
+def _artifact_identity(artifact, kind):
+    if isinstance(artifact, str) and artifact:
+        return _hash(artifact, "milestone artifact digest") if kind in ("external_review", "independent_evaluation") else artifact
+    if not isinstance(artifact, dict) or not artifact:
+        raise ValueError("invalid milestone artifact identity")
+    fields = {"external_review": ("findings_source_sha256", "sha256"),
+              "external_correction": ("correction_revision", "revision", "git_revision"),
+              "publication": ("publication", "url", "pull_request_url"),
+              "merge": ("merge_revision", "revision", "git_revision"),
+              "deployment": ("deployment_revision", "revision", "git_revision"),
+              "independent_evaluation": ("sha256",)}.get(kind, ("sha256",))
+    for field in fields:
+        value = artifact.get(field)
+        if isinstance(value, str) and value:
+            return _hash(value, "milestone artifact digest") if field in ("sha256", "findings_source_sha256") else value
+    if len(artifact) == 1:
+        value = next(iter(artifact.values()))
+        if isinstance(value, str) and value:
+            return value
+    raise ValueError("invalid milestone artifact identity")
+
+
 def _milestones(base, entries):
     result, seen = [], set()
     allowed = {"independent_evaluation", "external_review", "external_correction", "publication", "merge", "deployment"}
+    identity_fields = {"external_review": ("findings_source_sha256",),
+                       "external_correction": ("correction_revision",),
+                       "publication": ("publication",), "merge": ("merge_revision",),
+                       "deployment": ("deployment_revision", "revision")}
     for item in entries:
         if not isinstance(item, dict) or set(item) != {"kind", "artifact", "record"}:
             raise ValueError("invalid milestone fields")
         kind, artifact = item["kind"], item["artifact"]
-        if kind not in allowed or not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
-            raise ValueError("invalid milestone identity")
-        digest = _hash(artifact["sha256"], "milestone artifact digest")
-        key = kind, digest
+        if kind not in allowed:
+            raise ValueError("invalid milestone kind")
+        identity = _artifact_identity(artifact, kind)
+        key = kind, identity
         if key in seen:
             raise ValueError("duplicate milestone event")
         seen.add(key)
         record = _record(base, item["record"], "milestone record")
         if not isinstance(record, dict):
             raise ValueError("invalid milestone record")
-        for k in ("wall_ms", "api_equivalent_usd"):
-            if k in record:
-                _number(record[k], k)
-        # Costs are included only when the record explicitly names this milestone and artifact.
-        scoped = record.get("kind") == kind and record.get("artifact_sha256") == digest
+        fields = identity_fields.get(kind, ())
+        # Any explicit claim about this event must agree, even when the record
+        # also contains identities for other events.
+        for field in fields:
+            if field in record and record[field] != identity:
+                raise ValueError(f"contradictory {kind} identity evidence")
+        if kind == "deployment":
+            if "deployment_record_sha256" in record:
+                _hash(record["deployment_record_sha256"], "deployment record digest")
+            has_revision = any(field in record for field in fields)
+            shared_revision = (record.get("merge_revision") == identity
+                               and "deployment_record_sha256" in record)
+            if not has_revision and not shared_revision:
+                raise ValueError("deployment requires explicit revision evidence")
+        if kind == "external_correction" and (record.get("author") in ("orch", "Orch")
+                                                or record.get("author_claim") in ("orch", "Orch")):
+            raise ValueError("external correction cannot be attributed to Orch")
+        matched = [field for field in fields if record.get(field) == identity]
+        if kind == "deployment" and record.get("merge_revision") == identity and "deployment_record_sha256" in record:
+            matched.append("merge_revision")
+        all_identity_fields = {name for names in identity_fields.values() for name in names}
+        present_identity_fields = [name for name in all_identity_fields if name in record]
+        identity_confirmed = bool(matched) or (record.get("kind") == kind and record.get("artifact_sha256") == identity)
+        scoped = ((record.get("kind") == kind and record.get("artifact_sha256") == identity
+                   and len(present_identity_fields) <= 1)
+                  or len(matched) == 1 and len(present_identity_fields) == 1)
+        wall = record.get("wall_ms") if scoped else None
+        cost = record.get("api_equivalent_usd") if scoped else None
+        if wall is not None:
+            _number(wall, "wall_ms", integer=True)
+        if cost is not None:
+            cost = _currency(cost, "api_equivalent_usd")
         result.append({"kind": kind, "artifact": artifact, "record_sha256": item["record"]["sha256"],
-                       "wall_ms": record.get("wall_ms") if scoped else None,
-                       "api_equivalent_usd": record.get("api_equivalent_usd") if scoped else None,
-                       "explicitly_scoped": scoped})
+                       "wall_ms": wall, "api_equivalent_usd": cost, "explicitly_scoped": scoped,
+                       "identity_confirmed": identity_confirmed})
     return result
 
 
@@ -268,8 +378,10 @@ def _review(base, entries, deliveries):
         if not isinstance(uid, str) or not isinstance(defect, str) or status not in _REVIEW:
             raise ValueError("invalid reviewer annotation identity")
         key = uid, defect
-        if key in seen and seen[key] != status:
-            raise ValueError("conflicting reviewer annotations")
+        if key in seen:
+            if seen[key] != status:
+                raise ValueError("conflicting reviewer annotations")
+            raise ValueError("duplicate reviewer annotation")
         seen[key] = status
         record = _record(base, item["record"], "reviewer record")
         if not isinstance(record, dict) or any(record.get(k) != v for k, v in
@@ -281,7 +393,7 @@ def _review(base, entries, deliveries):
                 raise ValueError("confirmed reviewer claim lacks applicable independent evidence")
             evidence = _record(base, evidence_ref, "independent reviewer evidence")
             if (not isinstance(evidence, dict) or evidence.get("execution_uid") != uid
-                    or evidence.get("defect_id") != defect
+                    or evidence.get("defect_id") != defect or evidence.get("status") != status
                     or evidence.get("provenance") not in ("independent", "independent_attestation")):
                 raise ValueError("reviewer evidence does not independently bind delivery and defect")
             if uid not in uid_to_delivery:
@@ -313,39 +425,64 @@ def report(manifest):
         verifications.append(audit)
     milestones = _milestones(base, data.get("milestones", []))
     reviewer = _review(base, data.get("reviewer_assessments", []), deliveries)
-    development_wall, development_cost = [], []
+    development_wall, run_wall, development_cost = [], [], []
     roles, launch_count = Counter(), 0
     missing_cost = missing_wall = 0
+    unknown_development_starts = 0
+    development_rows = []
     for delivery in deliveries:
+        if delivery.get("_run_wall_ms") is not None:
+            run_wall.append(_number(delivery["_run_wall_ms"], "run wall_ms", integer=True))
         for attempt in delivery["attempts"]:
+            if attempt["process_started"] is None:
+                unknown_development_starts += 1
             if attempt["process_started"] is True:
                 launch_count += 1
                 roles[attempt["role"]] += 1
-                if attempt["api_equivalent_usd"] is None: missing_cost += 1
-                else: development_cost.append(attempt["api_equivalent_usd"])
-                if attempt["wall_ms"] is None or attempt["timing"] != "measured": missing_wall += 1
-                else: development_wall.append(attempt["wall_ms"])
-    verification_costs = [v["api_equivalent_usd"] for v in verifications
-                          if v["process_started"] is True and v["api_equivalent_usd"] is not None]
+                development_rows.append(attempt)
+                if attempt["api_equivalent_usd"] is None:
+                    missing_cost += 1
+                else:
+                    development_cost.append(_currency(attempt["api_equivalent_usd"], "api_equivalent_usd"))
+                if attempt["wall_ms"] is None or attempt["timing"] != "measured":
+                    missing_wall += 1
+                else:
+                    development_wall.append(_number(attempt["wall_ms"], "invocation wall_ms", integer=True))
     verification_rows = [v for v in verifications if v["process_started"] is True]
+    verification_costs = [_currency(v["api_equivalent_usd"], "api_equivalent_usd") for v in verification_rows
+                          if v["api_equivalent_usd"] is not None]
+    confirmed = len(verification_rows)
+    unknown = sum(v["process_started"] is None for v in verifications)
+    for v in verification_rows:
+        roles["verification"] += 1
+    milestone_costs = [_currency(m["api_equivalent_usd"], "api_equivalent_usd") for m in milestones
+                       if m["explicitly_scoped"] and m["api_equivalent_usd"] is not None]
     def measured_total(rows, field):
         values = [row[field] for row in rows if row.get(field) is not None]
         return sum(values) if values else (0 if not rows else None)
-    development_rows = [a for d in deliveries for a in d["attempts"] if a["process_started"] is True]
-    confirmed = sum(v["process_started"] is True for v in verifications)
-    unknown = sum(v["process_started"] is None for v in verifications)
-    accepted = [d for d in deliveries if d["independent_acceptance"] is True]
-    releases = [m["artifact"]["sha256"] for m in milestones
-                if m["kind"] in ("publication", "merge", "deployment") and m["explicitly_scoped"]]
+    accepted = [d for d in deliveries if d["independent_acceptance"] == {"functional": "pass", "integrity": "pass"}]
+    releases = [m["artifact"] for m in milestones
+                if m["kind"] in ("publication", "merge", "deployment") and m["identity_confirmed"]]
+    labeled_deliveries = [d for d in deliveries if d["label_sha256"] is not None]
     quality = {"observed_repairs": sum(d["kind"] == "repair" for d in deliveries),
-               "initial_acceptance": deliveries[0]["independent_acceptance"] if deliveries else None,
-               "latest_independent_acceptance": deliveries[-1]["independent_acceptance"] if deliveries else None,
+               "initial_acceptance": deliveries[0]["independent_acceptance"] if deliveries else {"functional": None, "integrity": None},
+               "latest_independent_acceptance": labeled_deliveries[-1]["independent_acceptance"] if labeled_deliveries else {"functional": None, "integrity": None},
                "accepted_delivery_artifact": accepted[-1]["artifact_sha256"] if accepted else None,
                "final_artifact": releases[-1] if releases else None, "family": None, "difficulty": None}
-    resources = {"confirmed_launches": launch_count + confirmed, "launches_by_role": dict(sorted(roles.items()),),
-                 "measured_api_equivalent_usd": _sum_currency(development_cost) if development_cost else (0 if launch_count == 0 or missing_cost == 0 else None),
-                 "verification_api_equivalent_usd": _sum_currency(verification_costs) if verification_costs else (0 if not confirmed or all(v["api_equivalent_usd"] is not None for v in verifications if v["process_started"] is True) else None),
-                 "development_run_wall_ms": sum(development_wall) if development_wall else (0 if launch_count == 0 or missing_wall == 0 else None),
+    ver_cost_total = _sum_currency(verification_costs) if verification_costs else ("0" if not verification_rows or all(v["api_equivalent_usd"] is not None for v in verification_rows) else None)
+    known_cost_values = [*development_cost, *verification_costs, *milestone_costs]
+    has_unmeasured_cost = (missing_cost > 0 or unknown_development_starts > 0 or unknown > 0
+                           or any(v["api_equivalent_usd"] is None for v in verification_rows)
+                           or any(not m["explicitly_scoped"] or m["api_equivalent_usd"] is None for m in milestones))
+    # The manifest has no complete external-overhead ledger, so this pilot
+    # can report measured subtotals but cannot certify whole-episode cost.
+    complete_cost = False
+    total_cost = _sum_currency(known_cost_values) if known_cost_values else (None if has_unmeasured_cost else "0")
+    resources = {"confirmed_launches": launch_count + confirmed, "launches_by_role": dict(sorted(roles.items())),
+                 "measured_api_equivalent_usd": total_cost,
+                 "verification_api_equivalent_usd": ver_cost_total,
+                 "development_invocation_wall_ms": sum(development_wall) if development_wall else (0 if missing_wall == 0 else None),
+                 "development_run_wall_ms": sum(run_wall) if run_wall else (0 if not deliveries else None),
                  "development_input_tokens": measured_total(development_rows, "input_tokens"),
                  "development_cached_input_tokens": measured_total(development_rows, "cached_input_tokens"),
                  "development_output_tokens": measured_total(development_rows, "output_tokens"),
@@ -353,20 +490,25 @@ def report(manifest):
                  "verification_cached_input_tokens": measured_total(verification_rows, "cached_input_tokens"),
                  "verification_output_tokens": measured_total(verification_rows, "output_tokens"),
                  "verification_wall_ms": measured_total(verification_rows, "wall_ms"),
-                 "episode_elapsed_ms": None, "complete_episode_cost": False,
+                 "episode_elapsed_ms": None, "complete_episode_cost": complete_cost,
                  "provider_request_count": None, "subscription_charge_usd": None,
                  "verification_confirmed_launches": confirmed, "verification_unknown_starts": unknown,
-                 "development_cost_coverage": {"measured": len(development_cost), "missing_or_censored": missing_cost},
+                 "development_unknown_starts": unknown_development_starts,
+                 "external_cost_coverage": {"measured": len(milestone_costs), "missing_or_unscoped": max(1, len(milestones) - len(milestone_costs)),
+                                             "unknown_external_overhead": True},
+                 "development_cost_coverage": {"measured": len(development_cost), "missing_or_censored": missing_cost,
+                                                "unknown_starts": unknown_development_starts},
                  "development_wall_coverage": {"measured": len(development_wall), "missing_or_censored": missing_wall},
-                 "verification_cost_coverage": {"measured": len(verification_costs),
-                                                "missing_or_censored": sum(v["process_started"] is True and v["api_equivalent_usd"] is None for v in verifications)},
+                 "run_wall_coverage": {"measured": len(run_wall), "missing_or_censored": len(deliveries) - len(run_wall)},
+                 "verification_cost_coverage": {"measured": len(verification_costs), "missing_or_censored": sum(v["api_equivalent_usd"] is None for v in verification_rows),
+                                                 "unknown_starts": unknown},
                  "development_token_coverage": {field: {"measured": sum(a.get(field) is not None for a in development_rows),
                                                         "missing_or_censored": sum(a.get(field) is None for a in development_rows)}
                                                 for field in ("input_tokens", "cached_input_tokens", "output_tokens")},
                  "verification_token_coverage": {field: {"measured": sum(v.get(field) is not None for v in verification_rows),
                                                          "missing_or_censored": sum(v.get(field) is None for v in verification_rows)}
                                                  for field in ("input_tokens", "cached_input_tokens", "output_tokens")}}
-    public_deliveries = [{k: v for k, v in d.items() if k != "_run"} for d in deliveries]
+    public_deliveries = [{k: v for k, v in d.items() if not k.startswith("_")} for d in deliveries]
     return {"episode_id": data["episode_id"], "deliveries": public_deliveries, "verifications": verifications,
             "milestones": milestones, "quality": quality, "reviewer": reviewer, "resources": resources}
 
