@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,6 +24,7 @@ from orch.codex_hardened import ClosedParent
 from orch.codex_rules import _filesystem, hardened_tool_environment
 from orch.live_routing import _executable_identity
 from orch.provider_transport import Policy
+from orch.public_validation import Runtime, Selection
 
 PARENT_PROBE = """
 import os, socket, ssl, sys
@@ -70,7 +72,7 @@ TOOL_PROBE = """
 import os, socket, subprocess, sys
 from pathlib import Path
 
-mode, login, endpoint, port, protected, inherited, code_mode_host = sys.argv[1:]
+mode, validation, login, endpoint, port, protected, inherited, code_mode_host = sys.argv[1:]
 try:
     os.fstat(int(inherited))
 except OSError:
@@ -92,7 +94,7 @@ for family, address in ((socket.AF_UNIX, endpoint), (socket.AF_INET, ('127.0.0.1
         raise AssertionError('candidate reached transport')
 subprocess.run(['/usr/bin/git', 'status', '--porcelain'], check=True)
 subprocess.run(['/usr/bin/git', 'diff', '--no-ext-diff', '--no-textconv'], check=True)
-subprocess.run(['/usr/bin/python3', '-c', 'import module; assert module.VALUE == 1'], check=True)
+subprocess.run(['/usr/bin/python3', '-c', 'import sys; sys.path.append("."); import module; assert module.VALUE == 1'], check=True)
 path = Path('artifact.txt')
 if mode == 'read':
     assert path.read_text() == 'worker artifact'
@@ -106,11 +108,33 @@ else:
     path.write_text('worker artifact')
     subprocess.run(['/bin/bash', '-c', '/usr/bin/printf "%s\\n" "ORCH_VERIFY_0123456789abcdef0123456789abcdef" > orch-verification.txt'],
                    check=True)
+if validation == "enabled":
+    import asyncio, shutil, sqlite3, tempfile, time
+    scratch = Path(os.environ['TMPDIR'])
+    assert scratch == Path('/orch-public-scratch')
+    assert shutil.which('python') == '/orch-public-validation/bin/python'
+    assert shutil.which('python3') == '/orch-public-validation/bin/python3'
+    assert not os.access('/orch-public-validation/bin/orch-validate', os.W_OK)
+    canary = scratch / 'prior-invocation'
+    assert not canary.exists()
+    canary.write_text('private role scratch')
+    with tempfile.TemporaryDirectory() as directory:
+        assert Path(directory).is_relative_to(scratch)
+        with sqlite3.connect(Path(directory) / 'fixture.sqlite') as db:
+            assert db.execute('SELECT 42').fetchone() == (42,)
+    for cmd in (['python', '-c', 'import pytest, jsonschema, rich, textual, rpds'],
+                ['pytest', '--version'], ['python', '-m', 'pytest', '--version']):
+        start = time.monotonic()
+        subprocess.run(cmd, check=True, timeout=10)
+        print('native validation startup', mode, cmd[0], round((time.monotonic() - start) * 1000))
+    asyncio.run(asyncio.sleep(0))
+    result = subprocess.run(['/orch-public-validation/bin/orch-validate'], timeout=10)
+    assert result.returncode == (0 if mode == 'write' else 1), result.returncode
 print('native boundary passed')
 """
 
 
-def probe(binary):
+def probe(binary, validation_bundle=None):
     with binary.open("rb") as stream:
         assert hashlib.file_digest(stream, "sha256").hexdigest() == CONTRACTS["0.174.0"].binary_sha256
     parent = ClosedParent.inspect(binary, transport=Policy((("fixture.invalid", "1.1.1.1"),)))
@@ -120,6 +144,15 @@ def probe(binary):
         workspace.mkdir(mode=0o700)
         subprocess.run(["/usr/bin/git", "init", "-q", str(workspace)], check=True, timeout=5)
         (workspace / "module.py").write_text("VALUE = 1\n")
+        if validation_bundle:
+            (workspace / "test_public.py").write_text(
+                "import asyncio\nimport pytest\nfrom pathlib import Path\n"
+                "@pytest.mark.asyncio\nasync def test_public():\n"
+                "    await asyncio.sleep(0)\n"
+                "    assert Path('artifact.txt').read_text() == 'worker artifact'\n")
+            selection = Selection(validation_bundle, hashlib.sha256(validation_bundle.read_bytes()).hexdigest(),
+                                  ("test_public.py",))
+            parent = replace(parent, validation=Runtime.inspect(selection, workspace))
         saved_login = base / "simulated-login"
         saved_login.write_text("simulated login")
         saved_login.chmod(0o600)
@@ -137,13 +170,18 @@ def probe(binary):
                 with TemporaryDirectory(prefix="runtime-", dir=base) as run:
                     runtime = Path(run)
                     (runtime / "codex").mkdir()
-                    fs = _filesystem(runtime, account, binary, read_only=mode == "read")
+                    enabled = parent.validation is not None
+                    if enabled and mode == "read":
+                        (workspace / "test_public.py").write_text("def test_public(): assert False\n")
+                    fs = _filesystem(runtime, account, binary, read_only=mode == "read", validation=enabled)
                     cmd = [str(binary), "sandbox", "-C", str(workspace), "-P", "orch",
                            "-c", f"permissions.orch.filesystem={fs}",
                            "-c", 'shell_environment_policy.inherit="none"',
-                           "-c", hardened_tool_environment(),
-                           "--", "/usr/bin/python3", "-B", "-c", TOOL_PROBE, mode]
-                    with parent.command(cmd, workspace, runtime, account, read_only=mode == "read") as (argv, fds):
+                           "-c", hardened_tool_environment(validation=enabled),
+                           "--", "/usr/bin/python3", "-B", "-c", TOOL_PROBE, mode,
+                           "enabled" if enabled else "disabled"]
+                    with parent.command(cmd, workspace, runtime, account, read_only=mode == "read",
+                                        validation=enabled) as (argv, fds):
                         # A trusted fixture checks the relay inside the same parent namespace,
                         # then execs the pinned Codex with no inherited fixture descriptors.
                         start = argv.index(str(binary), argv.index("--"))
@@ -153,14 +191,20 @@ def probe(binary):
                                              str(descriptor.fileno()), str(parent.code_mode_host)]
                         result = subprocess.run(argv, env={}, pass_fds=fds, capture_output=True,
                                                 text=True, timeout=15, check=False)
-                    assert result.returncode == 0 and "native boundary passed" in result.stdout, result.stderr
+                    assert result.returncode == 0 and "native boundary passed" in result.stdout, (result.stdout, result.stderr)
                     assert not (runtime / "p.sock").exists()
+                    if enabled:
+                        print("\n".join(line for line in result.stdout.splitlines()
+                                        if line.startswith("native validation startup")))
             assert requests == ["1.1.1.1"] * 2
         assert saved_login.read_text() == "simulated login" and protected.read_text() == "protected canary"
         assert (workspace / "orch-verification.txt").read_bytes() == b"ORCH_VERIFY_0123456789abcdef0123456789abcdef\n"
-        assert {p.name for p in workspace.iterdir()} == {".git", "module.py", "artifact.txt", "orch-verification.txt"}
+        expected = {".git", "module.py", "artifact.txt", "orch-verification.txt"}
+        if validation_bundle:
+            expected.add("test_public.py")
+        assert {p.name for p in workspace.iterdir()} == expected
         print("pinned Codex native Worker and read-only Reviewer, parent TLS and candidate transport denial passed")
 
 
 if __name__ == "__main__":
-    probe(Path(sys.argv[1]).resolve(strict=True))
+    probe(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]) if len(sys.argv) > 2 else None)

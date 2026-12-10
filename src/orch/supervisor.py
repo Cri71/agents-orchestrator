@@ -168,7 +168,7 @@ class Supervisor:
         cfg_dict = {k: v for k, v in asdict(serializable_cfg).items()
                     if k not in ("db_path", "calibration_path", "adaptive_protocol", "adaptive_policy", "adaptive_fallback",
                                  "cold_start", "performance_shadow", "exploration_shadow", "exploration_live", "topology_advice", "topology_explicit", "agents_explicit",
-                                 "evidence_archive", "evidence_db", "provider_policy")}
+                                 "evidence_archive", "evidence_db", "provider_policy", "public_validation")}
         if self.cfg.codex_execution is None:
             del cfg_dict["codex_execution"]
         else:
@@ -1645,6 +1645,8 @@ class Supervisor:
         context_changes = []
         equivalent = None
         live_status = None
+        validation_backend = None
+        validation_workspace = None
         def before_live_launch():
             nonlocal live_status, context_changes
             from .live_routing import RoutingUnavailable
@@ -1686,8 +1688,13 @@ class Supervisor:
                 from .live_routing import RoutingUnavailable
 
                 with TemporaryDirectory(prefix="orch-codex-run-", dir="/tmp") as directory:
-                    backend = Backend(self.cfg, scope, Path(directory), attempt_cwd,
+                    backend = Backend(self.cfg, scope, Path(directory), attempt_cwd, role=role,
                                       before_launch=before_live_launch if slot.live_claim_id is not None else None)
+                    if backend.validation is not None:
+                        from .codex_hardened import workspace_identity
+
+                        validation_backend = backend
+                        validation_workspace = workspace_identity(attempt_cwd)
                     call_started = True
                     try:
                         res = await run_agent(backend, profile, prompt, attempt_cwd, self.cfg.task_timeout,
@@ -1770,6 +1777,15 @@ class Supervisor:
                 # Keep estimated USD exclusively in routing admission/accounting.
                 res.cost_usd = None
                 cost_source = None
+            if validation_backend is not None:
+                validation = validation_backend
+                facts["public_validation"] = validation.validation_events.record(
+                    validation.validation, attempt_cwd, role=role, run_id=self.run_id, attempt_id=attempt_id,
+                    task_id=task.id if task else None, workspace_id=validation_workspace,
+                    terminal=res.status, valid=not validation.bad_stream and (
+                        request_config is not None or res.status in ("cancelled", "timeout", "stalled")
+                        and bool(res.session_id)
+                    ))
             if not rules and res.cost_usd is None and (res.usage_reported or res.total_tokens):
                 price_model = res.model_resolved or profile.model
                 prices = load_prices()

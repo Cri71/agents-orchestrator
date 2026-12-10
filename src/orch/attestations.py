@@ -337,6 +337,7 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
     account = invocation.account
     capability = invocation.capability
     contract = capability.contract
+    validation = bool(invocation.parent and invocation.parent.validation)
     return {
         "version": 2, "method": method, "profile": profile.spec,
         "registry_facts": projection,
@@ -356,6 +357,13 @@ def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_
                     Path("/orch-runtime"), account, capability.path, read_only=True
                 ))}
                if invocation.parent else {}),
+            **({"public_validation_policy": {
+                "arguments": codex_rules.arguments(cfg, profile, account.mode, contract, hardened=True, validation=True),
+                "worker": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path,
+                                                          validation=True)),
+                "reviewer": _digest(codex_rules._filesystem(Path("/orch-runtime"), account, capability.path,
+                                                            read_only=True, validation=True)),
+            }} if validation else {}),
             **({"runtime_contract": contract.identifier} if contract and contract.binary_sha256 else {}),
         },
     }
@@ -388,7 +396,8 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
                 "credential_state": ("login_source",),
                 "executable_identity": ("executable",),
                 "cli_version": ("cli_version",),
-                "permission_scope": ("sandbox", "approval", "sandbox_policy", "read_only_sandbox_policy"),
+                "permission_scope": ("sandbox", "approval", "sandbox_policy", "read_only_sandbox_policy",
+                                     "public_validation_policy"),
                 "invocation_configuration": ("arguments", "runtime_contract"),
                 "hardened_policy": ("hardened_policy",),
                 "registry_identity": ("registry_sha256",),
@@ -408,7 +417,7 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
 
 
 async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None,
-                        qualify_runtime=None, hardened=False, provider_policy=None):
+                        qualify_runtime=None, hardened=False, provider_policy=None, validation=None):
 
     if confirm is not True:
         raise live_routing.RoutingUnavailable("codex_model_call_confirmation_required")
@@ -439,7 +448,7 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
             raise live_routing.RoutingUnavailable("codex_hardened_verification_estimate_below_quote")
     codex.require_scope(capability, authentication, "shared-edit")
     invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened,
-                                                provider_policy=provider_policy)
+                                                provider_policy=provider_policy, validation=validation)
     with _storage(cfg, create=True) as (directory, fd, seal):
         method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
         binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,

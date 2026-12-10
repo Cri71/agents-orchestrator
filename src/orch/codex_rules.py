@@ -14,7 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import codex_capability as codex
-from . import codex_hardened, isolation
+from . import codex_hardened, isolation, public_validation
 from .admission import CostEvidence, estimate_token_cost
 from .agents import CodexBackend, run_agent, usage_limit_error
 from .codex_account import LOGIN, Account
@@ -49,14 +49,15 @@ class Invocation:
     parent: codex_hardened.ClosedParent | None = None
 
     @classmethod
-    def resolve(cls, cfg, capability, authentication, *, hardened=False, provider_policy=None):
+    def resolve(cls, cfg, capability, authentication, *, hardened=False, provider_policy=None, validation=None):
         from .codex_account import resolve
 
         if cfg.codex_execution is None and not hardened:
             return cls(capability, resolve(cfg, capability, authentication))
         if authentication != "subscription":
             raise RoutingUnavailable("codex_hardened_subscription_required")
-        parent = codex_hardened.qualify(capability, provider_policy or cfg.provider_policy, cfg.cwd)
+        parent = codex_hardened.qualify(capability, provider_policy or cfg.provider_policy, cfg.cwd,
+                                      validation=validation or cfg.public_validation)
         return cls(capability, resolve(cfg, capability, authentication, parent=parent), parent)
 
     @property
@@ -96,18 +97,19 @@ def shared_options(mode, contract=None):
     return options + ["-c", 'default_permissions="orch"'] + (list(LOGIN) if mode == "subscription" else [])
 
 
-def hardened_tool_environment():
-    entries = ",".join(f"{key}={json.dumps(value)}" for key, value in isolation.DEVELOPMENT_ENV.items())
+def hardened_tool_environment(*, validation=False):
+    env = {**isolation.DEVELOPMENT_ENV, **(public_validation.environment() if validation else {})}
+    entries = ",".join(f"{key}={json.dumps(value)}" for key, value in env.items())
     return f"shell_environment_policy.set={{{entries}}}"
 
 
-def arguments(cfg, profile, mode, contract=None, *, hardened=False):
+def arguments(cfg, profile, mode, contract=None, *, hardened=False, validation=False):
     args = CodexBackend(cfg).command("", profile, read_only=False)[1:-1]
     i = args.index("--sandbox")
     del args[i:i + 2]
     options = shared_options(mode, contract)
     if hardened:
-        options += ["-c", hardened_tool_environment()]
+        options += ["-c", hardened_tool_environment(validation=validation)]
     return args + options
 
 
@@ -115,9 +117,11 @@ def _denied_paths(root, account):
     return (root, Path("/proc"), *((account.source,) if account.source else ()))
 
 
-def _filesystem(root, account, executable, *, read_only=False):
+def _filesystem(root, account, executable, *, read_only=False, validation=False):
     # Codex starts its native sandbox helper from this same binary.
     entries = {":minimal": "read", ":workspace_roots": "read" if read_only else "write", str(executable): "read"}
+    if validation:
+        entries.update({str(public_validation.RUNTIME): "read", str(public_validation.SCRATCH): "write"})
     entries.update((str(path), "deny") for path in _denied_paths(root, account))
     return "{" + ",".join(f"{json.dumps(path)}={json.dumps(access)}"
                           for path, access in entries.items()) + "}"
@@ -126,12 +130,15 @@ def _filesystem(root, account, executable, *, read_only=False):
 class Backend(CodexBackend):
     bounded_cleanup = strict_json = True
 
-    def __init__(self, cfg, invocation, root, cwd, *, before_launch=None):
+    def __init__(self, cfg, invocation, root, cwd, *, before_launch=None, role=None):
         super().__init__(cfg)
         self.invocation = invocation
         self.root = root
         self.cwd = cwd
         self.before_launch = before_launch
+        self.validation = (invocation.parent.validation
+                           if invocation.parent and role in ("worker", "reviewer") else None)
+        self.validation_events = public_validation.CommandEvents() if self.validation else None
         self.workspace_read_only = False
         self.environment = invocation.account.environment(root)
         self.phase = 0
@@ -158,9 +165,13 @@ class Backend(CodexBackend):
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
         self.workspace_read_only = read_only
-        filesystem = _filesystem(self.root, account, self.invocation.capability.path, read_only=read_only)
+        filesystem = _filesystem(self.root, account, self.invocation.capability.path, read_only=read_only,
+                                 validation=self.validation is not None)
+        if self.validation:
+            prompt += public_validation.instructions("reviewer" if read_only else "worker")
         argv = [str(self.invocation.capability.path), *arguments(self.cfg, profile, account.mode, self.invocation.capability.contract,
-                                                   hardened=self.invocation.parent is not None),
+                                                   hardened=self.invocation.parent is not None,
+                                                   validation=self.validation is not None),
                 "-c", f"permissions.orch.filesystem={filesystem}",
                 "--", prompt]
         command = argv if self.invocation.parent else account.launch(self.root, argv)
@@ -172,8 +183,9 @@ class Backend(CodexBackend):
 
     def launcher(self, command, cwd, *, read_only):
         if self.invocation.parent:
-            return self.invocation.parent.command(command, cwd, self.root, self.invocation.account,
-                                                  read_only=read_only)
+            return self.invocation.parent.command(
+                command, cwd, self.root, self.invocation.account, read_only=read_only,
+                **({"validation": True} if self.validation else {}))
         return super().launcher(command, cwd, read_only=read_only)
 
     def _reject(self, category, result, obj):
@@ -259,6 +271,8 @@ class Backend(CodexBackend):
                 return
             if item_type == "error":
                 self._reject("error_item", result, obj)
+            if self.validation_events and not self.bad_stream:
+                self.validation_events.observe(kind, item)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:
@@ -314,7 +328,8 @@ class Backend(CodexBackend):
                                                   profile, home=self.root / "codex",
                                                   deny_paths=_denied_paths(self.root, self.invocation.account),
                                                   sandbox_executable=self.invocation.capability.path, checks=checks,
-                                                  workspace_read_only=self.workspace_read_only)
+                                                  workspace_read_only=self.workspace_read_only,
+                                                  validation=self.validation is not None)
         return configured, digest
 
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryFile
 
-from . import isolation, provider_policy, provider_transport
+from . import isolation, provider_policy, provider_transport, public_validation
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
 
 POLICY = "hardened-subscription-v2-private-proxy"
@@ -41,7 +41,7 @@ def inspect_policy(selection, workspace):
                                  ca_bundle=context["tls_ca_bundle_sha256"])
 
 
-def qualify(capability, selection, workspace):
+def qualify(capability, selection, workspace, *, validation=None):
     if (not capability.contract or capability.contract.identifier != RUNTIME
             or not capability.contract.binary_sha256
             or capability.binary_sha256 != capability.contract.binary_sha256
@@ -60,7 +60,8 @@ def qualify(capability, selection, workspace):
     if status != "approved":
         raise RoutingUnavailable(status)
     return replace(parent, provider_selection=selection, provider_workspace=workspace,
-                   provider_sha256=policy.sha256)
+                   provider_sha256=policy.sha256,
+                   validation=public_validation.Runtime.inspect(validation, workspace) if validation else None)
 
 
 def validate_run_paths(cfg):
@@ -135,6 +136,7 @@ class ClosedParent:
     provider_selection: provider_policy.Selection | None = None
     provider_workspace: Path | None = None
     provider_sha256: str | None = None
+    validation: public_validation.Runtime | None = None
 
     @classmethod
     def inspect(cls, executable, *, transport=None):
@@ -168,6 +170,7 @@ class ClosedParent:
             "provider_destinations": [list(item) for item in self.transport.destinations] if self.transport else None,
             "provider_policy_sha256": self.provider_sha256,
             "provider_expires_at": self.transport.expires_at if self.transport else None,
+            **({"public_validation": self.validation.binding()} if self.validation else {}),
         }
 
     def require_current_policy(self):
@@ -180,7 +183,7 @@ class ClosedParent:
             raise RoutingUnavailable("codex_hardened_provider_policy_mismatch")
 
     @contextmanager
-    def command(self, argv, workspace, root, account, *, read_only):
+    def command(self, argv, workspace, root, account, *, read_only, validation=False):
         import fcntl
 
         if (not argv or argv[0] != str(self.executable) or account.source is None
@@ -225,6 +228,10 @@ class ClosedParent:
             for key, value in env.items():
                 args += ["--setenv", key, value]
             with ExitStack() as resources:
+                if validation:
+                    if self.validation is None:
+                        raise RoutingUnavailable("public_validation_runtime_missing")
+                    args += resources.enter_context(self.validation.mounts(workspace))
                 host_fd = os.memfd_create("orch-code-mode-host", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
                 host = resources.enter_context(os.fdopen(host_fd, "w+b"))
                 if _identity(self.code_mode_host, snapshot=host) != self.code_mode_host_identity:
