@@ -448,3 +448,28 @@ def test_zero_with_large_exponent_has_bounded_representation(tmp_path):
     r = _lifecycle_cli(tmp_path, {"version": 1, "episode_id": "zero", "verifications": [ref]})
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["resources"]["measured_api_equivalent_usd"] == "0"
+
+
+def test_shared_milestone_record_cannot_double_count_cost(tmp_path):
+    digest = "a" * 64
+    record = {"artifact_sha256": digest, "api_equivalent_usd": "0.5", "wall_ms": 100}
+    ref = _write_record(tmp_path, "shared.json", record)
+    alias = _write_record(tmp_path, "shared-copy.json", record)
+    manifest = {"version": 1, "episode_id": "shared-milestones", "milestones": [
+        {"kind": "independent_evaluation", "artifact": digest, "record": ref},
+        {"kind": "external_review", "artifact": digest, "record": alias}]}
+
+    result = _lifecycle_cli(tmp_path, manifest)
+
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert [m["identity_confirmed"] for m in data["milestones"]] == [True, True]
+    assert [m["api_equivalent_usd"] for m in data["milestones"]] == [None, None]
+    assert [m["wall_ms"] for m in data["milestones"]] == [None, None]
+    assert data["resources"]["external_cost_coverage"]["measured"] == 0
+    assert data["resources"]["measured_api_equivalent_usd"] is None
+
+    del manifest["milestones"][1]
+    result = _lifecycle_cli(tmp_path, manifest)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["resources"]["measured_api_equivalent_usd"] == "0.5"

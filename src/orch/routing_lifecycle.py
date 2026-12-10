@@ -407,6 +407,10 @@ def _milestones(base, entries, deliveries=(), verifications=()):
         result.append({"kind": kind, "artifact": identity, "record_sha256": item["record"]["sha256"],
                        "wall_ms": wall, "api_equivalent_usd": cost, "explicitly_scoped": scoped,
                        "identity_confirmed": bool(claims)})
+    references = Counter(event["record_sha256"] for event in result)
+    for event in result:
+        if references[event["record_sha256"]] > 1:
+            event.update(explicitly_scoped=False, wall_ms=None, api_equivalent_usd=None)
     return result
 
 
