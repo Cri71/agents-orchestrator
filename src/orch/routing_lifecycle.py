@@ -5,12 +5,15 @@ import hashlib
 import json
 import math
 import re
-from decimal import Decimal, InvalidOperation, localcontext
 from collections import Counter
 from contextlib import closing
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import evidence_db
+from .evidence_archive import MAX_BYTES
+from .materialised import _directory, _read_bytes
 from .registry import _constant, _object
 from .routing_usage import report as run_report
 from .store import Store
@@ -33,16 +36,28 @@ def _finite_float(value):
     return number
 
 
-def _read_json(path):
+def _bounded_bytes(path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object,
-                           parse_constant=_constant, parse_float=_finite_float)
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise ValueError(f"invalid JSON input: {path.name}") from None
+        with _directory(path) as parent:
+            return _read_bytes(parent, path.name, MAX_BYTES)
+    except (OSError, ValueError):
+        raise ValueError(f"unavailable, unsafe or oversized JSON input: {path.name}") from None
 
 
-def _digest_bytes(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _money_number(text):
+    _finite_float(text)
+    value = Decimal(text)
+    if value and value.adjusted() < -324:
+        raise ValueError("number outside supported range")
+    return value
+
+
+def _decode_json(payload, name):
+    try:
+        return json.loads(payload.decode("utf-8"), object_pairs_hook=_object,
+                          parse_constant=_constant, parse_float=_money_number)
+    except (ValueError, InvalidOperation, RecursionError):
+        raise ValueError(f"invalid JSON input: {name}") from None
 
 
 def _record(base, ref, what):
@@ -52,9 +67,10 @@ def _record(base, ref, what):
         raise ValueError(f"invalid {what} path")
     expected = _hash(ref["sha256"], f"{what} digest")
     path = (base / ref["path"]).resolve()
-    if not path.is_file() or _digest_bytes(path) != expected:
-        raise ValueError(f"{what} digest mismatch or file unavailable")
-    return _read_json(path)
+    payload = _bounded_bytes(path)
+    if hashlib.sha256(payload).hexdigest() != expected:
+        raise ValueError(f"{what} digest mismatch")
+    return _decode_json(payload, path.name)
 
 
 def _number(value, name, *, integer=False, nullable=True):
@@ -72,6 +88,10 @@ def _number(value, name, *, integer=False, nullable=True):
 def _currency(value, name):
     if value is None:
         return None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value < 0:
+            raise ValueError(f"invalid {name}")
+        return format(value, "f")
     if isinstance(value, str):
         if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
             raise ValueError(f"invalid {name}")
@@ -92,7 +112,7 @@ def _sum_currency(values):
         return "0"
     nonzero = [value for value in amounts if value]
     if nonzero:
-        precision = max(value.adjusted() for value in nonzero) - min(value.as_tuple().exponent for value in amounts) + 2
+        precision = max(value.adjusted() for value in nonzero) - min(value.as_tuple().exponent for value in amounts) + len(str(len(amounts)))
     else:
         precision = max(len(value.as_tuple().digits) for value in amounts) + 2
     with localcontext() as context:
@@ -103,7 +123,7 @@ def _sum_currency(values):
 
 def _manifest(path):
     path = Path(path).resolve()
-    data = _read_json(path)
+    data = _decode_json(_bounded_bytes(path), path.name)
     if not isinstance(data, dict) or data.get("version") != 1 or type(data.get("version")) is not int:
         raise ValueError("manifest must be a version 1 object")
     episode = data.get("episode_id")
@@ -124,19 +144,23 @@ def _run_wall_ms(run):
     if (type(started) not in (int, float) or type(finished) not in (int, float)
             or not math.isfinite(started) or not math.isfinite(finished) or finished < started):
         return None
-    return int(round((Decimal(str(finished)) - Decimal(str(started))) * 1000))
+    return round((Decimal(str(finished)) - Decimal(str(started))) * 1000)
 
 def _matched_reservation(raw, attempt):
     """Return the reservation only for the selected, admitted, started attempt."""
     actual = raw.get("actual") or {}
     if (actual.get("attempt_id") != attempt.get("attempt_id")
-            or actual.get("process_started") is not True
+            or actual.get("process_started") is False
             or attempt.get("process_started") is not True
-            or attempt.get("routing_decision_id") != raw.get("id")):
+            or attempt.get("routing_decision_id") != raw.get("id")
+            or attempt.get("role") != raw.get("role") or attempt.get("task_id") != raw.get("task_id")):
         return None
     selected = (raw.get("selection") or {}).get("profile")
+    if (not isinstance(selected, dict) or selected != attempt.get("requested")
+            or any(key in actual and actual[key] != value for key, value in selected.items())):
+        return None
     candidates = [c for c in raw.get("candidates", ()) if c.get("profile") == selected]
-    if len(candidates) != 1:
+    if len(candidates) != 1 or candidates[0].get("eligibility") != "eligible":
         return None
     admission = candidates[0].get("budget_admission") or {}
     if admission.get("status") != "admitted":
@@ -167,6 +191,9 @@ def _link_delivery(base, item):
     with closing(Store(execution_path, read_only=True)) as execution, closing(Store(evidence_path, read_only=True)) as evidence:
         if not execution_path.is_file() or not evidence_path.is_file():
             raise ValueError("delivery Store unavailable")
+        execution.conn.execute("BEGIN")
+        evidence.conn.execute("BEGIN")
+        evidence_db.require_schema(evidence.conn)
         run = execution.run(item["run_id"])
         if run is None:
             raise ValueError("delivery run unavailable")
@@ -204,19 +231,13 @@ def _link_delivery(base, item):
                 raise ValueError("delivery artifact does not match sealed label")
             artifact_label = label
             acceptance = _acceptance_result(label["result"])
-        run_data = run_report(execution, item["run_id"], evidence_store=evidence, store_path=execution_path)
+        run_data = run_report(execution, item["run_id"], store_path=execution_path)
         attempts = run_data["attempts"]
         run_wall = _run_wall_ms(run)
-        reservations = {}
-        for decision_row in execution.conn.execute(
-                "SELECT id FROM routing_decisions WHERE run_id=? ORDER BY sequence_no", (item["run_id"],)):
-            raw = execution.routing_decision(decision_row[0]) or {}
-            for attempt in attempts:
-                reservation = _matched_reservation(raw, attempt)
-                if reservation is not None:
-                    reservations[attempt["attempt_id"]] = reservation
         for attempt in attempts:
-            reservation = reservations.get(attempt["attempt_id"])
+            decision_id = attempt["routing_decision_id"]
+            raw = execution.routing_decision(decision_id) if decision_id is not None else None
+            reservation = _matched_reservation(raw, attempt) if raw is not None else None
             attempt["planning_reservation_usd"] = reservation
             actual = attempt.get("api_equivalent_usd")
             if actual is None or reservation is None:
@@ -238,7 +259,7 @@ def _link_delivery(base, item):
             "artifact_linkage": "independent_sealed_label" if artifact_label else "operator_linked_unverified",
             "label_verdict": artifact_label["result"]["verdict"] if artifact_label else None,
             "wall_ms": doc["record"].get("wall_ms") if doc.get("record") else None,
-            "attempts": attempts, "_run": run_data, "_run_wall_ms": run_wall}
+            "attempts": attempts, "_run_wall_ms": run_wall}
 
 
 def _acceptance_result(result):
@@ -268,7 +289,7 @@ def _audit(base, item):
     if isinstance(profile, str):
         if not re.fullmatch(r"[a-z][a-z0-9_-]*:[^:\s]+:[a-z][a-z0-9_-]*", profile):
             raise ValueError("invalid verification requested_profile")
-    elif (isinstance(profile, dict) and {"backend", "model", "effort"} <= profile.keys()
+    elif (isinstance(profile, dict) and set(profile) == {"backend", "model", "effort"}
           and all(isinstance(profile[k], str) and profile[k] for k in ("backend", "model", "effort"))):
         pass
     else:
@@ -286,84 +307,104 @@ def _audit(base, item):
     return {**audit, "record_sha256": item["sha256"]}
 
 
+_MILESTONE_IDENTITIES = {
+    "independent_evaluation": ("artifact_sha256",),
+    "external_review": ("findings_source_sha256",),
+    "external_correction": ("correction_revision",),
+    "publication": ("publication",),
+    "merge": ("merge_revision",),
+    "deployment": ("deployment_revision", "revision"),
+}
+_DELIVERY_LINKS = ("observation_id", "observation_sha256", "label_sha256")
+
+
 def _artifact_identity(artifact, kind):
-    if isinstance(artifact, str) and artifact:
-        return _hash(artifact, "milestone artifact digest") if kind in ("external_review", "independent_evaluation") else artifact
-    if not isinstance(artifact, dict) or not artifact:
-        raise ValueError("invalid milestone artifact identity")
-    fields = {"external_review": ("findings_source_sha256", "sha256"),
-              "external_correction": ("correction_revision", "revision", "git_revision"),
-              "publication": ("publication", "url", "pull_request_url"),
-              "merge": ("merge_revision", "revision", "git_revision"),
-              "deployment": ("deployment_revision", "revision", "git_revision"),
-              "independent_evaluation": ("sha256",)}.get(kind, ("sha256",))
-    for field in fields:
-        value = artifact.get(field)
-        if isinstance(value, str) and value:
-            return _hash(value, "milestone artifact digest") if field in ("sha256", "findings_source_sha256") else value
-    if len(artifact) == 1:
-        value = next(iter(artifact.values()))
-        if isinstance(value, str) and value:
-            return value
-    raise ValueError("invalid milestone artifact identity")
+    # Structured identifiers use the event's explicit identity field.
+    if isinstance(artifact, dict):
+        aliases = {
+            "independent_evaluation": ("sha256",),
+            "external_review": ("sha256",),
+            "external_correction": ("revision", "git_revision"),
+            "publication": ("url", "pull_request_url"),
+            "merge": ("revision", "git_revision"),
+            "deployment": ("git_revision",),
+        }
+        allowed = (*_MILESTONE_IDENTITIES[kind], *aliases[kind])
+        if len(artifact) != 1 or next(iter(artifact)) not in allowed:
+            raise ValueError("invalid or ambiguous milestone artifact")
+        artifact = next(iter(artifact.values()))
+    if kind in ("external_review", "independent_evaluation"):
+        return _hash(artifact, "milestone artifact digest")
+    if kind == "publication" and isinstance(artifact, str) and not any(c.isspace() for c in artifact):
+        url = urlsplit(artifact)
+        if url.scheme in ("http", "https") and url.hostname and url.username is None and url.password is None:
+            return artifact
+    if kind != "publication" and isinstance(artifact, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", artifact):
+        return artifact
+    raise ValueError(f"invalid {kind} artifact identity")
 
 
-def _milestones(base, entries):
+def _validate_milestone_links(record, deliveries, audits):
+    if "execution_uid" in record or any(key in record for key in _DELIVERY_LINKS):
+        uid = record.get("execution_uid")
+        delivery = deliveries.get(uid) if isinstance(uid, str) else None
+        if delivery is None or any(key in record and record[key] != delivery[key] for key in _DELIVERY_LINKS):
+            raise ValueError("milestone evidence does not bind a linked delivery")
+        if record.get("kind") == "independent_evaluation" and record.get("artifact_sha256") != delivery["artifact_sha256"]:
+            raise ValueError("evaluation evidence does not bind the linked artifact")
+    if "audit_sha256" in record and _hash(record["audit_sha256"], "milestone audit digest") not in audits:
+        raise ValueError("milestone evidence does not bind a linked verification")
+
+
+def _milestones(base, entries, deliveries=(), verifications=()):
     result, seen = [], set()
-    allowed = {"independent_evaluation", "external_review", "external_correction", "publication", "merge", "deployment"}
-    identity_fields = {"external_review": ("findings_source_sha256",),
-                       "external_correction": ("correction_revision",),
-                       "publication": ("publication",), "merge": ("merge_revision",),
-                       "deployment": ("deployment_revision", "revision")}
+    by_uid = {d["execution_uid"]: d for d in deliveries}
+    audit_digests = {v["record_sha256"] for v in verifications}
     for item in entries:
         if not isinstance(item, dict) or set(item) != {"kind", "artifact", "record"}:
             raise ValueError("invalid milestone fields")
-        kind, artifact = item["kind"], item["artifact"]
-        if kind not in allowed:
+        kind = item["kind"]
+        if kind not in _MILESTONE_IDENTITIES:
             raise ValueError("invalid milestone kind")
-        identity = _artifact_identity(artifact, kind)
+        identity = _artifact_identity(item["artifact"], kind)
         key = kind, identity
         if key in seen:
             raise ValueError("duplicate milestone event")
         seen.add(key)
         record = _record(base, item["record"], "milestone record")
         if not isinstance(record, dict):
-            raise ValueError("invalid milestone record")
-        fields = identity_fields.get(kind, ())
-        # Any explicit claim about this event must agree, even when the record
-        # also contains identities for other events.
-        for field in fields:
-            if field in record and record[field] != identity:
-                raise ValueError(f"contradictory {kind} identity evidence")
+            raise TypeError("invalid milestone record")
+        if "kind" in record and record["kind"] != kind:
+            raise ValueError(f"contradictory {kind} evidence kind")
+        fields = _MILESTONE_IDENTITIES[kind]
+        claims = [record[field] for field in (*fields, "artifact_sha256") if field in record]
         if kind == "deployment":
-            if "deployment_record_sha256" in record:
-                _hash(record["deployment_record_sha256"], "deployment record digest")
-            has_revision = any(field in record for field in fields)
-            shared_revision = (record.get("merge_revision") == identity
-                               and "deployment_record_sha256" in record)
-            if not has_revision and not shared_revision:
-                raise ValueError("deployment requires explicit revision evidence")
-        if kind == "external_correction" and (record.get("author") in ("orch", "Orch")
-                                                or record.get("author_claim") in ("orch", "Orch")):
-            raise ValueError("external correction cannot be attributed to Orch")
-        matched = [field for field in fields if record.get(field) == identity]
-        if kind == "deployment" and record.get("merge_revision") == identity and "deployment_record_sha256" in record:
-            matched.append("merge_revision")
-        all_identity_fields = {name for names in identity_fields.values() for name in names}
-        present_identity_fields = [name for name in all_identity_fields if name in record]
-        identity_confirmed = bool(matched) or (record.get("kind") == kind and record.get("artifact_sha256") == identity)
-        scoped = ((record.get("kind") == kind and record.get("artifact_sha256") == identity
-                   and len(present_identity_fields) <= 1)
-                  or len(matched) == 1 and len(present_identity_fields) == 1)
-        wall = record.get("wall_ms") if scoped else None
-        cost = record.get("api_equivalent_usd") if scoped else None
-        if wall is not None:
-            _number(wall, "wall_ms", integer=True)
-        if cost is not None:
-            cost = _currency(cost, "api_equivalent_usd")
-        result.append({"kind": kind, "artifact": artifact, "record_sha256": item["record"]["sha256"],
+            _hash(record.get("deployment_record_sha256"), "deployment evidence digest")
+            if not claims and "merge_revision" in record:
+                claims.append(record["merge_revision"])
+        if any(claim != identity for claim in claims):
+            raise ValueError(f"contradictory {kind} identity evidence")
+        _validate_milestone_links(record, by_uid, audit_digests)
+        if kind == "external_correction":
+            for field in ("author", "author_claim"):
+                if field in record:
+                    author = record[field]
+                    if not isinstance(author, str) or not author.strip():
+                        raise ValueError("invalid external correction author")
+                    if author.strip().casefold() == "orch":
+                        raise ValueError("external correction cannot be attributed to Orch")
+        if kind == "deployment" and not claims:
+            raise ValueError("deployment requires explicit artifact evidence")
+        # A shared record can attest several event identities without allocating its cost.
+        other_event = any(field in record and field not in fields
+                          for names in _MILESTONE_IDENTITIES.values() for field in names
+                          if field != "artifact_sha256")
+        scoped = bool(claims) and not other_event
+        wall = _number(record.get("wall_ms"), "wall_ms", integer=True) if scoped else None
+        cost = _currency(record.get("api_equivalent_usd"), "api_equivalent_usd") if scoped else None
+        result.append({"kind": kind, "artifact": identity, "record_sha256": item["record"]["sha256"],
                        "wall_ms": wall, "api_equivalent_usd": cost, "explicitly_scoped": scoped,
-                       "identity_confirmed": identity_confirmed})
+                       "identity_confirmed": bool(claims)})
     return result
 
 
@@ -423,7 +464,7 @@ def report(manifest):
             raise ValueError("duplicate verification identity")
         ids.add(audit["id"]); sources.add(audit["source_sha256"]); records.add(audit["record_sha256"])
         verifications.append(audit)
-    milestones = _milestones(base, data.get("milestones", []))
+    milestones = _milestones(base, data.get("milestones", []), deliveries, verifications)
     reviewer = _review(base, data.get("reviewer_assessments", []), deliveries)
     development_wall, run_wall, development_cost = [], [], []
     roles, launch_count = Counter(), 0
@@ -494,7 +535,7 @@ def report(manifest):
                  "provider_request_count": None, "subscription_charge_usd": None,
                  "verification_confirmed_launches": confirmed, "verification_unknown_starts": unknown,
                  "development_unknown_starts": unknown_development_starts,
-                 "external_cost_coverage": {"measured": len(milestone_costs), "missing_or_unscoped": max(1, len(milestones) - len(milestone_costs)),
+                 "external_cost_coverage": {"measured": len(milestone_costs), "missing_or_unscoped": len(milestones) - len(milestone_costs),
                                              "unknown_external_overhead": True},
                  "development_cost_coverage": {"measured": len(development_cost), "missing_or_censored": missing_cost,
                                                 "unknown_starts": unknown_development_starts},

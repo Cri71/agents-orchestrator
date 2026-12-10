@@ -106,8 +106,8 @@ def test_verification_profile_launch_and_duplicate_id_are_counted_by_lifecycle(t
 def test_milestone_identity_uses_explicit_artifacts_and_detects_contradictions(tmp_path):
     from orch.routing_lifecycle import _milestones
 
-    facts = {"findings_source_sha256": "f" * 64, "correction_revision": "rev-a",
-             "publication": "https://example.invalid/pull/8", "merge_revision": "rev-b",
+    facts = {"findings_source_sha256": "f" * 64, "correction_revision": "a" * 40,
+             "publication": "https://example.invalid/pull/8", "merge_revision": "b" * 40,
              "deployment_record_sha256": "d" * 64}
     ref = _write_record(tmp_path, "milestones.json", facts)
     entries = [{"kind": "external_review", "artifact": facts["findings_source_sha256"], "record": ref},
@@ -118,15 +118,15 @@ def test_milestone_identity_uses_explicit_artifacts_and_detects_contradictions(t
     result = _milestones(tmp_path, entries)
     assert [x["artifact"] for x in result] == [x["artifact"] for x in entries]
     assert result[-1]["explicitly_scoped"] is False  # shared record cannot uniquely attribute cost
-    bad = [{**entries[1], "artifact": "rev-other"}]
+    bad = [{**entries[1], "artifact": "d" * 40}]
     with pytest.raises(ValueError, match="contradictory"):
         _milestones(tmp_path, bad)
     no_deployment_revision = _write_record(tmp_path, "no-deployment.json", {"deployment_record_sha256": "d" * 64})
     with pytest.raises(ValueError, match="deployment"):
-        _milestones(tmp_path, [{"kind": "deployment", "artifact": "rev-b", "record": no_deployment_revision}])
-    orchard_claim = _write_record(tmp_path, "orch-claim.json", {"correction_revision": "rev-a", "author_claim": "orch"})
+        _milestones(tmp_path, [{"kind": "deployment", "artifact": "b" * 40, "record": no_deployment_revision}])
+    orchard_claim = _write_record(tmp_path, "orch-claim.json", {"correction_revision": "a" * 40, "author_claim": "orch"})
     with pytest.raises(ValueError, match="attributed to Orch"):
-        _milestones(tmp_path, [{"kind": "external_correction", "artifact": "rev-a", "record": orchard_claim}])
+        _milestones(tmp_path, [{"kind": "external_correction", "artifact": "a" * 40, "record": orchard_claim}])
 
 
 def test_usage_totals_include_verification_and_separate_run_wall_from_invocation_wall(tmp_path, monkeypatch):
@@ -161,16 +161,26 @@ def test_usage_totals_include_verification_and_separate_run_wall_from_invocation
 def test_matched_reservation_requires_selected_admitted_confirmed_attempt():
     from orch.routing_lifecycle import _matched_reservation
 
-    attempt = {"attempt_id": 9, "process_started": True, "routing_decision_id": 5}
+    profile = {"backend": "codex", "model": "m", "effort": "high"}
+    attempt = {"attempt_id": 9, "process_started": True, "routing_decision_id": 5, "requested": profile}
     decision = {"id": 5, "selection": {"profile": {"backend": "codex", "model": "m", "effort": "high"}},
-                "actual": {"attempt_id": 9, "process_started": True},
+                "actual": {"attempt_id": 9},
                 "candidates": [{"profile": {"backend": "codex", "model": "m", "effort": "high"},
+                                "eligibility": "eligible",
                                 "budget_admission": {"status": "admitted", "candidate_reservation_usd": "0.149"}}]}
     reservation = _matched_reservation(decision, attempt)
     assert reservation == "0.149"
     measured = "0.17796825"
     assert format(max(__import__("decimal").Decimal(0), __import__("decimal").Decimal(measured) - __import__("decimal").Decimal(reservation)), "f") == "0.02896825"
     assert _matched_reservation({**decision, "actual": {"attempt_id": 8, "process_started": True}}, attempt) is None
+    assert _matched_reservation({**decision, "actual": {"attempt_id": 9, "process_started": False}}, attempt) is None
+    assert _matched_reservation({**decision, "selection": {"profile": {**profile, "model": "other"}}}, attempt) is None
+    assert _matched_reservation({**decision, "candidates": decision["candidates"] * 2}, attempt) is None
+    for started in (False, None):
+        assert _matched_reservation(decision, {**attempt, "process_started": started}) is None
+    for eligibility in ("ineligible", None):
+        candidate = {**decision["candidates"][0], "eligibility": eligibility}
+        assert _matched_reservation({**decision, "candidates": [candidate]}, attempt) is None
     assert _matched_reservation({**decision, "candidates": [{**decision["candidates"][0], "budget_admission": {"status": "denied", "candidate_reservation_usd": "0.149"}}]}, attempt) is None
 
 
@@ -219,9 +229,9 @@ def test_public_cli_json_for_original_repair_verification_and_milestones(tmp_pat
     from orch.cli import main
 
     audit_ref = _write_record(tmp_path, "verify.json", _audit(audit_id="verification"))
-    correction = {"correction_revision": "fix-123"}
+    correction = {"correction_revision": "a" * 40}
     correction_ref = _write_record(tmp_path, "correction.json", correction)
-    milestone = {"kind": "external_correction", "artifact": "fix-123", "record": correction_ref}
+    milestone = {"kind": "external_correction", "artifact": "a" * 40, "record": correction_ref}
     manifest = {"version": 1, "episode_id": "representative", "deliveries": [
         {"fixture": "original"}, {"fixture": "repair"}], "verifications": [audit_ref], "milestones": [milestone]}
     manifest_path = tmp_path / "episode.json"
@@ -244,7 +254,7 @@ def test_public_cli_json_for_original_repair_verification_and_milestones(tmp_pat
     data = json.loads(output, parse_constant=lambda _: pytest.fail("nonfinite JSON output"))
     assert data["episode_id"] == "representative"
     assert [d["kind"] for d in data["deliveries"]] == ["original", "repair"]
-    assert data["milestones"][0]["artifact"] == "fix-123"
+    assert data["milestones"][0]["artifact"] == "a" * 40
     assert data["resources"]["confirmed_launches"] == 3
     assert data["resources"]["measured_api_equivalent_usd"] == "0.022"
 
@@ -274,3 +284,153 @@ def test_run_wall_uses_store_run_boundaries_and_leaves_episode_elapsed_unknown()
 
     assert _run_wall_ms({"created_at": 10.0, "finished_at": 12.5}) == 2500
     assert _run_wall_ms({"created_at": 10.0, "finished_at": None}) is None
+
+
+def _sealed_delivery(directory, evidence_path, *, repair, started=True, status="ok", eligibility="eligible"):
+    from contextlib import closing
+
+    from orch import evidence_collection, evidence_db
+    from orch.evidence_archive import Archive
+    from orch.store import Store
+
+    directory.mkdir()
+    execution_path = directory / "execution.db"
+    with Archive(directory / "archive", initialize="observational") as archive, closing(Store(execution_path)) as store:
+        marker = evidence_collection.marker(archive)
+        run = store.create_run("fixture", ".", {"_evidence_collection": marker, "codex_auth": "subscription"},
+                               created_at=10)
+        task = store.create_task(run, "t1", "fixture", "fixture", [], None)
+        profile = {"backend": "codex", "model": "fixture-model", "effort": "high"}
+        decision = {"recommendation": profile, "selection": {"profile": profile},
+                    "candidates": [{"profile": profile, "eligibility": eligibility,
+                                    "budget_admission": {"status": "admitted", "candidate_reservation_usd": "0.15"}}]}
+        attempt = store.start_attempt(run, task, "worker", "agent-1", **profile,
+                                      decision_json=json.dumps(decision), started_at=10)
+        requested = {"model": profile["model"], "effort": profile["effort"]}
+        facts = {"_execution_facts": {
+            "version": 1, "process": {"started": started, "status": status},
+            "context": {"cli_version_probe": "1.2.3"},
+            "codex_request": {"authentication": "subscription", "status": "ok",
+                              "evidence_level": "request_verified", "requested": requested,
+                              "locally_confirmed": requested, "api_equivalent_usd": 0.25},
+            "usage": ({"status": "complete", "input_tokens": 12, "cache_read_tokens": 0, "output_tokens": 4}
+                      if status == "ok" else {"status": "missing"}),
+        }}
+        store.finish_attempt(attempt, status=status, finished_at=12, wall_ms=2000, result_json=json.dumps(facts))
+        store.update_run(run, status="done", finished_at=13)
+        doc = evidence_collection.project_run(store, run, marker["source"], marker["mode"], 13)
+        artifact = ("b" if repair else "a") * 64
+        label = evidence_collection.label_document(doc, {
+            "verdict": "functional_pass" if repair else "functional_failure",
+            "artifact": artifact, "protocol": "c" * 64, "evidence": "d" * 64, "observed_at": 14,
+            "available_at": 14, "functional_tests": True, "integrity": True if repair else None,
+        })
+    imported = evidence_db.import_records(evidence_path, directory, lambda: [(doc, "e" * 64), (label, "e" * 64)])
+    assert imported["status"] == "committed", imported
+    return {"kind": "repair" if repair else "original", "execution_db": str(execution_path),
+            "evidence_db": str(evidence_path), "run_id": run, "execution_uid": marker["uid"],
+            "observation_id": doc["id"], "observation_sha256": doc["sha256"],
+            "label_sha256": label["sha256"], "artifact_sha256": artifact}
+
+
+def _lifecycle_cli(tmp_path, manifest):
+    import subprocess
+    import sys
+
+    path = tmp_path / "episode.json"
+    path.write_text(json.dumps(manifest))
+    return subprocess.run([sys.executable, "-B", "-m", "orch.cli", "routing", "lifecycle",
+                           "--manifest", str(path), "--json"], cwd=tmp_path, check=False,
+                          stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20)
+
+
+def test_installed_cli_reconciles_sealed_multidelivery_episode(tmp_path):
+    from orch.store import Store
+
+    evidence = tmp_path / "evidence.db"
+    Store(evidence).close()
+    first = _sealed_delivery(tmp_path / "original", evidence, repair=False)
+    repair = _sealed_delivery(tmp_path / "repair", evidence, repair=True, status="cancelled")
+    revision = "a1" * 20
+    correction = _write_record(tmp_path, "correction.json", {"correction_revision": revision})
+    verification = _write_record(tmp_path, "verify.json", _audit())
+    finding = {"execution_uid": first["execution_uid"], "defect_id": "d1", "status": "unconfirmed"}
+    annotation = {**finding, "record": _write_record(tmp_path, "finding.json", finding)}
+    manifest = {"version": 1, "episode_id": "sealed-episode", "deliveries": [first, repair],
+                "verifications": [verification],
+                "milestones": [{"kind": "external_correction", "artifact": revision, "record": correction}],
+                "reviewer_assessments": [annotation]}
+    before = {p: sha(p.read_bytes()) for p in tmp_path.rglob("*.db")}
+    result = _lifecycle_cli(tmp_path, manifest)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    original, repaired = data["deliveries"]
+    assert original["independent_acceptance"] == {"functional": "fail", "integrity": None}
+    assert repaired["independent_acceptance"] == {"functional": "pass", "integrity": "pass"}
+    a, = original["attempts"]
+    b, = repaired["attempts"]
+    assert a["planning_reservation_usd"] == "0.15"
+    assert a["api_equivalent_usd"] == "0.25" and a["reservation_overrun_usd"] == "0.10"
+    assert b["planning_reservation_usd"] == "0.15"
+    assert b["api_equivalent_usd"] is None and b["reservation_overrun_usd"] is None
+    assert data["quality"]["accepted_delivery_artifact"] == repair["artifact_sha256"]
+    assert data["quality"]["final_artifact"] is None
+    assert data["milestones"][0]["artifact"] == revision
+    assert data["resources"]["launches_by_role"] == {"verification": 1, "worker": 2}
+    assert data["resources"]["measured_api_equivalent_usd"] == "0.252"
+    assert data["resources"]["development_run_wall_ms"] == 6000
+    assert data["resources"]["episode_elapsed_ms"] is None
+    assert data["resources"]["complete_episode_cost"] is False
+    assert data["reviewer"]["counts"]["unconfirmed"] == 1
+    assert _lifecycle_cli(tmp_path, {**manifest, "reviewer_assessments": [annotation, annotation]}).returncode == 2
+    assert _lifecycle_cli(tmp_path, {**manifest, "deliveries": [first, repair, repair]}).returncode == 2
+    assert {p: sha(p.read_bytes()) for p in tmp_path.rglob("*.db")} == before
+
+
+@pytest.mark.parametrize("conflict", [{"kind": "merge"}, {"artifact_sha256": "b" * 64},
+                                      {"execution_uid": "c" * 64}, {"audit_sha256": "f" * 64}])
+def test_installed_cli_rejects_contradictory_milestone_claims(tmp_path, conflict):
+    revision = "a" * 40
+    ref = _write_record(tmp_path, "correction.json", {"correction_revision": revision, **conflict})
+    result = _lifecycle_cli(tmp_path, {"version": 1, "episode_id": "conflict", "milestones": [
+        {"kind": "external_correction", "artifact": revision, "record": ref}]})
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+
+
+def test_installed_cli_rejects_oversized_digest_bound_record(tmp_path):
+    record = tmp_path / "audit.json"
+    with record.open("wb") as stream:
+        stream.write(json.dumps(_audit()).encode())
+        for _ in range(33):
+            stream.write(b" " * (1024 * 1024))
+    ref = {"path": record.name, "sha256": sha(record.read_bytes())}
+    result = _lifecycle_cli(tmp_path, {"version": 1, "episode_id": "oversized", "verifications": [ref]})
+    assert result.returncode == 2
+    assert "too large" in result.stderr or "oversize" in result.stderr
+
+
+def test_numeric_currency_keeps_input_decimal_precision(tmp_path):
+    raw = json.dumps(_audit()).replace('"0.002"', "0.00200000000000000001")
+    (tmp_path / "audit.json").write_text(raw)
+    ref = {"path": "audit.json", "sha256": sha(raw.encode())}
+    r = _lifecycle_cli(tmp_path, {"version": 1, "episode_id": "exact", "verifications": [ref]})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["resources"]["measured_api_equivalent_usd"] == "0.00200000000000000001"
+
+
+def test_verified_record_is_not_reopened_to_parse(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from orch.routing_lifecycle import _record
+
+    ref = _write_record(tmp_path, "audit.json", {"id": "a1"})
+    read_text = Path.read_text
+
+    def reject_second_open(path, *args, **kwargs):
+        if path == tmp_path / "audit.json":
+            pytest.fail("verified record reopened for parsing")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_second_open)
+    assert _record(tmp_path, ref, "audit") == {"id": "a1"}
