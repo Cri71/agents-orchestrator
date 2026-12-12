@@ -25,6 +25,9 @@ SCRATCH = Path("/orch-public-scratch")
 COMMAND = str(RUNTIME / "bin/orch-validate")
 PYTHON = Path("/usr/bin/python3")
 GIT = Path("/usr/bin/git")
+BASH = Path("/usr/bin/bash")
+# /bin is a trusted alias of /usr/bin in the hardened parent.
+SHELL_FORMS = ("/bin/bash -lc", "/usr/bin/bash -lc", "/usr/bin/bash -c")
 LIMIT = 48 * 1024 * 1024
 MAX_ENTRIES = 8192
 SCRATCH_LIMIT = 128 * 1024 * 1024
@@ -86,6 +89,13 @@ def _system_digest(path: Path) -> str:
         raise RoutingUnavailable("public_validation_system_tool_untrusted") from exc
 
 
+def _bash_digest():
+    mode = BASH.lstat().st_mode
+    if not stat.S_ISREG(mode) or not mode & 0o111:
+        raise RoutingUnavailable("public_validation_system_tool_untrusted")
+    return _system_digest(BASH)
+
+
 def _open(data, python):
     """Inspect the same bytes that will be extracted into the private mount."""
     bundle = zipfile.ZipFile(io.BytesIO(data))
@@ -131,6 +141,7 @@ class Runtime:
     python: str
     git: str
     implementation: str
+    bash: str
     workspace_stamp: tuple[int, int] | None = None
 
     def matches_workspace(self, workspace):
@@ -146,14 +157,15 @@ class Runtime:
         python, git = _system_digest(PYTHON), _system_digest(GIT)
         implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         info = workspace.stat()
-        runtime = cls(selection, workspace, python, git, implementation, (info.st_dev, info.st_ino))
+        runtime = cls(selection, workspace, python, git, implementation, _bash_digest(),
+                      (info.st_dev, info.st_ino))
         selection.check_tests(workspace)
         with runtime.bundle():
             return runtime
 
     def binding(self):
         return {"version": 1, "bundle_sha256": self.selection.sha256, "python_sha256": self.python,
-                "git_sha256": self.git, "source_sha256": self.implementation,
+                "git_sha256": self.git, "bash_sha256": self.bash, "source_sha256": self.implementation,
                 "command": COMMAND, "tests": list(self.selection.tests), "timeout": TIMEOUT,
                 "mount": str(RUNTIME), "private_scratch": str(SCRATCH), "scratch_limit_bytes": SCRATCH_LIMIT}
 
@@ -161,6 +173,7 @@ class Runtime:
     def bundle(self):
         try:
             if (_system_digest(PYTHON) != self.python or _system_digest(GIT) != self.git
+                    or _bash_digest() != self.bash
                     or hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != self.implementation):
                 raise RoutingUnavailable("public_validation_runtime_changed")
             archive = _open(self.selection.read(self.workspace), self.python)
@@ -268,38 +281,58 @@ def instructions(role):
             "Keep the candidate workspace free of generated artifacts. Public tests supplement independent acceptance.")
 
 
+def matches_command(command, expected):
+    """Recognise the pinned event serializer's exact display of an approved command."""
+    if not isinstance(command, str):
+        return False
+    script = shlex.quote(expected)
+    return command == expected or any(command == f"{shell} {script}" for shell in SHELL_FORMS)
+
+
 class CommandEvents:
     """Bounded attribution for the exact approved command on the root stream."""
 
     def __init__(self):
         self.entries = {}
         self.invalid = False
+        self.diagnostics = set()
 
-    def observe(self, kind, item, *, unbound_turn=False):
+    def _reject(self, reason):
+        self.diagnostics.add(reason)
+        self.invalid = True
+
+    def observe(self, kind, item, *, unbound_turn=False, unbound_attempt=False):
         key = item.get("id")
         previous = self.entries.get(key) if isinstance(key, str) else None
         if item.get("type") != "command_execution":
             if previous is not None:
-                self.invalid = True
+                self._reject("command_identity_mismatch")
             return
         command = item.get("command")
-        approved = command == COMMAND
-        if not approved and isinstance(command, str) and len(command) <= 128:
-            try:
-                approved = shlex.split(command) == ["/bin/bash", "-lc", COMMAND]
-            except ValueError:
-                pass
-        if previous is None and not approved:
+        if not matches_command(command, COMMAND):
+            if previous is not None:
+                self._reject("command_identity_mismatch")
+            elif isinstance(command, str) and len(command) <= 512 and COMMAND in command:
+                # A textual reference is useful for diagnosis only.
+                self.diagnostics.add("unsupported_command_representation")
+            return
+        if unbound_attempt or "attempt_id" in item:
+            self._reject("attempt_attribution_mismatch")
+            return
+        if unbound_turn or "turn_id" in item:
+            self._reject("root_attribution_mismatch")
             return
         if (not isinstance(key, str) or not re.fullmatch(r"item_[0-9]{1,18}", key)
-                or not approved or unbound_turn or "turn_id" in item
                 or (previous is None and len(self.entries) >= MAX_RECORDS)):
-            self.invalid = True
+            self._reject("invalid_item_identity")
+            return
+        if previous is not None and command != previous[1]:
+            self._reject("command_identity_mismatch")
             return
         status = item.get("status")
         if kind == "item.started" and previous is None and status == "in_progress" and item.get("exit_code") is None:
-            self.entries[key] = time.monotonic(), None
-        elif kind == "item.completed" and previous is not None and previous[1] is None:
+            self.entries[key] = time.monotonic(), command, None
+        elif kind == "item.completed" and previous is not None and previous[2] is None:
             code = item.get("exit_code")
             if status == "declined" and (code is None or type(code) is int and code == -1):
                 start, duration, code = False, None, None
@@ -309,17 +342,19 @@ class CommandEvents:
             elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
                 start, duration = True, int((time.monotonic() - previous[0]) * 1000)
             else:
-                self.invalid = True
+                self._reject("missing_exit_status" if code is None else "invalid_exit_status")
                 return
+            if code is None:
+                self.diagnostics.add("missing_exit_status")
             output = item.get("aggregated_output")
-            self.entries[key] = previous[0], {
+            self.entries[key] = previous[0], command, {
                 "status": status, "process_started": start, "exit_code": code,
                 "observed_interval_ms": duration,
                 "output_present": bool(output) if isinstance(output, str) else None,
             }
-        elif (kind != "item.updated" or previous is None or previous[1] is not None
+        elif (kind != "item.updated" or previous is None or previous[2] is not None
               or status != "in_progress" or item.get("exit_code") is not None):
-            self.invalid = True
+            self._reject("missing_start" if previous is None and kind != "item.started" else "conflicting_events")
 
     def record(self, runtime, cwd, *, role, run_id, attempt_id, terminal, valid, task_id=None, workspace_id=None, root_session_id=None):
         if not valid or self.invalid:
@@ -330,12 +365,23 @@ class CommandEvents:
                 "status": "interrupted" if interrupted else "incomplete",
                 "process_started": None, "exit_code": None, "observed_interval_ms": None,
                 "output_present": None,
-            })) for key, (_, result) in self.entries.items()]
+            })) for key, (_, _, result) in self.entries.items()]
             state = "observed" if commands else "missing"
+        diagnostics = self.diagnostics.copy()
+        if not valid:
+            diagnostics.add("invocation_binding_unverified")
+        if any(result is None for _, _, result in self.entries.values()):
+            diagnostics.add("missing_completion")
+        if any(command["status"] == "interrupted" for command in commands):
+            diagnostics.add("interrupted")
+        if any(command["process_started"] is True for command in commands):
+            diagnostics.add("matched_command_pair")
+        if not self.entries and not self.diagnostics:
+            diagnostics.add("no_relevant_command_event_observed")
         return {"version": 1, "source": "codex_root_command_events", "runtime": runtime.binding(),
                 "role": role, "run_id": run_id, "task_id": task_id, "attempt_id": attempt_id,
                 "workspace": str(cwd), "workspace_identity": workspace_id, "root_session_id": root_session_id,
-                "state": state, "commands": commands}
+                "state": state, "commands": commands, "diagnostics": sorted(diagnostics)}
 
 
 def preflight(cfg, selection):

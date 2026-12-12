@@ -264,6 +264,8 @@ class Backend(CodexBackend):
             contract = self.invocation.capability.contract
             if (contract and contract.shared_item_types
                     and any(row.get("thread_id", result.session_id) != result.session_id for row in (obj, item))):
+                if self.validation_events:
+                    self.validation_events.diagnostics.add("root_attribution_mismatch")
                 self._reject("item_thread_mismatch", result, obj)
                 return
             if contract and contract.shared_item_types and item_type not in contract.shared_item_types:
@@ -272,7 +274,8 @@ class Backend(CodexBackend):
             if item_type == "error":
                 self._reject("error_item", result, obj)
             if self.validation_events and not self.bad_stream:
-                self.validation_events.observe(kind, item, unbound_turn="turn_id" in obj)
+                self.validation_events.observe(kind, item, unbound_turn="turn_id" in obj,
+                                               unbound_attempt="attempt_id" in obj)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:

@@ -105,14 +105,16 @@ def item(status, **details):
             "status": status, **details}
 
 
+@pytest.mark.parametrize("form", ["{}", "/bin/bash -lc {}", "/usr/bin/bash -lc {}", "/usr/bin/bash -c {}"])
 @pytest.mark.parametrize("code", [0, 1, 125])
-def test_root_command_evidence_preserves_bounded_exit_outcome(code, tmp_path):
+def test_root_command_evidence_preserves_bounded_exit_outcome(code, form, tmp_path):
     events = validation.CommandEvents()
-    events.observe("item.started", item("in_progress"))
-    events.observe("item.completed", item("completed" if code == 0 else "failed",
-                                         exit_code=code, aggregated_output="sensitive candidate output"))
+    start = {**item("in_progress"), "command": form.format(validation.COMMAND)}
+    events.observe("item.started", start)
+    events.observe("item.completed", {**start, "status": "completed" if code == 0 else "failed",
+                                      "exit_code": code, "aggregated_output": "sensitive candidate output"})
     runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
-                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
     record = events.record(runtime, tmp_path, role="reviewer", run_id=1, attempt_id=2,
                            terminal="completed", valid=True)
     command, = record["commands"]
@@ -134,7 +136,7 @@ def test_stream_never_promotes_claims_or_mismatched_commands(scenario, state, tm
         events.observe("item.completed", {**item("completed", exit_code=0),
                                           "command": validation.COMMAND + " || true"})
     runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
-                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
     record = events.record(runtime, tmp_path, role="worker", run_id=1, attempt_id=2,
                            terminal="cancelled", valid=True)
     assert record["state"] == state
@@ -217,7 +219,7 @@ def test_interrupted_invocation_cannot_confirm_terminal_exit(tmp_path):
     events.observe("item.started", item("in_progress"))
     events.observe("item.completed", item("completed", exit_code=0))
     runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
-                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
     result = events.record(runtime, tmp_path, role="worker", run_id=3, attempt_id=2,
                            terminal="timeout", valid=True)
     command, = result["commands"]
@@ -231,9 +233,62 @@ def test_native_unavailable_exit_sentinel_is_not_a_process_exit(status, started,
     events.observe("item.started", item("in_progress"))
     events.observe("item.completed", item(status, exit_code=-1))
     runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
-                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
     result = events.record(runtime, tmp_path, role="worker", run_id=3, attempt_id=2, terminal="ok", valid=True)
     command, = result["commands"]
     assert command["status"] == status
     assert command["process_started"] is started
     assert command["exit_code"] is None and command["observed_interval_ms"] is None
+
+
+@pytest.mark.parametrize("form", [
+    "/tmp/bash -lc {}", "/bin/bash -c {}", "/usr/bin/sh -c {}", "bash -lc {}",
+    "/usr/bin/bash -ic {}", "/usr/bin/bash -lc {} extra", "{} --help",
+    "{}; true", "{} && true", "{} | true", "echo $({})", "echo `{}`",
+    "{}${{UNSET}}", "{} > /tmp/log", "{} &", "{} || true",
+    "/usr/bin/bash -lc '{} || true'", """/usr/bin/bash -lc '"{}"'""",
+    "/usr/bin/bash -lc '{}'", "echo {}", "prefix{}", "{}\n", "/usr/bin/bash  -lc {}",
+])
+def test_near_match_never_records_success(form, tmp_path):
+    events = validation.CommandEvents()
+    command = form.format(validation.COMMAND)
+    events.observe("item.started", {**item("in_progress"), "command": command})
+    events.observe("item.completed", {**item("completed", exit_code=0), "command": command})
+    record = events.record(runtime_binding(), tmp_path, role="worker", run_id=1, attempt_id=2,
+                           terminal="ok", valid=True)
+    assert record["state"] == "missing" and record["commands"] == []
+    assert record["diagnostics"] == ["unsupported_command_representation"]
+    assert command not in json.dumps(record)
+
+
+def runtime_binding():
+    from types import SimpleNamespace
+    return SimpleNamespace(binding=lambda: {})
+
+
+@pytest.mark.parametrize(("start", "end", "reason"), [
+    (None, item("completed", exit_code=0), "missing_start"),
+    (item("in_progress"), None, "missing_completion"),
+    (item("in_progress"), item("completed"), "missing_exit_status"),
+    (item("in_progress"), item("completed", exit_code=1), "invalid_exit_status"),
+    (item("in_progress", attempt_id=91), None, "attempt_attribution_mismatch"),
+    (item("in_progress", turn_id=91), None, "root_attribution_mismatch"),
+    (item("in_progress"), {**item("completed", exit_code=0),
+                           "command": f"/usr/bin/bash -lc {validation.COMMAND}"}, "command_identity_mismatch"),
+])
+def test_validation_reports_bounded_rejection(start, end, reason, tmp_path):
+    events = validation.CommandEvents()
+    if start:
+        events.observe("item.started", start)
+    if end:
+        events.observe("item.completed", end)
+    record = events.record(runtime_binding(), tmp_path, role="worker", run_id=1, attempt_id=2,
+                           terminal="ok", valid=True)
+    assert reason in record["diagnostics"]
+    assert all(command["exit_code"] is None for command in record["commands"])
+
+
+def test_supplementary_uses_the_same_exact_shell_protocol():
+    command = "git diff --no-ext-diff HEAD -- candidate.py"
+    assert validation.matches_command(f"/usr/bin/bash -c '{command}'", command)
+    assert not validation.matches_command(f"/usr/bin/bash -c '{command}; true'", command)
