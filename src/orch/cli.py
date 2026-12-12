@@ -52,6 +52,24 @@ def _provider_selection(args):
     return Selection(args.provider_policy, args.approve_provider_policy)
 
 
+def _validation_options(parser):
+    parser.add_argument("--validation-bundle", type=Path, help="absolute path to a reviewed public test runtime")
+    parser.add_argument("--approve-validation-bundle", metavar="SHA256", help="approve the exact runtime digest")
+    parser.add_argument("--validation-test", action="append", default=[], metavar="PATH",
+                        help="relative public test file included in the approved validation command")
+
+
+def _validation_selection(args, *, check=False):
+    if not (args.validation_bundle or args.approve_validation_bundle or args.validation_test):
+        return None
+    if (not check and args.codex_execution != "hardened"
+            or not (args.validation_bundle and args.approve_validation_bundle and args.validation_test)):
+        raise ValueError("public validation requires hardened execution, a bundle, an approved digest and test files")
+    from .public_validation import Selection
+
+    return Selection(args.validation_bundle, args.approve_validation_bundle, tuple(args.validation_test))
+
+
 def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--router", choices=("off", "shadow", "rules", "adaptive"), default="off",
                    help="observe model selection or opt in to live rules routing (default: off)")
@@ -76,6 +94,7 @@ def _add_run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--codex-execution", choices=("hardened",),
                    help="require the separately qualified hardened subscription launcher")
     _provider_policy_options(p)
+    _validation_options(p)
     p.add_argument("--allow-codex-request", action="append", default=[], metavar="CODEX:MODEL:EFFORT",
                    help="approve this exact Rules profile with unknown provider-served identity")
     p.add_argument("--codex-input-tokens", default=100_000, type=int, help="per-attempt API-equivalent input estimate")
@@ -368,14 +387,20 @@ def build_parser() -> argparse.ArgumentParser:
     capabilities.add_argument("--json", action="store_true")
     capabilities.add_argument("--codex-execution", choices=("hardened",))
     _provider_policy_options(capabilities)
+    _validation_options(capabilities)
     policy = routing_commands.add_parser("provider-policy", help="inspect a hardened provider policy without connecting")
     _provider_policy_options(policy, inspect=True)
+    validation_check = routing_commands.add_parser("public-validation-check",
+                                                    help="probe the approved runtime without network or login")
+    validation_check.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
+    _validation_options(validation_check)
     policy.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
     verify_access.add_argument("--auth", choices=("api-key", "subscription"), help="required for Codex verification")
     verify_access.add_argument("--codex-execution", choices=("hardened",))
     _provider_policy_options(verify_access)
+    _validation_options(verify_access)
     verify_access.add_argument("--qualify-runtime", metavar="CONTRACT",
                                help="confirm the exact reviewed runtime contract for a newer shared-edit verifier")
     verify_access.add_argument("--scope", choices=("disposable-read-only", "shared-edit"),
@@ -894,7 +919,7 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             router=args.router,
             codex_request_profiles=tuple(p for spec in args.allow_codex_request for p in parse_spec(spec)),
             codex_auth=args.codex_auth, codex_execution=args.codex_execution,
-            provider_policy=_provider_selection(args),
+            provider_policy=_provider_selection(args), public_validation=_validation_selection(args),
             codex_input_tokens=args.codex_input_tokens,
             codex_output_tokens=args.codex_output_tokens,
             registry_path=args.registry,
@@ -1033,6 +1058,19 @@ def cmd_routing(args: argparse.Namespace) -> int:
         return cmd_adaptive_analysis(args)
     if args.routing_cmd == "provider-policy":
         return _cmd_provider_policy(args)
+    if args.routing_cmd == "public-validation-check":
+        from .live_routing import RoutingUnavailable
+        from .public_validation import preflight
+
+        try:
+            selected = _validation_selection(args, check=True)
+            if selected is None:
+                raise ValueError("public validation requires a bundle, an approved digest and test files")
+            print(json.dumps(preflight(Config(cwd=args.cwd.resolve(), workspace="shared"), selected), sort_keys=True))
+        except (OSError, RoutingUnavailable, ValueError) as exc:
+            print(f"orch routing: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.routing_cmd == "capabilities":
         return _cmd_codex_capabilities(args)
     if args.routing_cmd == "isolation-check":
@@ -1053,6 +1091,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         diagnostics = None
         try:
             selection = _provider_selection(args)
+            validation = _validation_selection(args)
             profiles = parse_spec(args.agent)
             if len(profiles) != 1:
                 raise ValueError("--agent must specify one exact profile")
@@ -1086,7 +1125,11 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     verifier = attestations.verify_shared
                     options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime)
                     if args.codex_execution:
-                        options.update(hardened=True, provider_policy=selection)
+                        if validation:
+                            from .public_validation import preflight
+
+                            preflight(cfg, validation)
+                        options.update(hardened=True, provider_policy=selection, validation=validation)
                 outcome = asyncio.run(verifier(cfg, snapshot, profile, args.estimate_usd, **options))
             else:
                 if args.auth or args.scope:
@@ -1165,6 +1208,7 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
 
     try:
         selection = _provider_selection(args)
+        validation = _validation_selection(args)
         if args.codex_execution and (args.auth != "subscription" or args.attestation):
             raise ValueError("hardened capability inspection requires --auth subscription without --attestation")
         cfg = Config(cwd=args.cwd.resolve(), workspace="shared")
@@ -1187,7 +1231,7 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                     project_check(cfg.cwd)
                     if args.codex_execution:
                         invocation = Invocation.resolve(cfg, capability, args.auth, hardened=True,
-                                                        provider_policy=selection)
+                                                        provider_policy=selection, validation=validation)
                     else:
                         invocation = Invocation(capability, resolve(cfg, capability, args.auth))
                     auth_status = "account_binding_available"
@@ -1213,6 +1257,8 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                 if args.codex_execution:
                     report["codex_execution"] = "hardened"
                     report["provider_policy_sha256"] = invocation.parent.provider_sha256 if invocation else None
+                    if validation:
+                        report["public_validation"] = (invocation.parent.validation.binding() if invocation else None)
                 if context_changes:
                     report["context_changes"] = list(context_changes)
     except (OSError, ValueError, RoutingUnavailable, KeyError, TypeError, RecursionError) as exc:

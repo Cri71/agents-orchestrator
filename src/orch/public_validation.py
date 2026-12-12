@@ -1,0 +1,408 @@
+"""Opt-in public test runtime and scoped observations from the pinned Codex CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import time
+import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+
+from . import isolation, provider_policy, registry
+from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, _executable_identity
+
+RUNTIME = Path("/orch-public-validation")
+SCRATCH = Path("/orch-public-scratch")
+COMMAND = str(RUNTIME / "bin/orch-validate")
+PYTHON = Path("/usr/bin/python3")
+GIT = Path("/usr/bin/git")
+LIMIT = 48 * 1024 * 1024
+MAX_ENTRIES = 8192
+SCRATCH_LIMIT = 128 * 1024 * 1024
+WHEEL_NAME = re.compile(r"([a-zA-Z0-9_]+)-[^/\\]+\.whl")
+MAX_RECORDS = 32
+TIMEOUT = 120
+
+
+@dataclass(frozen=True)
+class Selection:
+    path: Path
+    sha256: str
+    tests: tuple[str, ...]
+
+    def __post_init__(self):
+        if (not provider_policy.SHA256.fullmatch(self.sha256) or not 1 <= len(self.tests) <= 16
+                or len(set(self.tests)) != len(self.tests)
+                or any(not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*test_[a-zA-Z0-9_-]+\.py", name)
+                       for name in self.tests)):
+            raise ValueError("public validation needs an exact SHA-256 and distinct relative test_*.py files")
+
+    def read(self, workspace: Path) -> bytes:
+        try:
+            if (not self.path.is_absolute() or ".." in self.path.parts
+                    or any(self.path.is_relative_to(root)
+                           for root in (workspace, *SANDBOX_TEMP_ROOTS))):
+                raise ValueError
+            with (provider_policy._trusted_directory(self.path.parent) as directory,
+                  registry._state_file(self.path.name, directory) as stream):
+                info = os.fstat(stream.fileno())
+                if info.st_mode & 0o077:
+                    raise ValueError
+                data = stream.read(LIMIT + 1)
+                if _executable_identity(os.fstat(stream.fileno())) != _executable_identity(info):
+                    raise ValueError
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RoutingUnavailable("public_validation_bundle_untrusted") from exc
+        if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != self.sha256:
+            raise RoutingUnavailable("public_validation_bundle_digest_mismatch")
+        return data
+
+    def check_tests(self, workspace):
+        for name in self.tests:
+            path = workspace / name
+            if not path.is_file() or path.resolve() != path:
+                raise RoutingUnavailable("public_validation_test_unavailable")
+
+
+def _system_digest(path: Path) -> str:
+    try:
+        target = path.resolve(strict=True)
+        isolation._system_path(target)
+        with target.open("rb") as stream:
+            digest = hashlib.sha256()
+            while data := stream.read(1024 * 1024):
+                digest.update(data)
+            return digest.hexdigest()
+    except (OSError, isolation.IsolationUnavailable) as exc:
+        raise RoutingUnavailable("public_validation_system_tool_untrusted") from exc
+
+
+def _open(data, python):
+    """Inspect the same bytes that will be extracted into the private mount."""
+    bundle = zipfile.ZipFile(io.BytesIO(data))
+    try:
+        entries = bundle.infolist()
+        if (len(entries) > MAX_ENTRIES or sum(entry.file_size for entry in entries) > LIMIT
+                or len({entry.filename for entry in entries}) != len(entries)):
+            raise ValueError
+        for entry in entries:
+            name = PurePosixPath(entry.filename)
+            if (entry.is_dir() or str(name) != entry.orig_filename or name.is_absolute()
+                    or "\\" in entry.filename or not entry.filename.isprintable()
+                    or ".." in name.parts or entry.flag_bits & 1
+                    or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or (entry.filename != "bundle.json" and (
+                        name.parts[0] != "site" or len(name.parts) < 2 or name.suffix == ".pth"
+                        or "__pycache__" in name.parts
+                        or name.parts[1] in ("sitecustomize.py", "sitecustomize", "usercustomize.py", "usercustomize")))):
+                raise ValueError
+        manifest = json.loads(bundle.read("bundle.json"), object_pairs_hook=registry._object)
+        if (not isinstance(manifest, dict) or manifest.keys() != {"version", "python_sha256", "wheels"} or type(manifest["version"]) is not int
+                or manifest["version"] != 1 or manifest["python_sha256"] != python
+                or not isinstance(manifest["wheels"], dict) or not manifest["wheels"]
+                or any(not WHEEL_NAME.fullmatch(name) or not isinstance(digest, str)
+                       or not provider_policy.SHA256.fullmatch(digest)
+                       for name, digest in manifest["wheels"].items())
+                or not {"site/pytest/__init__.py", "site/pytest_asyncio/plugin.py"}
+                <= {entry.filename for entry in entries}):
+            raise ValueError
+        distributions = {WHEEL_NAME.fullmatch(name)[1].lower().replace("_", "-") for name in manifest["wheels"]}
+        if len(distributions) != len(manifest["wheels"]):
+            raise ValueError
+        return bundle
+    except BaseException:
+        bundle.close()
+        raise
+
+
+@dataclass(frozen=True)
+class Runtime:
+    selection: Selection
+    workspace: Path
+    python: str
+    git: str
+    implementation: str
+    workspace_stamp: tuple[int, int] | None = None
+
+    def matches_workspace(self, workspace):
+        try:
+            info = workspace.stat()
+            return (workspace == self.workspace and workspace.resolve(strict=True) == workspace
+                    and (info.st_dev, info.st_ino) == self.workspace_stamp)
+        except OSError:
+            return False
+
+    @classmethod
+    def inspect(cls, selection, workspace):
+        python, git = _system_digest(PYTHON), _system_digest(GIT)
+        implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        info = workspace.stat()
+        runtime = cls(selection, workspace, python, git, implementation, (info.st_dev, info.st_ino))
+        selection.check_tests(workspace)
+        with runtime.bundle():
+            return runtime
+
+    def binding(self):
+        return {"version": 1, "bundle_sha256": self.selection.sha256, "python_sha256": self.python,
+                "git_sha256": self.git, "source_sha256": self.implementation,
+                "command": COMMAND, "tests": list(self.selection.tests), "timeout": TIMEOUT,
+                "mount": str(RUNTIME), "private_scratch": str(SCRATCH), "scratch_limit_bytes": SCRATCH_LIMIT}
+
+    @contextmanager
+    def bundle(self):
+        try:
+            if (_system_digest(PYTHON) != self.python or _system_digest(GIT) != self.git
+                    or hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != self.implementation):
+                raise RoutingUnavailable("public_validation_runtime_changed")
+            archive = _open(self.selection.read(self.workspace), self.python)
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+            raise RoutingUnavailable("public_validation_bundle_invalid") from exc
+        with archive:
+            yield archive
+
+    @contextmanager
+    def mounts(self, workspace):
+        if not self.matches_workspace(workspace):
+            raise RoutingUnavailable("public_validation_workspace_changed")
+        if any(workspace.is_relative_to(path) or path.is_relative_to(workspace) for path in (RUNTIME, SCRATCH)):
+            raise RoutingUnavailable("public_validation_mount_overlaps_workspace")
+        self.selection.check_tests(workspace)
+        with TemporaryDirectory(prefix="orch-public-runtime-", dir="/tmp") as directory, self.bundle() as archive:
+            mount = Path(directory)
+            try:
+                archive.extractall(mount)
+                bin_dir = mount / "bin"
+                bin_dir.mkdir()
+                (mount / "home").mkdir()
+                for alias in ("python", "python3"):
+                    (bin_dir / alias).symlink_to(PYTHON)
+                (bin_dir / "git").symlink_to(GIT)
+                for name, command in (
+                    ("pytest", 'exec /usr/bin/python3 -B -P -m pytest "$@"'),
+                    ("orch-validate", f"exec {PYTHON} -I -B {RUNTIME}/run.py"),
+                ):
+                    script = bin_dir / name
+                    script.write_text(f"#!/bin/sh\n{command}\n")
+                    script.chmod(0o555)
+                (mount / "run.py").write_text(_runner(workspace, self.selection.tests))
+            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+                raise RoutingUnavailable("public_validation_bundle_unpack_failed") from exc
+            yield ["--ro-bind", str(mount), str(RUNTIME),
+                   "--size", str(SCRATCH_LIMIT), "--perms", "0700", "--tmpfs", str(SCRATCH)]
+
+
+def environment():
+    return {"PATH": f"{RUNTIME}/bin:/usr/bin:/bin", "PYTHONPATH": f"{RUNTIME}/site",
+            "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": f"-o cache_dir={SCRATCH}/pytest-cache",
+            "TMPDIR": str(SCRATCH), "HOME": str(RUNTIME / "home"), "XDG_CACHE_HOME": str(SCRATCH / "cache"),
+            "PYTHONPYCACHEPREFIX": str(SCRATCH / "pycache"), "BASH_ENV": "/dev/null", "ENV": "/dev/null"}
+
+
+def _runner(workspace, tests):
+    # Bootstrap pytest and its explicit plugin before allowing candidate imports.
+    return f"""import os
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+os.environ["TMPDIR"] = {str(SCRATCH)!r}
+os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+os.environ.pop("PYTEST_ADDOPTS", None)
+os.environ.pop("PYTEST_PLUGINS", None)
+if sys.argv[1:] != ["--run-tests"]:
+    # Probe the authorised storage directly so tempfile cannot fall back.
+    with tempfile.TemporaryDirectory(dir={str(SCRATCH)!r}):
+        pass
+    with subprocess.Popen([sys.executable, "-I", "-B", __file__, "--run-tests"],
+                          stdin=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            code = child.wait(timeout={TIMEOUT})
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            code = 124
+        sys.exit(code if code >= 0 else 128 - code)
+
+sys.path.insert(0, {str(RUNTIME / 'site')!r})
+import pytest
+import pytest_asyncio.plugin
+
+workspace = Path({str(workspace)!r})
+tests = {tests!r}
+os.chdir(workspace)
+for name in tests:
+    path = workspace / name
+    if not path.is_file() or path.resolve() != path:
+        sys.exit(125)
+source = workspace / "src"
+candidate_paths = [str(workspace)]
+if source.is_dir() and source.resolve() == source:
+    candidate_paths.insert(0, str(source))
+sys.path.extend(candidate_paths)
+# Tests may launch the candidate CLI from their scratch directory. Give those
+# subprocesses the same explicit import roots after the isolated bootstrap.
+os.environ["PYTHONPATH"] = os.pathsep.join([{str(RUNTIME / 'site')!r}, *candidate_paths])
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.exit(pytest.main(["-c", "/dev/null", "-p", "no:cacheprovider", "-o", "asyncio_mode=auto",
+                      "-o", "asyncio_default_fixture_loop_scope=function", *tests],
+                     plugins=[pytest_asyncio.plugin]))
+"""
+
+
+def instructions(role):
+    action = "after your edits" if role == "worker" else "independently while reviewing the diff"
+    return (f"\n\nPublic validation is enabled. Invoke exactly {COMMAND} {action}. "
+            "Inspect its actual result and report the command and outcome, including unavailable or failed tests. "
+            f"Use {SCRATCH} for temporary files, databases and caches. "
+            "Keep the candidate workspace free of generated artifacts. Public tests supplement independent acceptance.")
+
+
+class CommandEvents:
+    """Bounded attribution for the exact approved command on the root stream."""
+
+    def __init__(self):
+        self.entries = {}
+        self.invalid = False
+
+    def observe(self, kind, item, *, unbound_turn=False):
+        key = item.get("id")
+        previous = self.entries.get(key) if isinstance(key, str) else None
+        if item.get("type") != "command_execution":
+            if previous is not None:
+                self.invalid = True
+            return
+        command = item.get("command")
+        approved = command == COMMAND
+        if not approved and isinstance(command, str) and len(command) <= 128:
+            try:
+                approved = shlex.split(command) == ["/bin/bash", "-lc", COMMAND]
+            except ValueError:
+                pass
+        if previous is None and not approved:
+            return
+        if (not isinstance(key, str) or not re.fullmatch(r"item_[0-9]{1,18}", key)
+                or not approved or unbound_turn or "turn_id" in item
+                or (previous is None and len(self.entries) >= MAX_RECORDS)):
+            self.invalid = True
+            return
+        status = item.get("status")
+        if kind == "item.started" and previous is None and status == "in_progress" and item.get("exit_code") is None:
+            self.entries[key] = time.monotonic(), None
+        elif kind == "item.completed" and previous is not None and previous[1] is None:
+            code = item.get("exit_code")
+            if status == "declined" and (code is None or type(code) is int and code == -1):
+                start, duration, code = False, None, None
+            elif status == "failed" and type(code) is int and code == -1:
+                # Codex uses this sentinel when no process exit was available.
+                start, duration, code = None, None, None
+            elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
+                start, duration = True, int((time.monotonic() - previous[0]) * 1000)
+            else:
+                self.invalid = True
+                return
+            output = item.get("aggregated_output")
+            self.entries[key] = previous[0], {
+                "status": status, "process_started": start, "exit_code": code,
+                "observed_interval_ms": duration,
+                "output_present": bool(output) if isinstance(output, str) else None,
+            }
+        elif (kind != "item.updated" or previous is None or previous[1] is not None
+              or status != "in_progress" or item.get("exit_code") is not None):
+            self.invalid = True
+
+    def record(self, runtime, cwd, *, role, run_id, attempt_id, terminal, valid, task_id=None, workspace_id=None, root_session_id=None):
+        if not valid or self.invalid:
+            state, commands = "unverifiable", []
+        else:
+            interrupted = terminal in ("timeout", "stalled", "cancelled")
+            commands = [dict(item_id=key, **((None if interrupted else result) or {
+                "status": "interrupted" if interrupted else "incomplete",
+                "process_started": None, "exit_code": None, "observed_interval_ms": None,
+                "output_present": None,
+            })) for key, (_, result) in self.entries.items()]
+            state = "observed" if commands else "missing"
+        return {"version": 1, "source": "codex_root_command_events", "runtime": runtime.binding(),
+                "role": role, "run_id": run_id, "task_id": task_id, "attempt_id": attempt_id,
+                "workspace": str(cwd), "workspace_identity": workspace_id, "root_session_id": root_session_id,
+                "state": state, "commands": commands}
+
+
+def preflight(cfg, selection):
+    """Exercise both native permission shapes without login or provider transport."""
+    from dataclasses import replace
+
+    from . import codex_capability, codex_hardened, codex_rules
+    from .codex_account import Account
+
+    capability = codex_capability.inspect(cfg)
+    if (capability.reason != "supported" or not capability.contract
+            or capability.contract.identifier != codex_hardened.RUNTIME or capability.path is None
+            or capability.binary_sha256 != capability.contract.binary_sha256):
+        raise RoutingUnavailable("public_validation_native_runtime_unsupported")
+    runtime = Runtime.inspect(selection, cfg.cwd)
+    parent = codex_hardened.ClosedParent.inspect(capability.path)
+    if parent.executable_identity[1] != capability.binary_sha256:
+        raise RoutingUnavailable("codex_hardened_executable_changed")
+    codex_rules.project_check(cfg.cwd)
+    script = (
+        "import asyncio, os, sqlite3, subprocess, tempfile, shutil; "
+        "from pathlib import Path; import pytest, pytest_asyncio, jsonschema, rich, textual; "
+        "assert shutil.which('python') == '/orch-public-validation/bin/python'; "
+        "assert shutil.which('python3') == '/orch-public-validation/bin/python3'; "
+        "assert not Path(os.environ['ORCH_PREFLIGHT_CANARY']).exists(); "
+        "assert not os.access('/orch-public-validation/run.py', os.W_OK); "
+        "p = Path(tempfile.mkdtemp()); assert p.parent == Path('/orch-public-scratch'); "
+        "sqlite3.connect(p / 'fixture.db').close(); asyncio.run(asyncio.sleep(0)); "
+        "subprocess.run(['git', '--version'], check=True, stdout=subprocess.DEVNULL); "
+        "subprocess.run(['python', '-m', 'pytest', '--version'], check=True, stdout=subprocess.DEVNULL); "
+        "subprocess.run(['pytest', '--version'], check=True, stdout=subprocess.DEVNULL); "
+        "print('public-validation-native-ok')"
+    )
+    measurements = {}
+    for role in ("worker", "reviewer"):
+        with TemporaryDirectory(prefix="orch-public-preflight-", dir="/tmp") as tmp:
+            root, project = Path(tmp) / "runtime", Path(tmp) / "project"
+            root.mkdir(mode=0o700)
+            project.mkdir(mode=0o700)
+            for name in selection.tests:
+                path = project / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.touch()
+            read_only = role == "reviewer"
+            home = root / "codex"
+            home.mkdir()
+            canary = Path(tmp) / "synthetic-login"
+            canary.touch(mode=0o600)
+            account = Account("subscription", "public-validation-preflight", source=canary,
+                              stamp=_executable_identity(canary.lstat()))
+            rules = codex_rules._filesystem(root, account, parent.executable,
+                                            read_only=read_only, validation=True)
+            argv = [str(parent.executable), "sandbox", "-C", str(project), "-P", "orch",
+                    "-c", f"permissions.orch.filesystem={rules}",
+                    "-c", 'shell_environment_policy.inherit="none"',
+                    "-c", codex_rules.hardened_tool_environment(validation=True),
+                    "--", str(PYTHON), "-B", "-c",
+                    script.replace("os.environ['ORCH_PREFLIGHT_CANARY']", repr(str(home / "auth.json")))]
+            started = time.monotonic()
+            try:
+                scoped = replace(parent, validation=Runtime.inspect(selection, project))
+                with scoped.command(argv, project, root, account, read_only=read_only, validation=True) as (cmd, fds):
+                    result = subprocess.run(cmd, env={}, pass_fds=fds, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False)
+                if result.returncode != 0 or result.stdout.strip() != b"public-validation-native-ok":
+                    raise RoutingUnavailable(f"public_validation_native_{role}_failed")
+            except subprocess.TimeoutExpired as exc:
+                raise RoutingUnavailable(f"public_validation_native_{role}_timed_out") from exc
+            measurements[role] = int((time.monotonic() - started) * 1000)
+    return {"status": "passed", "native_setup_and_probe_ms": measurements, "runtime": runtime.binding()}

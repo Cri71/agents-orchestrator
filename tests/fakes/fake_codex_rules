@@ -94,6 +94,7 @@ assert f'{json.dumps(str(binary))}="read"' in filesystem
 assert ":workspace_roots" in filesystem and "/proc" in denies
 model = args[args.index("--model") + 1]
 effort = next(arg.split("=", 1)[1] for arg in args if arg.startswith("model_reasoning_effort="))
+validation = '"/orch-public-validation"="read"' in filesystem
 prompt = args[-1]
 challenge = re.search(r"ORCH_VERIFY_[a-f0-9]{32}", prompt)
 thread = str(uuid.uuid4())
@@ -203,6 +204,19 @@ else:
             diff = subprocess.check_output(["/usr/bin/git", "diff", "--no-ext-diff", "--no-textconv"])
             assert b"value = 2" in diff
             answer = "fixture reviewer inspected the diff"
+        if validation:
+            command = "/orch-public-validation/bin/orch-validate"
+            assert command in prompt
+            if Path("test_public.py").read_text().startswith("# claim only"):
+                answer += "; claim that validation passed"
+            else:
+                env = {"PATH": "/orch-public-validation/bin:/usr/bin:/bin", "TMPDIR": "/orch-public-scratch",
+                       "HOME": "/orch-public-validation/home", "PYTHONDONTWRITEBYTECODE": "1"}
+                event = {"id": "item_42", "type": "command_execution", "command": command}
+                emit("item.started", item={**event, "status": "in_progress"})
+                process = subprocess.run([command], env=env, capture_output=True, text=True, timeout=10)
+                emit("item.completed", item={**event, "status": "completed" if process.returncode == 0 else "failed",
+                                             "exit_code": process.returncode, "aggregated_output": process.stdout})
 if mode in ("unknown-event", "unknown-then-malformed"):
     emit("private-unreviewed-event-name", payload="private-event-content")
 if mode == "unknown-then-malformed":
@@ -258,6 +272,9 @@ permissions = [
     {"access": "read", "path": {"type": "path", "path": str(binary)}},
     {"access": "read", "path": {"type": "special", "value": {"kind": "project_roots", "subpath": ".git"}}},
 ]
+if validation:
+    permissions.extend({"access": access, "path": {"type": "path", "path": path}}
+                       for access, path in (("read", "/orch-public-validation"), ("write", "/orch-public-scratch")))
 if mode == "broad-read":
     permissions.append({"access": "read", "path": {"type": "special", "value": {"kind": "root"}}})
 permissions.extend({"access": "deny", "path": {"type": "path", "path": p}} for p in denies)

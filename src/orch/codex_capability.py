@@ -405,7 +405,7 @@ class VerificationBackend(CodexBackend):
 def _configuration(root: Path, session: str, version: str, profile, *,
                    home: Path | None = None, deny_paths: tuple[Path, ...] = (),
                    sandbox_executable: Path | None = None, checks: dict | None = None,
-                   workspace_read_only: bool = False) -> tuple[dict, str]:
+                   workspace_read_only: bool = False, validation: bool = False) -> tuple[dict, str]:
     home = root / "codex" if home is None else home
     paths = list(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"))
     if len(paths) != 1:
@@ -446,12 +446,19 @@ def _configuration(root: Path, session: str, version: str, profile, *,
                  and all(mapping(entry).get("access") in ("read", "deny") for entry in entries))
     sandbox_ok = read_only
     if deny_paths:
+        from .public_validation import RUNTIME, SCRATCH
+
         writes, denies = [], []
+        scratch_write = runtime_read = False
         reads_limited = True
         for entry in entries if isinstance(entries, list) else ():
             path = mapping(mapping(entry).get("path"))
             access = mapping(entry).get("access")
-            if access == "write":
+            if validation and path == {"type": "path", "path": str(SCRATCH)} and access == "write":
+                scratch_write = True
+            elif validation and path == {"type": "path", "path": str(RUNTIME)} and access == "read":
+                runtime_read = True
+            elif access == "write":
                 writes.append(path)
             elif access == "deny":
                 if path.get("type") == "path":
@@ -465,6 +472,7 @@ def _configuration(root: Path, session: str, version: str, profile, *,
                 reads_limited = False
         sandbox_ok = (permission.get("type") == "managed" and permission.get("network") == "restricted"
                       and filesystem.get("type") == "restricted" and reads_limited
+                      and (not validation or scratch_write and runtime_read)
                       and (not writes if workspace_read_only else
                            writes and all(_workspace_write(path, root) for path in writes))
                       and all(str(path) in denies for path in deny_paths))

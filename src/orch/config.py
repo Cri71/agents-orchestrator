@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .exploration_shadow import Selection as ExplorationSelection
     from .performance_shadow import Selection
     from .provider_policy import Selection as ProviderPolicySelection
+    from .public_validation import Selection as ValidationSelection
     from .topology_advisor import TopologyPolicy
 
 from .modes import DEFAULT_MODE, MODES
@@ -120,6 +121,7 @@ class Config:
     codex_auth: str | None = None
     codex_execution: str | None = None
     provider_policy: ProviderPolicySelection | None = None
+    public_validation: ValidationSelection | None = None
     codex_input_tokens: int = 100_000
     codex_output_tokens: int = 20_000
     registry_path: Path | None = None
@@ -218,6 +220,8 @@ class Config:
         if self.planner is None:
             self.planner = AgentProfile(self.planner_backend, self.model, self.effort)
         self.backends = list(dict.fromkeys(p.backend for p in self.profiles))
+        if self.public_validation is not None and (self.codex_execution != "hardened" or self.workspace != "shared"):
+            raise ValueError("public validation requires hardened execution and --workspace shared")
         if self.provider_policy is not None and self.codex_execution != "hardened":
             raise ValueError("provider policy requires hardened execution")
         if self.codex_execution is not None and (

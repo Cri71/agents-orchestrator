@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from test_codex_rules import A, codex_setup, reviewed_runtime, rules, saved_login  # noqa: F401
+from test_public_validation import public_test_bundle  # noqa: F401
 
 from orch import (
     attestations,
@@ -24,6 +25,7 @@ from orch import (
     evidence_collection,
     provider_policy,
     provider_transport,
+    public_validation,
 )
 from orch.agents import ClaudeBackend, run_agent
 from orch.config import Config
@@ -198,8 +200,10 @@ def test_closed_parent_requires_pinned_code_mode_host(tmp_path, present):
         codex_hardened.ClosedParent.inspect(executable)
 
 
+@pytest.mark.parametrize("validation_mode", ["off", "pass", "fail", "claim"])
 async def test_closed_parent_rules_with_scoped_receipt(
     rules, saved_login, reviewed_runtime, candidate_policy, tmp_path, monkeypatch, capsys,  # noqa: F811
+    validation_mode, request,
 ):
     cfg, snapshot, binary = rules
     workspace = cfg.cwd
@@ -216,6 +220,18 @@ async def test_closed_parent_rules_with_scoped_receipt(
     cfg = replace(cfg, codex_auth="subscription", codex_request_profiles=(A,), profiles=[A], agents=1,
                   codex_execution="hardened", provider_policy=approval)
     ordinary_cfg = replace(cfg, codex_execution=None, provider_policy=None)
+    validation_flags = []
+    if validation_mode != "off":
+        selected = request.getfixturevalue("public_test_bundle")
+        (workspace / "test_public.py").write_text(
+            "# claim only\n" if validation_mode == "claim" else
+            "import subprocess, sys\ndef test_public(tmp_path):\n"
+            "    got = subprocess.check_output([sys.executable, '-c', "
+            "'from candidate import value; print(value)'], cwd=tmp_path, text=True)\n"
+            f"    assert got.strip() == {str(2 if validation_mode == 'pass' else 3)!r}\n")
+        cfg = replace(cfg, public_validation=selected)
+        validation_flags = ["--validation-bundle", str(selected.path),
+                            "--approve-validation-bundle", selected.sha256, "--validation-test", "test_public.py"]
     ordinary_receipt = await attestations.verify_shared(ordinary_cfg, snapshot, A, .01, confirm=True,
                                                         authentication="subscription",
                                                         qualify_runtime=reviewed_runtime.identifier)
@@ -264,8 +280,8 @@ async def test_closed_parent_rules_with_scoped_receipt(
 
     filesystem = codex_rules._filesystem
 
-    def changed_reader(*args, read_only=False):
-        result = filesystem(*args, read_only=read_only)
+    def changed_reader(*args, read_only=False, **kwargs):
+        result = filesystem(*args, read_only=read_only, **kwargs)
         return result + "changed-read-policy" if read_only else result
 
     with monkeypatch.context() as patch:
@@ -285,7 +301,7 @@ async def test_closed_parent_rules_with_scoped_receipt(
     command = [
         "--db", str(execution), "run", "--workspace", "shared", "--topology", "fanout",
         "--router", "rules", "--backend", "codex", "--codex-execution", "hardened", "--codex-auth", "subscription",
-        "--provider-policy", str(path), "--approve-provider-policy", approval.approval,
+        "--provider-policy", str(path), "--approve-provider-policy", approval.approval, *validation_flags,
         "--agent", A.spec, "--planner", A.spec, "--allow-codex-request", A.spec, "--agents", "1",
         "--max-tasks", "1", "--max-attempts", "1", "--max-cost", "1", "--no-tui",
         "--registry", str(trusted_registry), "-C", str(workspace),
@@ -300,30 +316,67 @@ async def test_closed_parent_rules_with_scoped_receipt(
         assert store.run(1)["status"] == "done"
         attempts = store.attempts(1)
         assert [row["role"] for row in attempts] == ["planner", "worker", "reviewer"]
+        for row in attempts:
+            facts = json.loads(row["result_json"])["_execution_facts"]
+            if row["role"] == "planner" or validation_mode == "off":
+                assert "public_validation" not in facts
+                continue
+            report = facts["public_validation"]
+            assert report["role"] == row["role"] and report["attempt_id"] == row["id"]
+            assert report["root_session_id"] == row["session_id"]
+            assert report["runtime"]["bundle_sha256"] == selected.sha256
+            if validation_mode == "claim":
+                assert report["state"] == "missing" and not report["commands"]
+            else:
+                item, = report["commands"]
+                assert report["state"] == "observed" and item["process_started"] is True
+                assert item["exit_code"] == (0 if validation_mode == "pass" else 1)
+                assert item["output_present"] is True
     with closing(Store(evidence, read_only=True)) as store:
         (record, labels), = validated_records(store.conn)
         assert record["provenance"] == "synthetic" and labels == []
-    checker = (b"from pathlib import Path\n"
-               b"assert Path('candidate.py').read_bytes() == b'value = 2\\n'\n"
-               b"print('verified')\n")
+    expected_artifact = b"value = 3\n" if validation_mode == "fail" else b"value = 2\n"
+    checker = ("from pathlib import Path\n"
+               f"assert Path('candidate.py').read_bytes() == {expected_artifact!r}\n"
+               "print('verified')\n").encode()
     artifact = (workspace / "candidate.py").read_bytes()
     with OfflineIsolation.create(checker) as evaluator:
         (evaluator.workspace / "candidate.py").write_bytes(artifact)
         with evaluator.command(("/usr/bin/python3", "-BI", "/fixture.py"), evaluator.workspace,
                                read_only=True) as (argv, fds):
             result = await asyncio.to_thread(subprocess.run, argv, env={}, pass_fds=fds,
-                                             capture_output=True, check=True, timeout=5)
-    assert result.stdout == b"verified\n"
+                                             capture_output=True, timeout=5, check=False)
+    if validation_mode == "fail":
+        assert result.returncode == 1 and b"AssertionError" in result.stderr
+        verdict = "functional_failure"
+    else:
+        assert result.returncode == 0 and result.stdout == b"verified\n"
+        verdict = "functional_pass"
     now = time.time()
     with Archive(archive) as destination:
-        label = evidence_collection.attach(destination, record["id"], "functional_pass", sha256(artifact).hexdigest(),
+        label = evidence_collection.attach(destination, record["id"], verdict, sha256(artifact).hexdigest(),
                                            sha256(checker).hexdigest(), sha256(result.stdout).hexdigest(),
-                                           now, now, integrity_confirmed=True)
+                                           now, now, integrity_confirmed=verdict == "functional_pass")
         assert ingest(destination, record["id"], evidence)["status"] == "imported"
     with closing(Store(evidence, read_only=True)) as store:
         assert list(validated_records(store.conn)) == [(record, [label])]
     assert saved_login.read_text() == "synthetic hardened login"
     assert dials and set(dials) == {"1.1.1.1"}
+
+    if validation_mode != "off":
+        previous = replace(cfg, public_validation=None)
+        not_enabled = codex_rules.Invocation.resolve(previous, capability, "subscription")
+        assert attestations.shared_compatibility(previous, snapshot, A, not_enabled, time.time())["status"] == (
+            "attestation_invocation_changed")
+        alternate = selected.path.with_name("different-reviewed.zip")
+        alternate.write_bytes(selected.path.read_bytes() + b"alternate archive comment")
+        alternate.chmod(0o600)
+        other_cfg = replace(cfg, public_validation=replace(
+            selected, path=alternate, sha256=sha256(alternate.read_bytes()).hexdigest()))
+        other = codex_rules.Invocation.resolve(other_cfg, capability, "subscription")
+        assert attestations.shared_compatibility(other_cfg, snapshot, A, other, time.time())["status"] == (
+            "attestation_invocation_changed")
+        return
 
     document["destinations"][0]["address"] = "1.0.0.1"
     replacement = write_policy(path, document)
@@ -421,7 +474,8 @@ def test_closed_parent_mounts_the_validated_ca_snapshot(tmp_path, monkeypatch):
             pytest.fail("replaced code-mode host was admitted")
 
 
-async def test_cancel_reaps_parent_and_transport(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+async def test_cancel_reaps_parent_and_transport(tmp_path, monkeypatch, public_test_bundle, stop):  # noqa: F811
     bin_dir, resources, workspace, runtime = (
         tmp_path / name for name in ("bin", "codex-resources", "workspace", "runtime"))
     for directory in (bin_dir, resources, workspace, runtime):
@@ -447,6 +501,10 @@ with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
     parent = codex_hardened.ClosedParent.inspect(exe, transport=policy)
     account = codex_account.Account("subscription", "fixture", source=login, stamp=_executable_identity(login.stat()))
     monkeypatch.setattr(provider_transport, "_dial", no_network)
+    (workspace / "test_public.py").touch()
+    validation = public_validation.Runtime.inspect(public_test_bundle, workspace)
+    parent = replace(parent, validation=validation)
+    snapshots = []
 
     class FixtureBackend(ClaudeBackend):
         bounded_cleanup = True
@@ -454,19 +512,28 @@ with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
         def command(self, prompt, profile, read_only=False):
             return [str(exe)]
 
+        @contextmanager
         def launcher(self, command, cwd, *, read_only):
-            return parent.command(command, cwd, runtime, account, read_only=read_only)
+            with parent.command(command, cwd, runtime, account, read_only=read_only, validation=True) as (argv, fds):
+                index = argv.index(str(public_validation.RUNTIME))
+                snapshots.append(Path(argv[index - 1]))
+                assert snapshots[-1].is_dir()
+                yield argv, fds
 
     started = asyncio.Event()
     task = asyncio.create_task(run_agent(
         FixtureBackend(Config()), AgentProfile("claude", "fixture", "high"), "synthetic", workspace,
-        20, 10, on_event=lambda _: started.set(),
+        20 if stop == "cancel" else 2, 10, on_event=lambda _: started.set(),
     ))
     try:
         await asyncio.wait_for(started.wait(), 5)
         assert (runtime / "p.sock").is_socket()
+        if stop == "timeout":
+            assert (await asyncio.wait_for(task, 5)).status == "timeout"
     finally:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
     assert not (runtime / "p.sock").exists()
+    assert snapshots and all(not path.exists() for path in snapshots)
