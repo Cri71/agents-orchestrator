@@ -47,7 +47,7 @@ sqlite3 -readonly "$execution_db" \
    FROM attempts WHERE run_id = 1 ORDER BY id;'
 ```
 
-Only matched start and terminal items for the exact command from the pinned root Codex stream confirm an exit status. The observed interval measures receipt of these events. Raw output is omitted. The report records whether output was present. Missing, interrupted or unverifiable observations do not establish successful execution. An interrupted invocation retains no confirmed command exit. The standard wrapper uses exit 124 on timeout and 125 for an unavailable approved test path. Tool or candidate code can independently return these numbers, so the CLI exit code alone does not authenticate a timeout cause. Public tests and test exits are supplementary evidence. Use a separate independent evaluation for functional and integrity acceptance.
+Only matched start and terminal items for the exact command from the pinned root Codex stream confirm an exit status. The observed interval measures receipt of these events. Raw output is omitted. The report records whether output was present. Missing, interrupted or unverifiable observations do not establish successful execution. An interrupted invocation retains no confirmed command exit. Codex's unavailable-exit sentinel is recorded without an exit status. The standard wrapper uses exit 124 on timeout and 125 for an unavailable approved test path. Tool or candidate code can independently return these numbers, so the CLI exit code alone does not authenticate a timeout cause. Public tests and test exits are supplementary evidence. Use a separate independent evaluation for functional and integrity acceptance.
 
 ## Genuine qualification, when separately authorised
 

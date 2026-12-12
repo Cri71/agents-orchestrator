@@ -301,8 +301,11 @@ class CommandEvents:
             self.entries[key] = time.monotonic(), None
         elif kind == "item.completed" and previous is not None and previous[1] is None:
             code = item.get("exit_code")
-            if status == "declined" and code is None:
-                start, duration = False, None
+            if status == "declined" and (code is None or type(code) is int and code == -1):
+                start, duration, code = False, None, None
+            elif status == "failed" and type(code) is int and code == -1:
+                # Codex uses this sentinel when no process exit was available.
+                start, duration, code = None, None, None
             elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
                 start, duration = True, int((time.monotonic() - previous[0]) * 1000)
             else:

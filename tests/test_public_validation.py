@@ -223,3 +223,17 @@ def test_interrupted_invocation_cannot_confirm_terminal_exit(tmp_path):
     command, = result["commands"]
     assert command["status"] == "interrupted"
     assert command["process_started"] is None and command["exit_code"] is None
+
+
+@pytest.mark.parametrize(("status", "started"), [("declined", False), ("failed", None)])
+def test_native_unavailable_exit_sentinel_is_not_a_process_exit(status, started, tmp_path):
+    events = validation.CommandEvents()
+    events.observe("item.started", item("in_progress"))
+    events.observe("item.completed", item(status, exit_code=-1))
+    runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+    result = events.record(runtime, tmp_path, role="worker", run_id=3, attempt_id=2, terminal="ok", valid=True)
+    command, = result["commands"]
+    assert command["status"] == status
+    assert command["process_started"] is started
+    assert command["exit_code"] is None and command["observed_interval_ms"] is None
