@@ -27,6 +27,8 @@ PYTHON = Path("/usr/bin/python3")
 GIT = Path("/usr/bin/git")
 LIMIT = 48 * 1024 * 1024
 MAX_ENTRIES = 8192
+SCRATCH_LIMIT = 128 * 1024 * 1024
+WHEEL_NAME = re.compile(r"([a-zA-Z0-9_]+)-[^/\\]+\.whl")
 MAX_RECORDS = 32
 TIMEOUT = 120
 
@@ -94,22 +96,27 @@ def _open(data, python):
             raise ValueError
         for entry in entries:
             name = PurePosixPath(entry.filename)
-            if (entry.is_dir() or str(name) != entry.filename or name.is_absolute()
+            if (entry.is_dir() or str(name) != entry.orig_filename or name.is_absolute()
+                    or "\\" in entry.filename or not entry.filename.isprintable()
                     or ".." in name.parts or entry.flag_bits & 1
                     or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
                     or (entry.filename != "bundle.json" and (
                         name.parts[0] != "site" or len(name.parts) < 2 or name.suffix == ".pth"
-                        or "__pycache__" in name.parts))):
+                        or "__pycache__" in name.parts
+                        or name.parts[1] in ("sitecustomize.py", "sitecustomize", "usercustomize.py", "usercustomize")))):
                 raise ValueError
         manifest = json.loads(bundle.read("bundle.json"), object_pairs_hook=registry._object)
         if (not isinstance(manifest, dict) or manifest.keys() != {"version", "python_sha256", "wheels"} or type(manifest["version"]) is not int
                 or manifest["version"] != 1 or manifest["python_sha256"] != python
                 or not isinstance(manifest["wheels"], dict) or not manifest["wheels"]
-                or any(not name.endswith(".whl") or not isinstance(digest, str)
+                or any(not WHEEL_NAME.fullmatch(name) or not isinstance(digest, str)
                        or not provider_policy.SHA256.fullmatch(digest)
                        for name, digest in manifest["wheels"].items())
                 or not {"site/pytest/__init__.py", "site/pytest_asyncio/plugin.py"}
                 <= {entry.filename for entry in entries}):
+            raise ValueError
+        distributions = {WHEEL_NAME.fullmatch(name)[1].lower().replace("_", "-") for name in manifest["wheels"]}
+        if len(distributions) != len(manifest["wheels"]):
             raise ValueError
         return bundle
     except BaseException:
@@ -124,12 +131,22 @@ class Runtime:
     python: str
     git: str
     implementation: str
+    workspace_stamp: tuple[int, int] | None = None
+
+    def matches_workspace(self, workspace):
+        try:
+            info = workspace.stat()
+            return (workspace == self.workspace and workspace.resolve(strict=True) == workspace
+                    and (info.st_dev, info.st_ino) == self.workspace_stamp)
+        except OSError:
+            return False
 
     @classmethod
     def inspect(cls, selection, workspace):
         python, git = _system_digest(PYTHON), _system_digest(GIT)
         implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-        runtime = cls(selection, workspace, python, git, implementation)
+        info = workspace.stat()
+        runtime = cls(selection, workspace, python, git, implementation, (info.st_dev, info.st_ino))
         selection.check_tests(workspace)
         with runtime.bundle():
             return runtime
@@ -138,7 +155,7 @@ class Runtime:
         return {"version": 1, "bundle_sha256": self.selection.sha256, "python_sha256": self.python,
                 "git_sha256": self.git, "source_sha256": self.implementation,
                 "command": COMMAND, "tests": list(self.selection.tests), "timeout": TIMEOUT,
-                "mount": str(RUNTIME), "private_scratch": str(SCRATCH)}
+                "mount": str(RUNTIME), "private_scratch": str(SCRATCH), "scratch_limit_bytes": SCRATCH_LIMIT}
 
     @contextmanager
     def bundle(self):
@@ -154,6 +171,8 @@ class Runtime:
 
     @contextmanager
     def mounts(self, workspace):
+        if not self.matches_workspace(workspace):
+            raise RoutingUnavailable("public_validation_workspace_changed")
         if any(workspace.is_relative_to(path) or path.is_relative_to(workspace) for path in (RUNTIME, SCRATCH)):
             raise RoutingUnavailable("public_validation_mount_overlaps_workspace")
         self.selection.check_tests(workspace)
@@ -177,7 +196,8 @@ class Runtime:
                 (mount / "run.py").write_text(_runner(workspace, self.selection.tests))
             except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
                 raise RoutingUnavailable("public_validation_bundle_unpack_failed") from exc
-            yield ["--ro-bind", str(mount), str(RUNTIME), "--perms", "0700", "--tmpfs", str(SCRATCH)]
+            yield ["--ro-bind", str(mount), str(RUNTIME),
+                   "--size", str(SCRATCH_LIMIT), "--perms", "0700", "--tmpfs", str(SCRATCH)]
 
 
 def environment():
@@ -255,9 +275,12 @@ class CommandEvents:
         self.entries = {}
         self.invalid = False
 
-    def observe(self, kind, item):
+    def observe(self, kind, item, *, unbound_turn=False):
         key = item.get("id")
-        if item.get("type") != "command_execution" or not isinstance(key, str):
+        previous = self.entries.get(key) if isinstance(key, str) else None
+        if item.get("type") != "command_execution":
+            if previous is not None:
+                self.invalid = True
             return
         command = item.get("command")
         approved = command == COMMAND
@@ -266,20 +289,21 @@ class CommandEvents:
                 approved = shlex.split(command) == ["/bin/bash", "-lc", COMMAND]
             except ValueError:
                 pass
-        previous = self.entries.get(key)
         if previous is None and not approved:
             return
-        if not re.fullmatch(r"item_[0-9]{1,18}", key) or not approved or (previous is None and len(self.entries) >= MAX_RECORDS):
+        if (not isinstance(key, str) or not re.fullmatch(r"item_[0-9]{1,18}", key)
+                or not approved or unbound_turn or "turn_id" in item
+                or (previous is None and len(self.entries) >= MAX_RECORDS)):
             self.invalid = True
             return
         status = item.get("status")
-        if kind == "item.started" and previous is None and status == "in_progress":
+        if kind == "item.started" and previous is None and status == "in_progress" and item.get("exit_code") is None:
             self.entries[key] = time.monotonic(), None
         elif kind == "item.completed" and previous is not None and previous[1] is None:
             code = item.get("exit_code")
             if status == "declined" and code is None:
                 start, duration = False, None
-            elif status in ("completed", "failed") and type(code) is int and 0 <= code <= 255:
+            elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
                 start, duration = True, int((time.monotonic() - previous[0]) * 1000)
             else:
                 self.invalid = True
@@ -290,22 +314,24 @@ class CommandEvents:
                 "observed_interval_ms": duration,
                 "output_present": bool(output) if isinstance(output, str) else None,
             }
-        elif kind != "item.updated" or previous is None or previous[1] is not None or status != "in_progress":
+        elif (kind != "item.updated" or previous is None or previous[1] is not None
+              or status != "in_progress" or item.get("exit_code") is not None):
             self.invalid = True
 
-    def record(self, runtime, cwd, *, role, run_id, attempt_id, terminal, valid, task_id=None, workspace_id=None):
+    def record(self, runtime, cwd, *, role, run_id, attempt_id, terminal, valid, task_id=None, workspace_id=None, root_session_id=None):
         if not valid or self.invalid:
             state, commands = "unverifiable", []
         else:
-            commands = [dict(item_id=key, **(result or {
-                "status": "interrupted" if terminal in ("timeout", "stalled", "cancelled") else "incomplete",
+            interrupted = terminal in ("timeout", "stalled", "cancelled")
+            commands = [dict(item_id=key, **((None if interrupted else result) or {
+                "status": "interrupted" if interrupted else "incomplete",
                 "process_started": None, "exit_code": None, "observed_interval_ms": None,
                 "output_present": None,
             })) for key, (_, result) in self.entries.items()]
             state = "observed" if commands else "missing"
         return {"version": 1, "source": "codex_root_command_events", "runtime": runtime.binding(),
                 "role": role, "run_id": run_id, "task_id": task_id, "attempt_id": attempt_id,
-                "workspace": str(cwd), "workspace_identity": workspace_id,
+                "workspace": str(cwd), "workspace_identity": workspace_id, "root_session_id": root_session_id,
                 "state": state, "commands": commands}
 
 
@@ -322,7 +348,7 @@ def preflight(cfg, selection):
             or capability.binary_sha256 != capability.contract.binary_sha256):
         raise RoutingUnavailable("public_validation_native_runtime_unsupported")
     runtime = Runtime.inspect(selection, cfg.cwd)
-    parent = replace(codex_hardened.ClosedParent.inspect(capability.path), validation=runtime)
+    parent = codex_hardened.ClosedParent.inspect(capability.path)
     if parent.executable_identity[1] != capability.binary_sha256:
         raise RoutingUnavailable("codex_hardened_executable_changed")
     codex_rules.project_check(cfg.cwd)
@@ -367,7 +393,8 @@ def preflight(cfg, selection):
                     script.replace("os.environ['ORCH_PREFLIGHT_CANARY']", repr(str(home / "auth.json")))]
             started = time.monotonic()
             try:
-                with parent.command(argv, project, root, account, read_only=read_only, validation=True) as (cmd, fds):
+                scoped = replace(parent, validation=Runtime.inspect(selection, project))
+                with scoped.command(argv, project, root, account, read_only=read_only, validation=True) as (cmd, fds):
                     result = subprocess.run(cmd, env={}, pass_fds=fds, stdin=subprocess.DEVNULL,
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False)
                 if result.returncode != 0 or result.stdout.strip() != b"public-validation-native-ok":

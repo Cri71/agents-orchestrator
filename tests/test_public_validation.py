@@ -14,11 +14,11 @@ from orch import public_validation as validation
 from orch.live_routing import RoutingUnavailable
 
 
-def bundle(python, entries):
+def bundle(python, entries, *, wheels=None):
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as archive:
         archive.writestr("bundle.json", json.dumps({
-            "version": 1, "python_sha256": python, "wheels": {"synthetic-wheel.whl": "a" * 64},
+            "version": 1, "python_sha256": python, "wheels": wheels or {"synthetic-1-py3-none-any.whl": "a" * 64},
         }))
         for name, value in entries.items():
             archive.writestr(name, value)
@@ -86,7 +86,7 @@ def test_runtime_snapshot_cleanup_on_interrupted_launch(tmp_path, public_test_bu
     assert not mounted.exists()
 
 
-@pytest.mark.parametrize("path", ["../escape", "/escape", "site/../escape", "site/project.pth"])
+@pytest.mark.parametrize("path", ["../escape", "/escape", "site/../escape", "site/project.pth", "site/sitecustomize.py"])
 def test_runtime_archive_rejects_traversal_and_implicit_imports(path):
     raw = bundle("a" * 64, {
         "site/pytest/__init__.py": "", "site/pytest_asyncio/plugin.py": "", path: "",
@@ -144,3 +144,82 @@ def test_stream_never_promotes_claims_or_mismatched_commands(scenario, state, tm
         assert command["process_started"] is None
     else:
         assert record["commands"] == []
+
+
+def test_reject_duplicate_distribution_names():
+    raw = bundle("a" * 64, {
+        "site/pytest/__init__.py": "", "site/pytest_asyncio/plugin.py": "",
+    }, wheels={"pytest-8-py3-none-any.whl": "a" * 64, "PyTest-9-py3-none-any.whl": "b" * 64})
+    with pytest.raises(ValueError):
+        validation._open(raw, "a" * 64)
+
+
+def test_runtime_cannot_mount_a_different_workspace(tmp_path, public_test_bundle):
+    reviewed, other = tmp_path / "reviewed", tmp_path / "other"
+    for workspace in (reviewed, other):
+        workspace.mkdir()
+        (workspace / "test_public.py").touch()
+    runtime = validation.Runtime.inspect(public_test_bundle, reviewed)
+    with pytest.raises(RoutingUnavailable, match="workspace_changed"), runtime.mounts(other):
+        pytest.fail("runtime mounted a workspace outside its scope")
+
+
+def test_scratch_mount_has_a_size_bound(tmp_path, public_test_bundle):
+    workspace = tmp_path / "candidate"
+    workspace.mkdir()
+    (workspace / "test_public.py").touch()
+    runtime = validation.Runtime.inspect(public_test_bundle, workspace)
+    with runtime.mounts(workspace) as argv:
+        assert "--size" in argv
+
+
+@pytest.mark.parametrize(("kind", "update"), [
+    ("item.completed", {"status": "failed", "exit_code": 0}),
+    ("item.completed", {"status": "completed", "exit_code": 1}),
+    ("item.completed", {"status": "completed", "exit_code": 0, "turn_id": "unexpected-turn"}),
+    ("item.completed", {"status": "completed", "exit_code": 0, "type": "agent_message"}),
+])
+def test_reject_inconsistent_command_items(kind, update):
+    events = validation.CommandEvents()
+    events.observe("item.started", item("in_progress"))
+    events.observe(kind, item(**update))
+    assert events.invalid
+
+
+async def test_validation_reviewer_avoids_host_diff(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from orch import gitutil
+    from orch.supervisor import Supervisor
+
+    class ReviewWouldDispatch(Exception):
+        pass
+
+    def host_diff(*args):
+        pytest.fail("validation reviewer must inspect candidate paths inside the sandbox")
+
+    def select_reviewer():
+        raise ReviewWouldDispatch
+
+    supervisor = SimpleNamespace(
+        ws=None, tasks={}, topology="solo", base_commit="baseline",
+        cfg=SimpleNamespace(cwd=tmp_path, codex_execution="hardened", public_validation=True), final_checks=[],
+        special=SimpleNamespace(name=None), _reviewer_profile=select_reviewer,
+    )
+    monkeypatch.setattr(gitutil, "diff_text", host_diff)
+    with pytest.raises(ReviewWouldDispatch):
+        await Supervisor._review(supervisor)
+
+
+
+def test_interrupted_invocation_cannot_confirm_terminal_exit(tmp_path):
+    events = validation.CommandEvents()
+    events.observe("item.started", item("in_progress"))
+    events.observe("item.completed", item("completed", exit_code=0))
+    runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
+                                 tmp_path, "c" * 64, "d" * 64, "e" * 64)
+    result = events.record(runtime, tmp_path, role="worker", run_id=3, attempt_id=2,
+                           terminal="timeout", valid=True)
+    command, = result["commands"]
+    assert command["status"] == "interrupted"
+    assert command["process_started"] is None and command["exit_code"] is None

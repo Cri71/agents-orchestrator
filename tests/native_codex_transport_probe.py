@@ -112,6 +112,8 @@ if validation == "enabled":
     import asyncio, shutil, sqlite3, tempfile, time
     scratch = Path(os.environ['TMPDIR'])
     assert scratch == Path('/orch-public-scratch')
+    storage = os.statvfs(scratch)
+    assert 0 < storage.f_blocks * storage.f_frsize <= 128 * 1024 * 1024
     assert shutil.which('python') == '/orch-public-validation/bin/python'
     assert shutil.which('python3') == '/orch-public-validation/bin/python3'
     assert not os.access('/orch-public-validation/bin/orch-validate', os.W_OK)

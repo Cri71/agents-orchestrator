@@ -800,7 +800,8 @@ class Supervisor:
             results = [(t.planned, t.status, t.output or t.last_error or "")
                        for t in self.tasks.values()]
         diff = None
-        if self.topology == "solo" and self.base_commit and not self.ws:
+        hardened = self.cfg.codex_execution == "hardened"
+        if self.topology == "solo" and self.base_commit and not self.ws and not hardened:
             try:
                 diff = gitutil.diff_text(self.cfg.cwd, self.base_commit)
             except RuntimeError as exc:
@@ -820,8 +821,10 @@ class Supervisor:
                         "stat": self.ws.diff_stat()}
             self.ws.install_skills(self.ws.integration)
             cwd = self.ws.cwd_in(self.ws.integration)
-        res = await self._attempt("reviewer", self.special,
-                                  reviewer_prompt(self.goal, results, diff, checks, worktree),
+        prompt = reviewer_prompt(self.goal, results, diff, checks, worktree)
+        if hardened and self.base_commit:
+            prompt += f"\nInspect the candidate diff against commit {self.base_commit} inside your read-only workspace."
+        res = await self._attempt("reviewer", self.special, prompt,
                                   None, cwd=cwd, read_only=bool(self.ws))
         if res.ok:
             answer, scores, rework = split_review(res.text)
@@ -1782,7 +1785,9 @@ class Supervisor:
                 facts["public_validation"] = validation.validation_events.record(
                     validation.validation, attempt_cwd, role=role, run_id=self.run_id, attempt_id=attempt_id,
                     task_id=task.id if task else None, workspace_id=validation_workspace,
-                    terminal=res.status, valid=not validation.bad_stream and (
+                    root_session_id=res.session_id,
+                    terminal=res.status, valid=validation.validation.matches_workspace(attempt_cwd)
+                    and not validation.bad_stream and (
                         request_config is not None or res.status in ("cancelled", "timeout", "stalled")
                         and bool(res.session_id)
                     ))

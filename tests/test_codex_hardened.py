@@ -323,6 +323,7 @@ async def test_closed_parent_rules_with_scoped_receipt(
                 continue
             report = facts["public_validation"]
             assert report["role"] == row["role"] and report["attempt_id"] == row["id"]
+            assert report["root_session_id"] == row["session_id"]
             assert report["runtime"]["bundle_sha256"] == selected.sha256
             if validation_mode == "claim":
                 assert report["state"] == "missing" and not report["commands"]
@@ -366,6 +367,14 @@ async def test_closed_parent_rules_with_scoped_receipt(
         previous = replace(cfg, public_validation=None)
         not_enabled = codex_rules.Invocation.resolve(previous, capability, "subscription")
         assert attestations.shared_compatibility(previous, snapshot, A, not_enabled, time.time())["status"] == (
+            "attestation_invocation_changed")
+        alternate = selected.path.with_name("different-reviewed.zip")
+        alternate.write_bytes(selected.path.read_bytes() + b"alternate archive comment")
+        alternate.chmod(0o600)
+        other_cfg = replace(cfg, public_validation=replace(
+            selected, path=alternate, sha256=sha256(alternate.read_bytes()).hexdigest()))
+        other = codex_rules.Invocation.resolve(other_cfg, capability, "subscription")
+        assert attestations.shared_compatibility(other_cfg, snapshot, A, other, time.time())["status"] == (
             "attestation_invocation_changed")
         return
 

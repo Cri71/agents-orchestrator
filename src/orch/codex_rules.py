@@ -272,7 +272,7 @@ class Backend(CodexBackend):
             if item_type == "error":
                 self._reject("error_item", result, obj)
             if self.validation_events and not self.bad_stream:
-                self.validation_events.observe(kind, item)
+                self.validation_events.observe(kind, item, unbound_turn="turn_id" in obj)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:
