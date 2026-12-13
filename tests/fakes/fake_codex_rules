@@ -212,9 +212,10 @@ else:
             else:
                 env = {"PATH": "/orch-public-validation/bin:/usr/bin:/bin", "TMPDIR": "/orch-public-scratch",
                        "HOME": "/orch-public-validation/home", "PYTHONDONTWRITEBYTECODE": "1"}
-                event = {"id": "item_42", "type": "command_execution", "command": command}
+                shell = "-lc" if role == "worker" else "-c"
+                event = {"id": "item_42", "type": "command_execution", "command": f"/usr/bin/bash {shell} {command}"}
                 emit("item.started", item={**event, "status": "in_progress"})
-                process = subprocess.run([command], env=env, capture_output=True, text=True, timeout=10)
+                process = subprocess.run(["/usr/bin/bash", shell, command], env=env, capture_output=True, text=True, timeout=10)
                 emit("item.completed", item={**event, "status": "completed" if process.returncode == 0 else "failed",
                                              "exit_code": process.returncode, "aggregated_output": process.stdout})
 if mode in ("unknown-event", "unknown-then-malformed"):

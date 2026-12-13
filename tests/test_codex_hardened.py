@@ -325,11 +325,16 @@ async def test_closed_parent_rules_with_scoped_receipt(
             assert report["role"] == row["role"] and report["attempt_id"] == row["id"]
             assert report["root_session_id"] == row["session_id"]
             assert report["runtime"]["bundle_sha256"] == selected.sha256
+            assert report["runtime"]["bash_sha256"] == public_validation._bash_digest()
+            assert report["workspace"] == str(workspace)
+            assert report["workspace_identity"] == list(codex_hardened.workspace_identity(workspace))
             if validation_mode == "claim":
                 assert report["state"] == "missing" and not report["commands"]
+                assert report["diagnostics"] == ["no_relevant_command_event_observed"]
             else:
                 item, = report["commands"]
                 assert report["state"] == "observed" and item["process_started"] is True
+                assert report["diagnostics"] == ["matched_command_pair"]
                 assert item["exit_code"] == (0 if validation_mode == "pass" else 1)
                 assert item["output_present"] is True
     with closing(Store(evidence, read_only=True)) as store:
@@ -364,6 +369,17 @@ async def test_closed_parent_rules_with_scoped_receipt(
     assert dials and set(dials) == {"1.1.1.1"}
 
     if validation_mode != "off":
+        binding = public_validation.Runtime.binding
+        with monkeypatch.context() as patch:
+            def previous_binding(runtime):
+                result = binding(runtime)
+                result.pop("bash_sha256")
+                return result
+
+            patch.setattr(public_validation.Runtime, "binding", previous_binding)
+            assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == (
+                "attestation_invocation_changed")
+
         previous = replace(cfg, public_validation=None)
         not_enabled = codex_rules.Invocation.resolve(previous, capability, "subscription")
         assert attestations.shared_compatibility(previous, snapshot, A, not_enabled, time.time())["status"] == (

@@ -190,6 +190,8 @@ class Backend(CodexBackend):
 
     def _reject(self, category, result, obj):
         self.bad_stream = True
+        if category == "item_thread_mismatch" and self.validation_events:
+            self.validation_events.diagnostics.add("root_attribution_mismatch")
         if self.stream_rejection is None:
             kind = obj.get("type")
             item = mapping(obj.get("item"))
@@ -272,7 +274,8 @@ class Backend(CodexBackend):
             if item_type == "error":
                 self._reject("error_item", result, obj)
             if self.validation_events and not self.bad_stream:
-                self.validation_events.observe(kind, item, unbound_turn="turn_id" in obj)
+                self.validation_events.observe(kind, item, unbound_turn="turn_id" in obj,
+                                               unbound_attempt="attempt_id" in obj)
             if item_type == "agent_message":
                 self._reply(kind, obj, item, result.session_id)
             if isinstance(item_type, str) and item_type in TOOL_STATUSES:
