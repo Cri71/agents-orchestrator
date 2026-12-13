@@ -103,8 +103,9 @@ def run_fixture(workspace, expected_exit):
 
 
 def main(binary, bundle, digest, expected_exit="1"):
-    from orch.codex_capability import CONTRACTS
-    from orch.public_validation import (
+    # The system Python fixture-server path only has the standard library.
+    from orch.codex_capability import CONTRACTS  # noqa: PLC0415
+    from orch.public_validation import (  # noqa: PLC0415
         CommandEvents,
         Runtime,
         Selection,

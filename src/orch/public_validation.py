@@ -33,6 +33,7 @@ MAX_ENTRIES = 8192
 SCRATCH_LIMIT = 128 * 1024 * 1024
 WHEEL_NAME = re.compile(r"([a-zA-Z0-9_]+)-[^/\\]+\.whl")
 MAX_RECORDS = 32
+MAX_COMMAND_DIAGNOSTIC_LENGTH = 512
 TIMEOUT = 120
 
 
@@ -90,7 +91,10 @@ def _system_digest(path: Path) -> str:
 
 
 def _bash_digest():
-    mode = BASH.lstat().st_mode
+    try:
+        mode = BASH.lstat().st_mode
+    except OSError as exc:
+        raise RoutingUnavailable("public_validation_system_tool_untrusted") from exc
     if not stat.S_ISREG(mode) or not mode & 0o111:
         raise RoutingUnavailable("public_validation_system_tool_untrusted")
     return _system_digest(BASH)
@@ -312,7 +316,8 @@ class CommandEvents:
         if not matches_command(command, COMMAND):
             if previous is not None:
                 self._reject("command_identity_mismatch")
-            elif isinstance(command, str) and len(command) <= 512 and COMMAND in command:
+            elif (isinstance(command, str) and len(command) <= MAX_COMMAND_DIAGNOSTIC_LENGTH
+                  and COMMAND in command):
                 # A textual reference is useful for diagnosis only.
                 self.diagnostics.add("unsupported_command_representation")
             return
@@ -333,28 +338,32 @@ class CommandEvents:
         if kind == "item.started" and previous is None and status == "in_progress" and item.get("exit_code") is None:
             self.entries[key] = time.monotonic(), command, None
         elif kind == "item.completed" and previous is not None and previous[2] is None:
-            code = item.get("exit_code")
-            if status == "declined" and (code is None or type(code) is int and code == -1):
-                start, duration, code = False, None, None
-            elif status == "failed" and type(code) is int and code == -1:
-                # Codex uses this sentinel when no process exit was available.
-                start, duration, code = None, None, None
-            elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
-                start, duration = True, int((time.monotonic() - previous[0]) * 1000)
-            else:
-                self._reject("missing_exit_status" if code is None else "invalid_exit_status")
-                return
-            if code is None:
-                self.diagnostics.add("missing_exit_status")
-            output = item.get("aggregated_output")
-            self.entries[key] = previous[0], command, {
-                "status": status, "process_started": start, "exit_code": code,
-                "observed_interval_ms": duration,
-                "output_present": bool(output) if isinstance(output, str) else None,
-            }
+            self._complete(key, previous, item)
         elif (kind != "item.updated" or previous is None or previous[2] is not None
               or status != "in_progress" or item.get("exit_code") is not None):
             self._reject("missing_start" if previous is None and kind != "item.started" else "conflicting_events")
+
+    def _complete(self, key, previous, item):
+        began, command, _ = previous
+        status, code = item.get("status"), item.get("exit_code")
+        if status == "declined" and (code is None or type(code) is int and code == -1):
+            start, duration, code = False, None, None
+        elif status == "failed" and type(code) is int and code == -1:
+            # Codex uses this sentinel when no process exit was available.
+            start, duration, code = None, None, None
+        elif type(code) is int and ((status == "completed" and code == 0) or (status == "failed" and 0 < code <= 255)):
+            start, duration = True, int((time.monotonic() - began) * 1000)
+        else:
+            self._reject("missing_exit_status" if code is None else "invalid_exit_status")
+            return
+        if code is None:
+            self.diagnostics.add("missing_exit_status")
+        output = item.get("aggregated_output")
+        self.entries[key] = began, command, {
+            "status": status, "process_started": start, "exit_code": code,
+            "observed_interval_ms": duration,
+            "output_present": bool(output) if isinstance(output, str) else None,
+        }
 
     def record(self, runtime, cwd, *, role, run_id, attempt_id, terminal, valid, task_id=None, workspace_id=None, root_session_id=None):
         if not valid or self.invalid:

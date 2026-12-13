@@ -6,12 +6,20 @@ import zipfile
 from hashlib import sha256
 from importlib.metadata import distribution
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from orch import cli
 from orch import public_validation as validation
 from orch.live_routing import RoutingUnavailable
+
+
+def test_missing_bash_is_an_untrusted_system_tool(tmp_path, monkeypatch):
+    monkeypatch.setattr(validation, "BASH", tmp_path / "missing-bash")
+    with pytest.raises(RoutingUnavailable) as error:
+        validation._bash_digest()
+    assert str(error.value) == "public_validation_system_tool_untrusted"
 
 
 def bundle(python, entries, *, wheels=None):
@@ -262,7 +270,6 @@ def test_near_match_never_records_success(form, tmp_path):
 
 
 def runtime_binding():
-    from types import SimpleNamespace
     return SimpleNamespace(binding=lambda: {})
 
 

@@ -190,6 +190,8 @@ class Backend(CodexBackend):
 
     def _reject(self, category, result, obj):
         self.bad_stream = True
+        if category == "item_thread_mismatch" and self.validation_events:
+            self.validation_events.diagnostics.add("root_attribution_mismatch")
         if self.stream_rejection is None:
             kind = obj.get("type")
             item = mapping(obj.get("item"))
@@ -264,8 +266,6 @@ class Backend(CodexBackend):
             contract = self.invocation.capability.contract
             if (contract and contract.shared_item_types
                     and any(row.get("thread_id", result.session_id) != result.session_id for row in (obj, item))):
-                if self.validation_events:
-                    self.validation_events.diagnostics.add("root_attribution_mismatch")
                 self._reject("item_thread_mismatch", result, obj)
                 return
             if contract and contract.shared_item_types and item_type not in contract.shared_item_types:
