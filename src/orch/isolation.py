@@ -24,6 +24,11 @@ DEVELOPMENT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
 }
 
+DEFAULT_WORKSPACE_BYTES = 32 * 1024**2
+MAX_WORKSPACE_BYTES = 1024**3
+MAX_WORKSPACE_FILE_BYTES = 128 * 1024**2
+MAX_MANIFEST_ENTRIES = 4096
+_HASH_CHUNK = 1024**2
 
 
 class IsolationUnavailable(RuntimeError):
@@ -144,38 +149,71 @@ def _system_mounts(*, development_tools):
     return mounts + (_development_mounts(mounts) if development_tools else ())
 
 
-def workspace_manifest(workspace: Path) -> dict[str, tuple[int, str | None]]:
-    """Fingerprint a quiesced private workspace, including ignored files and directory modes."""
-    _check_workspace(workspace)
+def _entry_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def _file_digest(fd, name, info):
+    digest = hashlib.sha256()
+    stamp = _entry_stamp(info)
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as file:
+        if _entry_stamp(os.fstat(file.fileno())) != stamp:
+            raise IsolationUnavailable("isolation_manifest_file_changed")
+        remaining = info.st_size
+        while remaining:
+            chunk = file.read(min(remaining, _HASH_CHUNK))
+            if not chunk:
+                raise IsolationUnavailable("isolation_manifest_file_changed")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if file.read(1) or _entry_stamp(os.fstat(file.fileno())) != stamp:
+            raise IsolationUnavailable("isolation_manifest_file_changed")
+        if _entry_stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp:
+            raise IsolationUnavailable("isolation_manifest_file_changed")
+    return digest.hexdigest()
+
+
+def _manifest_entries(workspace):
+    yield ".", None, None, _workspace_root(workspace)
+    for directory, subdirs, names, fd in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
+        relative = Path(directory).relative_to(workspace)
+        for name in (*subdirs, *names):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            _check_workspace_entry(info)
+            yield str(relative / name), fd, name, info
+
+
+def workspace_manifest(workspace: Path, *, max_bytes=DEFAULT_WORKSPACE_BYTES) -> dict[str, tuple[int, str | None]]:
+    """Fingerprint a quiesced private workspace, including Git metadata and ignored files."""
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_WORKSPACE_BYTES:
+        raise IsolationUnavailable("isolation_manifest_capacity_invalid")
     entries = {}
-    remaining = 32 * 1024 * 1024
+    stamps = {}
+    remaining = max_bytes
     try:
-        entries["."] = workspace.lstat().st_mode, None
-        for directory, subdirs, names, fd in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
-            for name in (*subdirs, *names):
-                if len(entries) >= 4096:
-                    raise IsolationUnavailable("isolation_manifest_limit")
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                mode = info.st_mode
-                path = str((Path(directory) / name).relative_to(workspace))
-                digest = None
-                if stat.S_ISLNK(mode):
-                    digest = hashlib.sha256(os.fsencode(os.readlink(name, dir_fd=fd))).hexdigest()
-                elif not stat.S_ISDIR(mode):
-                    if not stat.S_ISREG(mode) or info.st_nlink != 1 or info.st_size > remaining:
-                        raise IsolationUnavailable("isolation_manifest_file_untrusted_or_oversized")
-                    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as file:
-                        opened = os.fstat(file.fileno())
-                        if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
-                            raise IsolationUnavailable("isolation_manifest_file_changed")
-                        content = file.read(info.st_size + 1)
-                        final = os.fstat(file.fileno())
-                        if (len(content) != info.st_size or final.st_ctime_ns != info.st_ctime_ns
-                                or final.st_mtime_ns != info.st_mtime_ns):
-                            raise IsolationUnavailable("isolation_manifest_file_changed")
-                    remaining -= len(content)
-                    digest = hashlib.sha256(content).hexdigest()
-                entries[path] = mode, digest
+        for path, fd, name, info in _manifest_entries(workspace):
+            if len(entries) >= MAX_MANIFEST_ENTRIES:
+                raise IsolationUnavailable("isolation_manifest_limit")
+            mode = info.st_mode
+            digest = None
+            if stat.S_ISLNK(mode):
+                digest = hashlib.sha256(os.fsencode(os.readlink(name, dir_fd=fd))).hexdigest()
+            elif stat.S_ISREG(mode):
+                if info.st_size > MAX_WORKSPACE_FILE_BYTES:
+                    raise IsolationUnavailable("isolation_manifest_file_too_large")
+                if info.st_size > remaining:
+                    raise IsolationUnavailable("isolation_manifest_checkout_too_large")
+                digest = _file_digest(fd, name, info)
+                remaining -= info.st_size
+            entries[path] = mode, digest
+            stamps[path] = _entry_stamp(info)
+        # Detect drift elsewhere in the tree while a large file was being read.
+        for path, _, _, info in _manifest_entries(workspace):
+            if stamps.pop(path, None) != _entry_stamp(info):
+                raise IsolationUnavailable("isolation_manifest_file_changed")
+        if stamps:
+            raise IsolationUnavailable("isolation_manifest_file_changed")
     except OSError as exc:
         raise IsolationUnavailable("isolation_manifest_unreadable") from exc
     return entries
@@ -200,23 +238,29 @@ def _workspace_error(error):
     raise IsolationUnavailable("isolation_workspace_unreadable") from error
 
 
+def _workspace_root(workspace: Path):
+    info = workspace.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise IsolationUnavailable("isolation_workspace_untrusted")
+    _no_submounts((str(workspace),), include_roots=True)
+    return info
+
+
+def _check_workspace_entry(info):
+    if not stat.S_ISDIR(info.st_mode):
+        if info.st_nlink != 1:
+            raise IsolationUnavailable("isolation_workspace_hardlink")
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            raise IsolationUnavailable("isolation_workspace_special_file")
+
+
 def _check_workspace(workspace: Path) -> None:
     """Reject staged aliases before exposing workspace objects to either jail."""
     try:
-        info = workspace.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise IsolationUnavailable("isolation_workspace_untrusted")
-        _no_submounts((str(workspace),), include_roots=True)
+        _workspace_root(workspace)
         for _, directories, files, descriptor in os.fwalk(workspace, follow_symlinks=False, onerror=_workspace_error):
             for name in (*directories, *files):
-                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                mode = entry.st_mode
-                if stat.S_ISDIR(mode):
-                    continue
-                if entry.st_nlink != 1:
-                    raise IsolationUnavailable("isolation_workspace_hardlink")
-                if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
-                    raise IsolationUnavailable("isolation_workspace_special_file")
+                _check_workspace_entry(os.stat(name, dir_fd=descriptor, follow_symlinks=False))
     except OSError as exc:
         raise IsolationUnavailable("isolation_workspace_unreadable") from exc
 

@@ -69,6 +69,17 @@ trusted Claude executable `$CLAUDE` at preparation. Do not authorise it for
 any task or fallback. Use a separate, clean, private Git clone under `/tmp`
 with trusted Git metadata. Quiesce other writers and use one case per request.
 
+The host inventories the full checkout, including Git metadata, ignored
+files, symlink targets as link text, and all modes. Every path tracked at
+the approved base must be present with its Git entry type. The default
+aggregate regular-file budget is 256 MiB. The approved request can select a
+positive integer byte limit up to 1 GiB. The installed isolation policy caps each
+regular file at 128 MiB and the inventory at 4,096 entries, including
+directories and the root. Large files are hashed in chunks of up to
+1 MiB. The sealed scope records the effective aggregate limit and uses
+it for each workspace integrity check. The separate 1 MiB limit on the
+only authorised source artifact still applies.
+
 Freeze these operator files inside the case before approving `request.json`.
 
 * Include the reviewed `registry.json`, private `policy.json`, `bundle.zip` and
@@ -90,13 +101,15 @@ The JSON request is a single object with these required fields.
 | `class`, `goal`, `workspace`, `base` | `defect` or `maintenance`, request text, absolute checkout path and full Git HEAD |
 | `source`, `baseline_sha256`, `baseline_failure` | Root module filename, initial byte digest and Boolean requiring an observed pre-edit exit 1 |
 | `test`, `test_sha256` | Frozen public test filename and byte digest |
+| `checkout_max_bytes` | Optional aggregate checkout limit in bytes. Omit for 268435456 (256 MiB). The maximum is 1073741824 (1 GiB). The exact request digest covers overrides. |
 | `runtime_contract` | Explicit `codex-0.177.4-linux-musl-v1` for a 0.177.4 case. Omission selects the existing `codex-0.174.0-linux-musl-v1` contract. |
 | `revision`, `record_sha256` | Installed archive revision and deployed orch dist-info RECORD digest from trusted release verification |
 | `policy_sha256`, `bundle_sha256`, `observer_sha256` | Canonical provider policy digest and approved bundle and observer byte digests |
 | `resources` | Object mapping `rollback.whl`, `rollback-report.json`, `runner.py`, `inputs` and `expected` to their byte digests |
 
-Use lowercase hex SHA-256 throughout. Keep an independently reviewed digest
-of the exact request bytes in `$APPROVED`. For call-free checks only, omit the
+Unknown request fields are refused. Use lowercase hex SHA-256 throughout.
+Keep an independently reviewed digest of the exact request bytes in
+`$APPROVED`. For call-free checks only, omit the
 final flag. A preflight-only case is consumed and cannot be resumed. The
 authorised invocation repeats the call-free checks before verification.
 

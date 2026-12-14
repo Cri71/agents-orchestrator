@@ -25,6 +25,7 @@ from test_codex_hardened import (  # noqa: F401
 
 from orch import codex_capability, provider_transport, public_validation, registry, routine
 from orch.evidence_archive import verify
+from orch.isolation import IsolationUnavailable
 from orch.store import Store
 
 
@@ -67,6 +68,8 @@ else:
         if FAULT == "replaced":
             Path("other").write_text("value = 2")
             Path("other").replace("candidate.py")
+        if FAULT == "unowned":
+            Path("asset.bin").write_bytes(b"changed")
     else:
         try:
             Path("candidate.py").write_text("forbidden")
@@ -181,11 +184,23 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
 
 @pytest.mark.parametrize(("fault", "fake_operator"), [
     *((fault, "0.174.0") for fault in ("none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop")),
-    ("none", "0.177.4"), ("claim", "0.177.4"),
+    ("none", "0.177.4"), ("claim", "0.177.4"), ("unowned", "0.177.4"),
 ], indirect=["fake_operator"])
 def test_routine_dispatch(case_files, fault, monkeypatch):
     binary, path, approved = case_files
-    version = json.loads(path.read_text()).get("runtime_contract", "").split("-")[1:2]
+    request = json.loads(path.read_text())
+    version = request.get("runtime_contract", "").split("-")[1:2]
+    if version == ["0.177.4"] and fault in ("none", "unowned"):
+        project = Path(request["workspace"])
+        with (project / "asset.bin").open("wb") as stream:
+            stream.truncate(40 * 1024**2)
+        git = ["/usr/bin/git", "-C", str(project)]
+        subprocess.run([*git, "add", "asset.bin"], check=True)
+        subprocess.run([*git, "-c", "user.name=fixture", "-c", "user.email=test@invalid",
+                        "commit", "-qm", "Add tracked asset"], check=True)
+        request.update(base=routine.gitutil.head_commit(project), checkout_max_bytes=64 * 1024**2)
+        path.write_text(json.dumps(request))
+        approved = routine.digest(path.read_bytes())
     prepare_fake(binary, fault, monkeypatch, version[0] if version else "0.174.0")
 
     def approve(root, name, value):
@@ -200,6 +215,12 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
     if fault == "none":
         assert routine.main(args) == 0
         verify(json.loads((root / "review.json").read_bytes()))
+        scope = json.loads((root / "scope.json").read_bytes())
+        verify(scope)
+        assert scope["checkout_max_bytes"] == request.get("checkout_max_bytes", 256 * 1024**2)
+        assert scope["approval"] == approved
+        if version == ["0.177.4"]:
+            assert "asset.bin" in scope["tree"]
     else:
         with pytest.raises(ValueError, match="Supervisor stopped"):
             routine.main(args)
@@ -219,6 +240,49 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
         if fault == "claim":
             record = json.loads(attempts[-1]["result_json"])["_execution_facts"]["public_validation"]
             assert all(command["termination"] == "unknown" for command in record["commands"])
+
+
+@pytest.mark.parametrize(("changes", "error", "message"), [
+    ({"checkout_max_bytes": True}, IsolationUnavailable, "isolation_manifest_capacity_invalid"),
+    ({"checkout_max_bytes": 1024**3 + 1}, IsolationUnavailable, "isolation_manifest_capacity_invalid"),
+    ({"checkout_max_bytes": 1}, IsolationUnavailable, "isolation_manifest_checkout_too_large"),
+    ({"checkout_max_byte": 1024**3}, ValueError, "invalid request fields"),
+])
+def test_capacity_overrides_fail_closed(case_files, changes, error, message):
+    _, path, approved = case_files
+    request = json.loads(path.read_text()) | changes
+    path.write_text(json.dumps(request))
+    with pytest.raises(ValueError, match="request approval mismatch"):
+        routine.Routine(path, approved)
+    with pytest.raises(error, match=message):
+        routine.Routine(path, routine.digest(path.read_bytes()))
+    assert not (path.parent / "run").exists()
+
+
+@pytest.mark.parametrize("replacement", [None, "directory", "symlink"])
+def test_routine_requires_complete_head_tree(case_files, replacement):
+    _, path, _ = case_files
+    request = json.loads(path.read_text())
+    project = Path(request["workspace"])
+    git = ["/usr/bin/git", "-C", str(project)]
+    (project / "extra.txt").write_text("tracked")
+    subprocess.run([*git, "add", "extra.txt"], check=True)
+    subprocess.run([*git, "-c", "user.name=fixture", "-c", "user.email=test@invalid",
+                    "commit", "-qm", "Add tracked file"], check=True)
+    subprocess.run([*git, "update-index", "--skip-worktree", "extra.txt"], check=True)
+    tracked = project / "extra.txt"
+    tracked.unlink()
+    if replacement == "directory":
+        tracked.mkdir()
+    elif replacement == "symlink":
+        tracked.symlink_to(request["source"])
+    assert not routine.gitutil.git(project, "--no-optional-locks", "status", "--porcelain",
+                                  "--ignored", "--untracked-files=all")
+    request["base"] = routine.gitutil.head_commit(project)
+    path.write_text(json.dumps(request))
+    with pytest.raises(ValueError, match="baseline mismatch"):
+        routine.Routine(path, routine.digest(path.read_bytes()))
+    assert not (path.parent / "run").exists()
 
 
 def test_protected_reserve(case_files, monkeypatch):
