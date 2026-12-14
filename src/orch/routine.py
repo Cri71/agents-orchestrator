@@ -1,0 +1,547 @@
+"""Single-request operator boundary for ordinary hardened Rules windows."""
+
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import time
+from base64 import urlsafe_b64encode
+from contextlib import closing, contextmanager, redirect_stdout
+from functools import partial
+from hashlib import sha256
+from importlib.metadata import distribution
+from pathlib import Path
+from tempfile import TemporaryFile
+from zipfile import ZipFile
+
+from . import cli, codex_hardened, evidence_collection, gitutil, provider_policy, public_validation, registry
+from .codex_rules import Backend
+from .config import Config
+from .evidence_archive import Archive, sealed, verify
+from .evidence_db import native_link, validated_records
+from .evidence_ingestion import ingest
+from .isolation import OfflineIsolation, workspace_manifest
+from .planner import parse_plan, split_review
+from .routing_usage import report
+from .store import Store, validate_database
+from .supervisor import Supervisor
+from .validation_snapshot import allowed
+
+PROVENANCE = "observational"
+PROFILE = "codex:gpt-6-luna:high"
+REGISTRY = "5f50e6cc54e9177b78fea909197d99d24510842116702479dd842cea03f4bbf3"
+QUOTE = 0.065
+CAP = 0.195
+ROLES = ("planner", "worker", "reviewer")
+LIMIT = 1024 * 1024
+POLICY_SECONDS = 90 * 60
+MIN_VERIFICATION = 67 * 60
+MIN_DISPATCH = 65 * 60
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def installed_record():
+    package = distribution("orch")
+    files = package.files or []
+    record, = (p for p in files if str(p).endswith(".dist-info/RECORD"))
+    require(package.locate_file("orch/routine.py").resolve() == Path(__file__).resolve()
+            and any(str(p) == "orch/routine.py" for p in files), "wrong installed package")
+    for path in files:
+        if path.hash is not None:
+            data = path.locate().read_bytes()
+            require(path.hash.mode == "sha256" and len(data) == path.size
+                    and urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=") == path.hash.value,
+                    "installed RECORD mismatch")
+    return digest(record.locate().read_bytes())
+
+
+def raw_attempt(row):
+    return digest(json.dumps(dict(row), sort_keys=True, allow_nan=False).encode())
+
+
+def reservation(store, row, role):
+    decision = store.routing_decision(row["routing_decision_id"])
+    admission = decision["selection"]["admission"]
+    require(role == row["role"] and admission["candidate_reservation_usd"] == QUOTE and
+            admission["review_reservation_usd"] == (0 if role == "reviewer" else QUOTE),
+            "missing reservation")
+    return decision
+
+
+def save(path, value):
+    with path.open("x") as stream:
+        json.dump(value, stream, sort_keys=True, indent=2, allow_nan=False)
+        stream.write("\n")
+    return digest(path.read_bytes())
+
+
+def read_json(data):
+    return json.loads(data, object_pairs_hook=registry._object, parse_constant=registry._constant)
+
+
+def artifact(path):
+    identity = public_validation._source(path)
+    require(identity is not None, "invalid source")
+    return identity
+
+
+def approval(root, name, value):
+    path = root / f"{name}.json"
+    approval_path = root / f"approve-{name}.sha256"
+    require(not os.path.lexists(approval_path), "stale operator approval")
+    expected = save(path, value)
+    print(f"Review {path} and approve SHA-256 {expected}", flush=True)
+    deadline = time.monotonic() + 600
+    while not approval_path.exists():
+        require(not (root / "STOP").exists() and time.monotonic() < deadline, "approval stopped")
+        time.sleep(0.25)
+    require(approval_path.is_file() and not approval_path.is_symlink()
+            and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
+            "operator approval mismatch")
+
+
+def owned_plan(text, name):
+    proposal = read_json(text)
+    tasks = proposal["tasks"]
+    require(isinstance(tasks, list) and len(tasks) == 1, "expected exactly one Planner task")
+    task = tasks[0]
+    require(task["files"] == [name] and task.get("depends_on", []) == []
+            and task.get("agent") in (None, "codex"), "invalid Planner ownership")
+    parsed, = parse_plan(text, 1)
+    require(parsed.files == [name] and not parsed.depends_on, "Planner interpretation mismatch")
+    return proposal
+
+
+class RoutineBackend(Backend):
+    def __init__(self, *args, routine, role, **kwargs):
+        super().__init__(*args, role=role, **kwargs)
+        self.routine = routine
+        self.role = role
+        self.actions = []
+        self.active = None
+        self.seen = set()
+
+    @contextmanager
+    def launcher(self, command, cwd, *, read_only):
+        run = self.routine
+        require(self.invocation.parent and cwd == run.project and read_only == self.workspace_read_only
+                and read_only == (self.role != "worker"),
+                "unexpected launch boundary")
+        run.check_workspace()
+        with super().launcher(command, cwd, read_only=read_only) as (argv, fds):
+            run.check_current()
+            if self.role == "planner":
+                yield argv, fds
+                return
+            require(self.validation.binding() == run.runtime, "validation runtime changed")
+            with self.validation_events.observed_launch(
+                    argv, cwd, observer=run.observer, artifact=run.source, log=run.root / f"{self.role}.log",
+                    approved_source=run.delivery or run.initial, fixture_sha256=run.request["test_sha256"],
+                    inspection=run.inspection(self.role), baseline=self.role == "worker" and run.baseline) as traced:
+                yield traced, fds
+
+    def handle(self, obj, state, result):
+        super().handle(obj, state, result)
+        event = obj.get("type")
+        if event not in ("item.started", "item.updated", "item.completed"):
+            return
+        item = obj["item"]
+        kind = item.get("type")
+        if kind in ("agent_message", "reasoning"):
+            return
+        identifier = item.get("id")
+        require(isinstance(identifier, str) and identifier and identifier not in self.seen, "duplicate action")
+        if kind == "command_execution":
+            action = "validate" if public_validation.matches_command(
+                item.get("command"), public_validation.COMMAND) else "inspect"
+        elif kind == "file_change":
+            change, = item["changes"]
+            require(change["kind"] == "update" and change["path"] in (self.routine.name, str(self.routine.source)),
+                    "invalid edit")
+            action = "edit"
+        else:
+            raise ValueError("unexpected tool")
+        sequence = self.routine.sequence(self.role)
+        require(sequence[:len(self.actions) + 1] == self.actions + [action], "unexpected tool sequence")
+        pair = identifier, action
+        if event == "item.started":
+            require(self.active is None and item["status"] == "in_progress", "overlap")
+            self.active = pair
+        elif event == "item.updated":
+            require(self.active == pair, "unexpected update")
+        else:
+            if action == "edit":
+                require(self.active in (None, pair) and item["status"] == "completed", "invalid edit completion")
+            else:
+                require(self.active == pair, "unpaired command")
+            self.active = None
+            self.seen.add(identifier)
+            self.actions.append(action)
+
+
+class RoutineSupervisor(Supervisor):
+    def __init__(self, *args, routine, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.routine = routine
+        self.roles = []
+        self.current_backend = None
+
+    def _codex_backend(self, invocation, root, cwd, *, role, before_launch):
+        self.routine.check_current()
+        require(self._shadow.snapshot.content_hash == REGISTRY, "Registry changed")
+        reservation(self.store, self.store.attempts(self.run_id)[-1], role)
+        self.current_backend = RoutineBackend(self.cfg, invocation, root, cwd, role=role,
+                                              routine=self.routine, before_launch=before_launch)
+        return self.current_backend
+
+    async def _attempt(self, role, slot, prompt, task, **kwargs):
+        run = self.routine
+        require(run.verified and tuple(self.roles + [role]) == ROLES[:len(self.roles) + 1]
+                and slot.profile.spec == PROFILE and self._rules_codex, "unexpected dispatch")
+        run.check_current()
+        self.roles.append(role)
+        if role == "worker":
+            require(task and task.planned.files == [run.name] and not task.planned.depends_on, "wrong task")
+        self.current_backend = None
+        result = await super()._attempt(role, slot, prompt + "\n\n" + run.instructions(role), task, **kwargs)
+        require(result.ok and self.current_backend and self.current_backend.active is None
+                and self.current_backend.actions == run.sequence(role),
+                "incomplete routine attempt")
+        row = self.store.attempts(self.run_id)[-1]
+        run.attempts.append(row["result_json"])
+        if role != "planner":
+            run.logs[f"{role}.log"] = self.current_backend.validation_events.log_sha256
+        run.check_attempt(self.store, row, role, task.id if task else None)
+        run.check_workspace()
+        if role == "planner":
+            await asyncio.to_thread(approval, run.root, "plan", owned_plan(result.text, run.name))
+        elif role == "reviewer":
+            answer, _, rework = split_review(result.text)
+            require(not rework and answer.strip().splitlines()[-1] == "APPROVE", "review declined")
+        run.check_current()
+        return result
+
+
+class Routine:
+    def __init__(self, request, approved):
+        self.case = request.parent
+        require(request == request.resolve(strict=True) and request.name == "request.json"
+                and self.case.stat().st_mode & 0o077 == 0 and Path.home() == self.case / "home",
+                "use a private case with a dedicated home")
+        with provider_policy._trusted_directory(self.case):
+            data = request.read_bytes()
+        require(digest(data) == approved, "request approval mismatch")
+        self.request = read_json(data)
+        self.root = self.case / "run"
+        self.project = Path(self.request["workspace"])
+        self.name = self.request["source"]
+        self.source = self.project / self.name
+        self.baseline = self.request["baseline_failure"]
+        self.observer = self.case / "observer"
+        self.verified = False
+        self.logs = {}
+        self.attempts = []
+        self.delivery = None
+        require(self.project == self.project.resolve(strict=True) and self.project.is_relative_to("/tmp")
+                and not self.case.is_relative_to(self.project) and not self.project.is_relative_to(self.case)
+                and self.project.stat().st_mode & 0o077 == 0, "unsafe workspace")
+        require(allowed(self.name) and type(self.baseline) is bool
+                and self.request["class"] in ("defect", "maintenance")
+                and self.request["goal"].strip() and self.request["goal"] != "-", "ineligible task")
+        self.test = self.request["test"]
+        require(Path(self.test).name == self.test and self.test.startswith("test_") and self.test.endswith(".py")
+                and not (self.project / self.test).is_symlink() and (self.project / self.test).is_file(),
+                "wrong test scope")
+        self.initial = artifact(self.source)
+        self.workspace = codex_hardened.workspace_identity(self.project)
+        self.inventory = workspace_manifest(self.project)
+        require(self.initial[0] == self.request["baseline_sha256"]
+                and self.inventory[self.test][1] == self.request["test_sha256"]
+                and gitutil.head_commit(self.project) == self.request["base"]
+                and not gitutil.git(self.project, "--no-optional-locks", "status", "--porcelain",
+                                    "--ignored", "--untracked-files=all"), "baseline mismatch")
+        self.root.mkdir(mode=0o700)
+        save(self.root / "scope.json", sealed({"approval": approved, "tree": self.inventory,
+                                             "source": self.initial, "workspace": self.workspace}))
+
+    def check_workspace(self):
+        expected = self.inventory.copy()
+        if self.delivery:
+            expected[self.name] = (expected[self.name][0], self.delivery[0])
+        require(codex_hardened.workspace_identity(self.project) == self.workspace
+                and workspace_manifest(self.project) == expected and artifact(self.source) == (self.delivery or self.initial),
+                "workspace or delivery drift")
+
+    def check_current(self):
+        require(not os.path.lexists(self.root / "STOP") and self.expires > time.time(), "dispatch stopped")
+        require(all(digest((self.root / name).read_bytes()) == expected for name, expected in self.logs.items()),
+                "observer evidence changed")
+        require(codex_hardened._identity(self.observer)[1] == self.request["observer_sha256"],
+                "observer changed")
+
+    def sequence(self, role):
+        if role == "planner":
+            return []
+        if role == "worker":
+            return ["inspect"] + (["validate"] if self.baseline else []) + ["edit", "validate"]
+        return ["inspect", "validate"]
+
+    def inspection(self, role):
+        if role == "worker":
+            return f"/usr/bin/git show HEAD:{self.name}"
+        return f"/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- {self.name}"
+
+    def instructions(self, role):
+        if role == "planner":
+            return f"Return exactly one dependency-free task owning only {self.name}. JSON only. No tools."
+        prompt = f"First inspect with exactly {self.inspection(role)}. "
+        validate = f"Run exactly {public_validation.COMMAND}. "
+        if role == "worker":
+            if self.baseline:
+                prompt += validate + "Expect exit 1. "
+            prompt += f"Use apply_patch once to update only {self.name}. "
+        prompt += validate + "Expect exit 0. No other tool calls. Stop on any discrepancy."
+        if role == "reviewer":
+            prompt += " End the answer before SCORES with a line APPROVE only if accepted, otherwise REJECT."
+        return prompt
+
+    def check_attempt(self, store, row, role, task_id):
+        require(row["role"] == role and row["task_id"] == task_id and row["session_id"]
+                and row["status"] == "ok" and row["exit_code"] == 0 and row["retry_reason"] is None,
+                "attempt mismatch")
+        facts = read_json(row["result_json"])["_execution_facts"]
+        request = facts["codex_request"]
+        require(request["status"] == "ok" and request["locally_confirmed"] == request["requested"]
+                and request["requested"] == dict(model=row["model"], effort=row["effort"])
+                and request["api_equivalent_usd"] is not None and request["api_equivalent_usd"] <= QUOTE
+                and facts["process"]["termination"] == "exit", "incomplete execution evidence")
+        reservation(store, row, role)
+        if role == "planner":
+            return
+        record = facts["public_validation"]
+        inspection = record["inspection"]
+        require(inspection["command"] == self.inspection(role) and inspection["exit_code"] == 0
+                and len(inspection["output_sha256"]) == sha256().digest_size * 2, "missing inspection")
+        require(record["diagnostics"] == ["matched_command_pair"] and record["runtime"] == self.runtime
+                and record["role"] == role and record["task_id"] == task_id and record["run_id"] == row["run_id"]
+                and record["attempt_id"] == row["id"] and record["root_session_id"] == row["session_id"]
+                and record["workspace"] == str(self.project) and record["workspace_identity"] == list(self.workspace),
+                "validation evidence mismatch")
+        if role == "worker" and self.delivery is None:
+            self.delivery = artifact(self.source)
+            require(self.delivery[0] != self.initial[0], "empty delivery")
+        expected = [(1, self.initial)] if self.baseline and role == "worker" else []
+        expected.append((0, self.delivery))
+        for command, (code, source) in zip(record["commands"], expected, strict=True):
+            require(command["termination"] == "exit" and command["exit_code"] == code
+                    and (command["artifact_sha256"], command["artifact_identity"]) == source,
+                    "wrong validator outcome or artifact")
+
+    def resource(self, name):
+        path = self.case / name
+        require(path.resolve(strict=True) == path and path.is_file(), "invalid operator resource")
+        data = path.read_bytes()
+        require(data and digest(data) == self.request["resources"][name], f"{name} digest mismatch")
+        return data
+
+    def preflight(self):
+        require(gitutil.orch_commit() and gitutil.orch_commit() == self.request["revision"], "wrong installation")
+        require(installed_record() == self.request["record_sha256"], "unapproved installation")
+        for name in ("rollback.whl", "rollback-report.json", "runner.py", "inputs", "expected"):
+            self.resource(name)
+        with ZipFile(self.case / "rollback.whl") as wheel:
+            old = wheel.read("orch/data/source-revision.txt").decode().strip()
+        rehearsal = read_json(self.resource("rollback-report.json"))
+        require(rehearsal == {"revision": self.request["revision"], "rollback": old, "status": "passed"}
+                and old != self.request["revision"], "missing rollback rehearsal")
+        policy, status = codex_hardened.inspect_policy(
+            provider_policy.Selection(self.case / "policy.json", self.request["policy_sha256"]), self.project)
+        document = read_json(policy.canonical)
+        self.expires = document["expires_at"]
+        require(status == "approved" and self.expires - document["reviewed_at"] == POLICY_SECONDS,
+                "provider policy invalid")
+        self.check_current()
+        require(CAP >= len(ROLES) * QUOTE, "insufficient budget")
+        selection = public_validation.Selection(self.case / "bundle.zip", self.request["bundle_sha256"], (self.test,))
+        self.runtime = public_validation.preflight(Config(cwd=self.project, workspace="shared"), selection)["runtime"]
+        self.common = ["--codex-execution", "hardened", "--registry", str(self.case / "registry.json"),
+                       "-C", str(self.project), "--provider-policy", str(self.case / "policy.json"),
+                       "--approve-provider-policy", policy.sha256, "--validation-bundle", str(selection.path),
+                       "--approve-validation-bundle", selection.sha256, "--validation-test", self.test]
+        self.capabilities("before")
+        preview = self.root / "preflight"
+        preview.mkdir(mode=0o700)
+        require(self.dispatch(preview, "synthetic") == 1, "unexpected preflight result")
+        with closing(Store(preview / "execution.db", read_only=True)) as store:
+            require(store.run(1)["status"] == "failed" and not store.tasks(1) and not store.attempts(1),
+                    "preflight attempted dispatch")
+            decision, = store.conn.execute("SELECT decision_json FROM routing_decisions")
+            candidate, = read_json(decision[0])["candidates"]
+            require(set(candidate["reasons"]) == {"attestation_missing", "capability_unknown",
+                    "candidate_cost_unknown", "review_cost_unknown", "prediction_unavailable"},
+                    "preflight gate failed")
+
+    def routing(self, operation, output, options):
+        with (self.root / output).open("x") as stream, redirect_stdout(stream):
+            rc = cli.main(["routing", operation, *self.common, "--auth", "subscription", "--agent", PROFILE, *options])
+        require(rc == 0, f"{operation} refused")
+        return read_json((self.root / output).read_bytes())
+
+    def capabilities(self, stage):
+        caps = self.routing("capabilities", f"{stage}.json", ["--json"])
+        profile, = caps["profiles"]
+        require(caps["account_binding"] == "account_binding_available" and not caps["configuration_blockers"]
+                and caps["registry_hash"] == REGISTRY and caps["public_validation"] == self.runtime
+                and caps["provider_policy_sha256"] == self.request["policy_sha256"]
+                and caps["runtime_contract"] == codex_hardened.RUNTIME and profile["planning_quote_usd"] == QUOTE
+                and profile["registry_status"] == "codex_requested_profile_listed", "capability mismatch")
+        if stage == "before":
+            require(profile["status"] == "attestation_missing", "receipt store must be fresh")
+        return profile
+
+    def verify(self):
+        self.check_current()
+        self.check_workspace()
+        started = time.time()
+        require(self.expires - started >= MIN_VERIFICATION, "verification margin")
+        receipt = self.routing("verify", "receipt.json", ["--scope", "shared-edit", "--qualify-runtime",
+                               codex_hardened.RUNTIME, "--estimate-usd", str(QUOTE), "--confirm-model-call"])
+        profile = self.capabilities("after")
+        self.expires = min(self.expires, receipt["expires_at"])
+        require(profile["status"] == "attestation_request_verified" and profile["receipt"] == receipt
+                and receipt["verified_at"] >= started and receipt["scope"] == "hardened_shared_edit"
+                and receipt["profile"] == PROFILE and self.expires - time.time() >= MIN_DISPATCH,
+                "fresh receipt required")
+        self.verified = True
+
+    def dispatch(self, root, provenance):
+        with Archive(root / "archive", initialize=provenance):
+            pass
+        Store(root / "evidence.db").close()
+        args = ["--db", str(root / "execution.db"), "run", *self.common, "--router", "rules",
+                "--codex-auth", "subscription", "--workspace", "shared", "--topology", "fanout",
+                "--backend", "codex", "--agent", PROFILE, "--planner", PROFILE, "--allow-codex-request", PROFILE,
+                "--agents", "1", "--max-tasks", "1", "--max-attempts", "1", "--timeout", "240",
+                "--stall-timeout", "150", "--max-cost", str(CAP), "--explore", "0", "--no-tui",
+                "--codex-input-tokens", "100000", "--codex-output-tokens", "20000",
+                "--evidence-db", str(root / "evidence.db"), "--evidence-archive", str(root / "archive"),
+                "--", self.request["goal"]]
+        return cli.main(args, supervisor_factory=partial(RoutineSupervisor, routine=self))
+
+    def evaluate(self):
+        self.check_workspace()
+        data = self.source.read_bytes()
+        require(digest(data) == self.delivery[0], "evaluation artifact mismatch")
+        (self.root / self.name).write_bytes(data)
+        with OfflineIsolation.create(self.resource("runner.py")) as sandbox:
+            (sandbox.workspace / self.name).write_bytes(data)
+            command = ("/usr/bin/python3", "-IB", "-c", "import resource, runpy; "
+                       f"resource.setrlimit(resource.RLIMIT_FSIZE, ({LIMIT + 1}, {LIMIT + 1})); "
+                       "runpy.run_path('/fixture.py', run_name='__main__')")
+            with (sandbox.command(command, sandbox.workspace, read_only=True) as (argv, fds),
+                  TemporaryFile(dir=self.root) as output):
+                result = subprocess.run(argv, env={}, pass_fds=fds, input=self.resource("inputs"),
+                                        stdout=output, stderr=subprocess.DEVNULL, check=False, timeout=30)
+                output.seek(0)
+                actual = output.read(LIMIT + 1)
+        require(result.returncode == 0 and len(actual) <= LIMIT, "independent evaluation incomplete")
+        passed = actual == self.resource("expected")
+        self.check_workspace()
+        proof = save(self.root / "evaluation.json", sealed({"artifact": self.delivery[0],
+                     "resources": self.request["resources"], "output": digest(actual), "passed": passed}))
+        return passed, proof
+
+    def reconcile(self, provenance):
+        self.check_current()
+        evidence = self.root / "evidence.db"
+        with (closing(Store(self.root / "execution.db", read_only=True)) as store,
+              closing(Store(evidence, read_only=True)) as reader):
+            validate_database(store.conn)
+            validate_database(reader.conn)
+            rows = store.attempts(1)
+            require([row["result_json"] for row in rows] == self.attempts, "attempts changed")
+            attempts = [raw_attempt(row) for row in rows]
+            task, = store.tasks(1)
+            require(store.run(1)["status"] == "done" and task["status"] == "done", "incomplete run")
+            for role, row in zip(ROLES, store.attempts(1), strict=True):
+                self.check_attempt(store, row, role, task["id"] if role == "worker" else None)
+                decision = store.routing_decision(row["routing_decision_id"])
+                require(decision["matches_requested_profile"] and decision["reservation"]["state"] == "reconciled",
+                        "unreconciled reservation")
+            (observation, labels), = validated_records(reader.conn)
+            require(not labels and observation["provenance"] == provenance and native_link(store, observation) == 1,
+                    "observation mismatch")
+            usage = report(store, 1)
+            require(all(row["process_started"] and row["usage_status"] == "complete" and row["api_equivalent_usd"]
+                        is not None for row in usage["attempts"]), "missing usage")
+            save(self.root / "usage.json", usage)
+        passed, proof = self.evaluate()
+        verdict = "functional_pass" if passed else "functional_failure"
+        now = time.time()
+        with Archive(self.root / "archive") as archive:
+            label = evidence_collection.attach(archive, observation["id"], verdict, self.delivery[0],
+                                               digest(json.dumps(self.request["resources"], sort_keys=True).encode()),
+                                               proof, now, now, integrity_confirmed=passed)
+            require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
+        with closing(Store(evidence, read_only=True)) as reader:
+            require(list(validated_records(reader.conn)) == [(observation, [label])], "label readback mismatch")
+        files = {p.name: digest(p.read_bytes()) for p in self.root.iterdir() if p.is_file()
+                 and not p.name.endswith((".db", "-shm", "-wal"))}
+        summary = sealed({"verdict": verdict, "attempts": attempts, "files": files, "observation": observation["sha256"],
+                          "label": label["sha256"], "delivery": self.delivery})
+        self.check_current()
+        approval(self.root, "review", summary)
+        self.check_current()
+        verify(read_json((self.root / "review.json").read_bytes()))
+        require(all(digest((self.root / name).read_bytes()) == value for name, value in files.items()),
+                "reviewed evidence changed")
+        with (closing(Store(self.root / "execution.db", read_only=True)) as store,
+              closing(Store(evidence, read_only=True)) as reader):
+            require([raw_attempt(row) for row in store.attempts(1)] == attempts and report(store, 1) == usage
+                    and list(validated_records(reader.conn)) == [(observation, [label])]
+                    and native_link(store, observation) == 1, "reviewed records changed")
+        with Archive(self.root / "archive") as archive:
+            require(archive.read(f"run-{observation['id']}.json") == observation
+                    and archive.read(f"label-{observation['id']}.json") == label,
+                    "reviewed archive changed")
+        self.check_workspace()
+        require(passed, "independent functional failure")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("--approve-request", required=True)
+    parser.add_argument("--confirm-model-call", action="store_true",
+                        help="authorise a verification and at most one launch per Supervisor role")
+    args = parser.parse_args(argv)
+    run = Routine(args.request, args.approve_request)
+    try:
+        run.preflight()
+        if not args.confirm_model_call:
+            print("Preflight passed. Prepare a fresh case before authorised execution.")
+            return 0
+        run.verify()
+        require(run.dispatch(run.root, PROVENANCE) == 0, "Supervisor stopped")
+        run.reconcile(PROVENANCE)
+    except BaseException as exc:
+        save(run.root / "stop.json", sealed({"reason": str(exc), "when": time.time()}))
+        if (run.root / "execution.db").is_file():
+            with closing(Store(run.root / "execution.db", read_only=True)) as store:
+                if store.run(1):
+                    save(run.root / "stopped-usage.json", sealed(report(store, 1)))
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -342,6 +342,7 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
     st = _ParseState()
     started = time.monotonic()
     bounded_cleanup = backend.bounded_cleanup or isolation is not None
+    argv = None
     try:
         command = backend.command(prompt, profile, read_only)
         launcher = (isolation.command(command, cwd, read_only=read_only)
@@ -358,7 +359,12 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
             start_new_session=True,
             **({"pass_fds": descriptors} if descriptors else {}),
         )
-    except (FileNotFoundError, PermissionError) as exc:
+    except OSError as exc:
+        if argv is None and not isinstance(exc, (FileNotFoundError, PermissionError)):
+            raise
+        unavailable = (argv and isinstance(exc, (FileNotFoundError, PermissionError, NotADirectoryError))
+                       and exc.filename == os.fspath(argv[0]) and exc.filename != str(cwd))
+        res.facts.termination = "unavailable" if unavailable else "launch_failed"
         res.facts.process_started = False
         res.facts.process_status = "spawn_failed"
         res.error = f"could not start {backend.name}: {exc}"
@@ -442,6 +448,8 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
         raise
     finally:
         timed_out = res.status in ("timeout", "stalled")
+        intervention = "cancelled" if res.status == "cancelled" else "timeout" if timed_out else None
+        killing_launcher = abort and bounded_cleanup and proc.returncode is None
         if bounded_cleanup:
             res.exit_code = await _close_verified_process(proc, stderr_task, abort=abort or timed_out)
             if res.exit_code is None and not abort and not timed_out:
@@ -452,9 +460,18 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
             try:
                 res.exit_code = await asyncio.wait_for(proc.wait(), 10)
             except asyncio.TimeoutError:
+                killing_launcher = proc.returncode is None
                 proc.kill()
                 res.exit_code = await proc.wait()
             await asyncio.gather(stderr_task, return_exceptions=True)
+        # This is the direct launcher wait status. It says nothing about
+        # commands executed within the CLI or an isolation wrapper.
+        if intervention:
+            res.facts.termination = intervention
+        elif killing_launcher and os.name == "posix" and res.exit_code == -signal.SIGKILL:
+            res.facts.termination = "supervisor_terminated"
+        elif res.exit_code is not None:
+            res.facts.termination = "signal" if res.exit_code < 0 and os.name == "posix" else "exit"
         res.wall_ms = int((time.monotonic() - started) * 1000)
         res.facts.wall_ms = res.wall_ms
         if abort:

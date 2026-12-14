@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import signal
 from collections import defaultdict
 from pathlib import Path
 
@@ -28,6 +29,26 @@ def _json(value):
 
 def _valid_count(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def _launcher_termination(facts, code):
+    process = mapping(facts.get("process"))
+    if facts.get("version") != VERSION or process.get("source") != "monotonic_subprocess_boundary":
+        return "unknown"
+    cause = process.get("termination")
+    status = process.get("status")
+    if process.get("started") is not True:
+        failed = process.get("started") is False and status == "spawn_failed" and code is None
+        return cause if failed and cause in ("launch_failed", "unavailable") else "unknown"
+    if status in ("timeout", "stalled", "cancelled"):
+        expected = "cancelled" if status == "cancelled" else "timeout"
+        return expected if cause == expected else "unknown"
+    if cause == "supervisor_terminated" and status == "failed" and code == -getattr(signal, "SIGKILL", 9):
+        return cause
+    if (type(code) is int and status in ("ok", "failed") and (status != "ok" or code == 0)
+            and ((cause == "exit" and code >= 0) or (cause == "signal" and code < 0))):
+        return cause
+    return "unknown"
 
 
 def _attempt(row, auth=None):
@@ -84,6 +105,7 @@ def _attempt(row, auth=None):
         "output_tokens": counters["output_tokens"],
         "wall_ms": None if started is False else row["wall_ms"], "timing": timing, "api_equivalent_usd": cost,
         "retry_reason": row["retry_reason"], "exit_code": row["exit_code"],
+        "launcher_termination": _launcher_termination(facts, row["exit_code"]),
         "operational_outcome": status, "routing_decision_id": row["routing_decision_id"],
     }
 

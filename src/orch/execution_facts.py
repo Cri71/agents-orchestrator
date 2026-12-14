@@ -106,6 +106,7 @@ class ExecutionFacts:
     _cost_conflict: bool = False
     process_started: bool | None = None
     process_status: str | None = None
+    termination: str = "unknown"
     wall_ms: int | None = None
 
     def observe(self, field: str, value, source: str) -> None:
@@ -294,6 +295,7 @@ class ExecutionFacts:
             },
             "process": {
                 "started": self.process_started, "status": self.process_status,
+                "termination": self.termination,
                 "wall_ms": self.wall_ms, "source": "monotonic_subprocess_boundary",
             },
             "context": {"read_only": read_only, "cli_version_probe": identifier(cli_version),

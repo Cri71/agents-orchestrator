@@ -1,5 +1,7 @@
 # Public validation in hardened Codex Rules
 
+See the [proposed routine Rules procedure](routine-rules.md) for ordinary operating windows and their separate approval limits.
+
 Public validation is opt-in for hardened subscription Rules with an explicit shared candidate workspace, one Worker slot and a mandatory Reviewer. The Planner keeps its existing environment. Ordinary execution and hardened runs with the feature disabled use their existing tool permissions. Hardened Reviewers inspect the candidate diff inside their read-only workspace. This guide uses the installed candidate wheel in a disposable environment.
 
 ## Prepare the runtime offline
@@ -48,6 +50,93 @@ sqlite3 -readonly "$execution_db" \
 ```
 
 Only matched start and terminal items for the exact command from the pinned root Codex stream confirm an exit status. The observed interval measures receipt of these events. Raw output is omitted. The report records whether output was present. Missing, interrupted or unverifiable observations do not establish successful execution. An interrupted invocation retains no confirmed command exit. Codex's unavailable-exit sentinel is recorded without an exit status. The standard wrapper uses exit 124 on timeout and 125 for an unavailable approved test path. Tool or candidate code can independently return these numbers, so the CLI exit code alone does not authenticate a timeout cause. Public tests and test exits are supplementary evidence. Use a separate independent evaluation for functional and integrity acceptance.
+
+### Optional Linux termination evidence
+
+The standalone CLI has no trusted child-wait field in its pinned native stream.
+With only those events, each new command has `termination: unknown`. Absent
+fields on historical attempts also mean unknown. Terminal interruption still
+clears the command exit. Never translate 124, 125, 127 or 137 into a cause.
+
+For an instrumented run, build the host-only observer from reviewed sources
+outside the candidate checkout and approve its digest separately. Keep the
+binary and each new private log outside **all** sandbox mounts. The observer
+is a separate operator tool and is not bundled or automatically run by Orch.
+
+```sh
+cc -O2 -Wall -Wextra -Werror tools/observe-validation.c -o "$private/observer"
+sha256sum "$private/observer"
+```
+
+In the trusted operator wrapper, surround only the existing validation-enabled
+Worker and Reviewer launch, once per backend, while the original launcher
+context is open. Keep the same argument vector, original descriptors, receipt
+checks and role gates. The integration pattern is exercised in
+`tests/test_codex_hardened.py` and uses the following context.
+
+```python
+with backend.validation_events.observed_launch(
+    argv, cwd, observer=binary, artifact=cwd / approved_file, log=fresh_role_log
+) as traced:
+    yield traced, fds
+```
+
+The Linux observer follows the launcher's child tree with ptrace. It checks
+the workspace, read-only runtime, shell, wrapper and isolated Python runner
+at exec. At the exit stop it reads the same parent's kernel task name,
+which the parent sets from its wait, deadline or startup result. A signal to
+the wrapper leaves the test child's cause unknown.
+
+For each validation the isolated parent generates a random 256-bit receipt
+after waiting for the child or diagnosing a startup failure. It seals the
+receipt and invocation ID in a private memory file and emits the receipt
+to the command's output. The observer checks the seals and reads the
+descriptor at the parent's exit stop. A native completion must contain
+exactly one matching receipt at the end of its output. Missing, truncated,
+replayed, duplicated or mismatched receipts leave attribution unknown.
+Candidate output alone supplies no trusted status. Codex 0.174.0 supplies
+the native item ID and output association. The host verifies root session,
+role, attempt, invocation, serial ordering, count and exit agreement as well.
+
+The host log includes sequence, PID, numeric exit, file SHA-256, cause,
+device, inode, ctime in nanoseconds, launch ID, receipt and snapshot fields.
+The final `done` count is mandatory. Retain the private log outside all
+sandbox mounts. Each invocation uses a fresh observer and log.
+
+Use the [routine entry point](routine-rules.md) for artifact-bound validation.
+It requires an exact successful Git inspection before validation and records
+its item ID and output digest. For each validation the isolated parent
+opens one approved regular source at the checkout root, up to 1 MiB. It
+seals a copy and passes that descriptor to the test interpreter. The
+interpreter changes to the frozen fixture directory, restricts filesystem
+access with Landlock, and loads the module directly from sealed bytes.
+The observer's file identity and digest must match the parent receipt and
+the operator's independently captured baseline or delivery. Reviewer
+validation checks the same delivery. A bare instrumentation context as
+shown above provides termination evidence with sampled file identity only.
+
+Routine tests must use one importable Python module and a frozen root
+pytest file. Direct reads of the mutable checkout and imports by new
+interpreters from that checkout are denied. The routine requires Linux
+x86-64 with Landlock ABI 3 or later. A public exit is supplementary.
+Independent offline evaluation determines acceptance.
+
+Read `public_validation.commands[]` from attempt facts. Attributed commands
+carry `termination_source=linux_validator_wait`, `executor_pid`, `artifact_sha256`,
+`termination` and a nullable `signal`. An ordinary `exit` may be nonzero.
+Other supported causes are `signal`, `timeout`, `unavailable` and `launch_failed`.
+The numeric exit belongs to the wrapper, and the cause describes the test
+child or the failure to start it. Missing or inconsistent observations give
+`unknown`. Stop if required evidence is unknown or unverified. Keep the
+operator's raw-log digest with the run because the sealed projection does
+not include these optional fields.
+
+Separately, `process.termination` and the routing usage field
+`launcher_termination` describe the direct subprocess or executor intervention.
+They also distinguish `cancelled` and `supervisor_terminated`. A stall is a
+timeout with process status `stalled`. These fields say nothing about the
+termination of nested commands. Changing validation source changes receipt
+applicability. Requalify before live use.
 
 ## Genuine qualification, when separately authorised
 
