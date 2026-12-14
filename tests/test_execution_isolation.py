@@ -434,6 +434,111 @@ def test_workspace_manifest_rejects_special_files(tmp_path):
         workspace_manifest(workspace)
 
 
+def test_workspace_manifest_streams_large_checkout(tmp_path):
+    import subprocess
+    import tracemalloc
+
+    from orch import isolation
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    asset = workspace / "asset.bin"
+    size = 40 * 1024**2
+    with asset.open("wb") as stream:
+        stream.truncate(size)
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_checkout_too_large"):
+        isolation.workspace_manifest(workspace)
+    expected = subprocess.check_output(["sha256sum", asset], text=True).split()[0]
+    tracemalloc.start()
+    try:
+        manifest = isolation.workspace_manifest(workspace, max_bytes=size)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024**2
+    assert manifest.keys() == {".", asset.name}
+    assert manifest[asset.name][1] == expected
+    (workspace / "extra").write_bytes(b"x")
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_checkout_too_large"):
+        isolation.workspace_manifest(workspace, max_bytes=size)
+
+
+def test_workspace_manifest_independent_file_and_entry_limits(tmp_path, monkeypatch):
+    from orch import isolation
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    with (workspace / "large").open("wb") as stream:
+        stream.truncate(isolation.MAX_WORKSPACE_FILE_BYTES + 1)
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_file_too_large"):
+        isolation.workspace_manifest(workspace, max_bytes=isolation.MAX_WORKSPACE_BYTES)
+    (workspace / "large").unlink()
+    (workspace / "empty").touch()
+    monkeypatch.setattr(isolation, "MAX_MANIFEST_ENTRIES", 1)
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_limit"):
+        isolation.workspace_manifest(workspace, max_bytes=isolation.MAX_WORKSPACE_BYTES)
+
+
+@pytest.mark.parametrize("limit", [True, None, "33554432", 1.0, 0, -1, 1024**3 + 1])
+def test_workspace_manifest_rejects_invalid_limit(tmp_path, limit):
+    from orch.isolation import workspace_manifest
+
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_capacity_invalid"):
+        workspace_manifest(tmp_path, max_bytes=limit)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_workspace_manifest_rejects_file_changed_during_stream(tmp_path, monkeypatch, replace):
+    from orch import isolation
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    target = workspace / "asset"
+    target.write_bytes(b"old data")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new data")
+    sha256 = isolation.hashlib.sha256
+
+    class MutationOnFirstChunk:
+        def __init__(self):
+            self.digest = sha256()
+
+        def update(self, chunk):
+            if replace:
+                replacement.replace(target)
+            else:
+                target.write_bytes(b"new data")
+            self.digest.update(chunk)
+
+        def hexdigest(self):
+            return self.digest.hexdigest()
+
+    monkeypatch.setattr(isolation.hashlib, "sha256", MutationOnFirstChunk)
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_file_changed"):
+        isolation.workspace_manifest(workspace)
+
+
+def test_workspace_manifest_detects_change_to_previously_hashed_file(tmp_path, monkeypatch):
+    from orch import isolation
+
+    workspace = tmp_path / "private"
+    workspace.mkdir(mode=0o700)
+    previous = workspace / "first"
+    previous.write_bytes(b"original")
+    (workspace / "dir").mkdir()
+    (workspace / "dir" / "last").write_bytes(b"unchanged")
+    file_digest = isolation._file_digest
+
+    def change_previous(fd, name, info):
+        if name == "last":
+            previous.write_bytes(b"modified")
+        return file_digest(fd, name, info)
+
+    monkeypatch.setattr(isolation, "_file_digest", change_previous)
+    with pytest.raises(IsolationUnavailable, match="isolation_manifest_file_changed"):
+        isolation.workspace_manifest(workspace)
+
+
 async def test_isolated_subprocess_drains_oversized_stderr(isolate, monkeypatch):
     from orch import agents
 

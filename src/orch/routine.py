@@ -38,6 +38,11 @@ LIMIT = 1024 * 1024
 POLICY_SECONDS = 90 * 60
 MIN_VERIFICATION = 67 * 60
 MIN_DISPATCH = 65 * 60
+DEFAULT_CHECKOUT_MAX_BYTES = 256 * 1024**2
+REQUEST_FIELDS = frozenset(("class", "goal", "workspace", "base", "source", "baseline_sha256", "baseline_failure",
+                            "test", "test_sha256", "revision", "record_sha256", "policy_sha256", "bundle_sha256",
+                            "observer_sha256", "resources"))
+OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes"))
 
 
 def require(ok, reason):
@@ -92,6 +97,20 @@ def artifact(path):
     identity = public_validation._source(path)
     require(identity is not None, "invalid source")
     return identity
+
+
+def complete_checkout(project, base, inventory):
+    names = {os.fsencode(name) for name in inventory}
+    limit = sum(len(name) + 1 for name in names)
+    # A clean Git status also accepts sparse checkouts. Require every HEAD path,
+    # and bound Git's output by the already inventoried paths.
+    with subprocess.Popen(("/usr/bin/git", "ls-tree", "-rz", "--name-only", base), cwd=project,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        data = process.stdout.read(limit + 1)
+        if len(data) > limit:
+            process.kill()
+            return False
+        return process.wait() == 0 and set(data.split(b"\0")[:-1]) <= names
 
 
 def approval(root, name, value):
@@ -242,6 +261,9 @@ class Routine:
             data = request.read_bytes()
         require(digest(data) == approved, "request approval mismatch")
         self.request = read_json(data)
+        require(isinstance(self.request, dict) and REQUEST_FIELDS <= self.request.keys()
+                and self.request.keys() <= REQUEST_FIELDS | OPTIONAL_REQUEST_FIELDS, "invalid request fields")
+        self.checkout_max_bytes = self.request.get("checkout_max_bytes", DEFAULT_CHECKOUT_MAX_BYTES)
         self.root = self.case / "run"
         self.project = Path(self.request["workspace"])
         self.name = self.request["source"]
@@ -264,28 +286,32 @@ class Routine:
                 "wrong test scope")
         self.initial = artifact(self.source)
         self.workspace = codex_hardened.workspace_identity(self.project)
-        self.inventory = workspace_manifest(self.project)
+        self.inventory = workspace_manifest(self.project, max_bytes=self.checkout_max_bytes)
+        base = self.request["base"]
         require(self.initial[0] == self.request["baseline_sha256"]
                 and self.inventory[self.test][1] == self.request["test_sha256"]
-                and gitutil.head_commit(self.project) == self.request["base"]
+                and gitutil.head_commit(self.project) == base
+                and complete_checkout(self.project, base, self.inventory)
                 and not gitutil.git(self.project, "--no-optional-locks", "status", "--porcelain",
                                     "--ignored", "--untracked-files=all"), "baseline mismatch")
         self.root.mkdir(mode=0o700)
-        save(self.root / "scope.json", sealed({"approval": approved, "tree": self.inventory,
-                                             "source": self.initial, "workspace": self.workspace}))
+        self.logs["scope.json"] = save(self.root / "scope.json", sealed({
+            "approval": approved, "checkout_max_bytes": self.checkout_max_bytes, "tree": self.inventory,
+            "source": self.initial, "workspace": self.workspace}))
 
     def check_workspace(self):
         expected = self.inventory.copy()
         if self.delivery:
             expected[self.name] = (expected[self.name][0], self.delivery[0])
         require(codex_hardened.workspace_identity(self.project) == self.workspace
-                and workspace_manifest(self.project) == expected and artifact(self.source) == (self.delivery or self.initial),
+                and workspace_manifest(self.project, max_bytes=self.checkout_max_bytes) == expected
+                and artifact(self.source) == (self.delivery or self.initial),
                 "workspace or delivery drift")
 
     def check_current(self):
         require(not os.path.lexists(self.root / "STOP") and self.expires > time.time(), "dispatch stopped")
         require(all(digest((self.root / name).read_bytes()) == expected for name, expected in self.logs.items()),
-                "observer evidence changed")
+                "routine evidence changed")
         require(codex_hardened._identity(self.observer)[1] == self.request["observer_sha256"],
                 "observer changed")
 
