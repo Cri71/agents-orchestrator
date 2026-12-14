@@ -418,6 +418,7 @@ def test_review_unsupported_store_schema_returns_compatibility_error(tmp_path, c
 @pytest.mark.parametrize(("cause", "code", "expected"), [
     ("signal", 137, "unknown"), ("signal", -9, "signal"), ("exit", 137, "exit"),
     ("timeout", 124, "unknown"), (None, 124, "unknown"), ("exit", -9, "unknown"),
+    ("supervisor_terminated", 3, "unknown"), ("supervisor_terminated", -9, "supervisor_terminated"),
 ])
 def test_usage_termination_needs_consistent_process_evidence(cause, code, expected):
     store, run = _db(":memory:")

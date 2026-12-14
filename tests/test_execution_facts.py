@@ -271,6 +271,24 @@ async def test_supervisor_abort_is_distinct_from_child_signal(cfg):
     assert result.exit_code == -signal.SIGKILL and result.facts.termination == "supervisor_terminated"
 
 
+async def test_supervisor_abort_preserves_completed_launcher_exit(cfg, monkeypatch):
+    class Strict(ScriptedClaude):
+        strict_json = True
+
+    create = asyncio.create_subprocess_exec
+
+    async def exited_process(*args, **kwargs):
+        proc = await create(*args, **kwargs)
+        await proc.wait()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exited_process)
+    result = await run_agent(Strict(cfg), AgentProfile("claude"),
+                             "print('broken'); raise SystemExit(3)", cfg.cwd, 5, 5)
+    assert result.status == "failed"
+    assert result.exit_code == 3 and result.facts.termination == "exit"
+
+
 async def test_exec_format_error_is_not_command_not_found(cfg):
     binary = cfg.cwd / "malformed"
     binary.write_bytes(b"invalid executable")

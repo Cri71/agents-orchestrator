@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import signal
 from collections import defaultdict
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def _launcher_termination(facts, code):
     if status in ("timeout", "stalled", "cancelled"):
         expected = "cancelled" if status == "cancelled" else "timeout"
         return expected if cause == expected else "unknown"
-    if cause == "supervisor_terminated" and status == "failed":
+    if cause == "supervisor_terminated" and status == "failed" and code == -getattr(signal, "SIGKILL", 9):
         return cause
     if (type(code) is int and status in ("ok", "failed") and (status != "ok" or code == 0)
             and ((cause == "exit" and code >= 0) or (cause == "signal" and code < 0))):

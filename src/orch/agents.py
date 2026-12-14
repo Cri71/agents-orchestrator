@@ -448,8 +448,8 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
         raise
     finally:
         timed_out = res.status in ("timeout", "stalled")
-        intervention = ("cancelled" if res.status == "cancelled" else
-                        "timeout" if timed_out else "supervisor_terminated" if abort and bounded_cleanup else None)
+        intervention = "cancelled" if res.status == "cancelled" else "timeout" if timed_out else None
+        killing_launcher = abort and bounded_cleanup and proc.returncode is None
         if bounded_cleanup:
             res.exit_code = await _close_verified_process(proc, stderr_task, abort=abort or timed_out)
             if res.exit_code is None and not abort and not timed_out:
@@ -460,7 +460,7 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
             try:
                 res.exit_code = await asyncio.wait_for(proc.wait(), 10)
             except asyncio.TimeoutError:
-                intervention = intervention or "supervisor_terminated"
+                killing_launcher = proc.returncode is None
                 proc.kill()
                 res.exit_code = await proc.wait()
             await asyncio.gather(stderr_task, return_exceptions=True)
@@ -468,6 +468,8 @@ async def _run_agent(lifetime, backend, profile, prompt, cwd, timeout, stall_tim
         # commands executed within the CLI or an isolation wrapper.
         if intervention:
             res.facts.termination = intervention
+        elif killing_launcher and os.name == "posix" and res.exit_code == -signal.SIGKILL:
+            res.facts.termination = "supervisor_terminated"
         elif res.exit_code is not None:
             res.facts.termination = "signal" if res.exit_code < 0 and os.name == "posix" else "exit"
         res.wall_ms = int((time.monotonic() - started) * 1000)
