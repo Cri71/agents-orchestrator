@@ -8,12 +8,10 @@ The accepted diagnostic and interval repair remain separate qualifications.
 Two completed ordinary windows satisfy the roadmap's repetition requirement.
 Closure also requires the operating, recovery and evidence gates below.
 
-A routine operator wrapper is still required before either window. In
-particular, the reviewed command sequence must bind approved inspection
-and validation executions to their native events and to the accepted
-delivery. The current observer integration rejects attribution on a
-stream with other native commands. The fixture rehearsals establish
-controls for their own fixed tasks.
+The installed `orch.routine` module is the one-shot operator interface. It
+uses the same routing CLI, Supervisor, hardened runtime, approval and evidence
+paths as normal Rules dispatch. Qualification uses disposable fake agents.
+No credentialed window is authorised by this procedure.
 
 ## Prospective windows
 
@@ -23,8 +21,11 @@ controls for their own fixed tasks.
 | B | On a later operating occasion after A review, take the next eligible independent maintenance request. Prefer a different module or small behaviour change. Freeze examples, negative cases and regression checks before admission. | Same four role limits | USD 0.260 |
 
 Use one existing regular source file at the root of a disposable checkout, at
-most 1 MiB, with public tests already runnable in the approved bundle. The
-single-file limit reflects this observer's artifact binding. Exclude secrets,
+most 1 MiB, with a valid importable Python module name such as `candidate.py`.
+Require one frozen regular root `test_*.py` file that imports that module in
+the pytest process. The validation runner loads a sealed snapshot and denies
+mutable project reads. Exclude subprocess-based tests, package imports,
+additional fixtures and checks requiring other checkout files. Exclude secrets,
 production data, deployments, dependencies, live services, access controls,
 launcher or evaluator changes and tasks requiring integration across owners.
 If no eligible request arrives, leave the window pending. Record selection,
@@ -56,6 +57,71 @@ Rehearse the actual installed CLI and Supervisor against disposable Stores,
 including invalid first plan, insufficient budget, unverified termination and
 read-only denial. Obtain procedure sign-off and separate bounded launch
 authority. The old fixture-specific wrappers cannot be used unchanged.
+
+## Installed entry point
+
+After SOP sign-off, prepare a private fresh absolute `$CASE` outside temporary
+roots and the checkout, with a dedicated empty `$CASE/home`, both mode 0700.
+Keep the approved subscription login in a separate private `$LOGIN` directory.
+Use the audited installed interpreter `$PYTHON`, pinned executable `$CODEX` and
+a clean operator shell. The existing Rules CLI also requires an installed
+trusted Claude executable `$CLAUDE` at preparation. Do not authorise it for
+any task or fallback. Use a separate, clean, private Git clone under `/tmp`
+with trusted Git metadata. Quiesce other writers and use one case per request.
+
+Freeze these operator files inside the case before approving `request.json`.
+
+* Include the reviewed `registry.json`, private `policy.json`, `bundle.zip` and
+  executable `observer`. Follow the separate DNS and policy approval below.
+* Include `rollback.whl` and the signed-off rehearsal result
+  `rollback-report.json` containing exactly
+  `{"revision":"<installed revision>","rollback":"<previous revision>","status":"passed"}`.
+  The previous archive wheel must contain its source revision stamp.
+* Include a standalone offline Python `runner.py`, nonempty `inputs` and exact
+  nonempty `expected` stdout. The runner executes under isolated system Python
+  with the approved delivery in its read-only working directory and inputs on
+  stdin. Require exit 0 within 30 seconds and at most 1 MiB of stdout.
+  Keep expected results outside isolation. Review oracle independence manually.
+
+The JSON request is a single object with these required fields.
+
+| Fields | Operator-approved values |
+| --- | --- |
+| `class`, `goal`, `workspace`, `base` | `defect` or `maintenance`, request text, absolute checkout path and full Git HEAD |
+| `source`, `baseline_sha256`, `baseline_failure` | Root module filename, initial byte digest and Boolean requiring an observed pre-edit exit 1 |
+| `test`, `test_sha256` | Frozen public test filename and byte digest |
+| `revision`, `record_sha256` | Installed archive revision and deployed orch dist-info RECORD digest from trusted release verification |
+| `policy_sha256`, `bundle_sha256`, `observer_sha256` | Canonical provider policy digest and approved bundle and observer byte digests |
+| `resources` | Object mapping `rollback.whl`, `rollback-report.json`, `runner.py`, `inputs` and `expected` to their byte digests |
+
+Use lowercase hex SHA-256 throughout. Keep an independently reviewed digest
+of the exact request bytes in `$APPROVED`. For call-free checks only, omit the
+final flag. A preflight-only case is consumed and cannot be resumed. The
+authorised invocation repeats the call-free checks before verification.
+
+```sh
+umask 077
+env -i HOME="$CASE/home" CODEX_HOME="$LOGIN" ORCH_CODEX_BIN="$CODEX" \
+  ORCH_CLAUDE_BIN="$CLAUDE" PATH=/usr/bin:/bin LANG=C.UTF-8 "$PYTHON" -IB -m orch.routine \
+  "$CASE/request.json" --approve-request "$APPROVED" --confirm-model-call
+```
+
+In a separate operator terminal, inspect `run/plan.json` and later
+`run/review.json` with the referenced evidence. Verify the displayed digest
+independently. Within ten minutes of each prompt write only the approved
+hex digest into the corresponding fresh `$CASE/run/approve-plan.sha256`
+or `$CASE/run/approve-review.sha256`. Never pre-create these files.
+Create `$CASE/run/STOP` to refuse further admissions. Interrupt the operator
+process for immediate cancellation of work in progress. Retain the entire
+case including `stop.json` and stopped usage when available.
+
+Only the following native tool sequence is eligible. The Worker inspects with
+`/usr/bin/git show HEAD:<source>`, runs the validator if a failing baseline is
+required, uses a single file update, then runs the validator. The Reviewer
+inspects with `/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- <source>`
+and runs the validator. Use exactly `/orch-public-validation/bin/orch-validate`
+for each validation. Keep inspections serial with nonempty output. Any extra
+tool, overlapping action or missing trusted validation evidence stops progression.
 
 ## Each window
 
