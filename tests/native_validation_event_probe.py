@@ -71,7 +71,7 @@ def run_fixture(workspace, expected_exit, observed=False):
     editing = CASES[0][0] == WORKER
     permission = "write" if editing else "read"
     for mode in (("code_mode",) if observed else ("direct", "code_mode")):
-        home = Path("/fixture") / mode
+        home = Path(workspace).parent / "fixture" / mode
         home.mkdir()
         with ThreadingHTTPServer(("127.0.0.1", 0), Responses) as server:
             server.calls = 0
@@ -83,12 +83,13 @@ def run_fixture(workspace, expected_exit, observed=False):
                     ["/codex/bin/codex", "exec", "--json", "-C", workspace, "-m",
                      "gpt-6-luna" if CASES[0][0] in (WORKER, INSPECT) else "gpt-5.4",
                      "-c", f'openai_base_url="http://127.0.0.1:{server.server_port}/v1"',
+                     "-c", 'model_reasoning_effort="high"', "-c", 'approval_policy="never"',
                      "-c", "analytics.enabled=false", "-c", "features.shell_tool=true",
                      "-c", "features.unified_exec=true", "-c", f"features.code_mode={str(server.code_mode).lower()}",
                      "-c", 'default_permissions="orch"',
                      "-c", 'permissions.orch.filesystem={":minimal"="read",":workspace_roots"="' + permission + '",'
                      '"/orch-public-validation"="read","/orch-public-scratch"="write",'
-                     '"/codex/bin/codex"="read"}',
+                     '"/codex/bin/codex"="read","/proc"="deny"}',
                      "-c", 'shell_environment_policy.set={PATH="/orch-public-validation/bin:/usr/bin:/bin"}',
                      "fixture only"],
                     env={"PATH": "/usr/bin:/bin", "SHELL": "/bin/bash", "HOME": str(home),
@@ -141,7 +142,9 @@ def prepare_project(project, expected_exit, signal_test, routine):
 
 def main(binary, bundle, digest, expected_exit="1", observer=None):
     # The system Python fixture-server path only has the standard library.
-    from orch.codex_capability import CONTRACTS  # noqa: PLC0415
+    from orch.codex_capability import _configuration, inspect
+    from orch.config import Config
+    from orch.profiles import AgentProfile  # noqa: PLC0415
     from orch.public_validation import (  # noqa: PLC0415
         CommandEvents,
         Runtime,
@@ -156,7 +159,9 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
     signal_test = expected_exit == "sig9"
     expected_exit = "137" if signal_test else expected_exit
     binary = Path(binary).resolve(strict=True)
-    assert hashlib.sha256(binary.read_bytes()).hexdigest() == CONTRACTS["0.174.0"].binary_sha256
+    capability = inspect(Config(codex_bin=str(binary)))
+    assert capability.reason == "supported" and capability.contract.code_mode_host_sha256
+    assert capability.binary_sha256 == hashlib.sha256(binary.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="orch-native-events-", dir="/tmp") as directory:
         root = Path(directory)
         project = root / "project"
@@ -170,7 +175,7 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                  "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                  "--ro-bind", str(binary.parents[1]), "/codex", "--bind" if editing else "--ro-bind", str(project), str(project),
-                 "--ro-bind", str(Path(__file__).resolve()), "/probe.py", "--bind", str(fixture), "/fixture",
+                 "--ro-bind", str(Path(__file__).resolve()), "/probe.py", "--bind", str(fixture), str(fixture),
                  *mounts, "--clearenv", "/usr/bin/python3", "-BI", "/probe.py", "--fixture-server", str(project), expected_exit]
             launch = nullcontext(argv)
             if observer:
@@ -210,6 +215,14 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
             record = rec.record(runtime, project, role="worker" if editing else "reviewer",
                                 task_id=1 if editing else None, run_id=1, attempt_id=1, terminal="ok", valid=True,
                                 root_session_id=root, workspace_id=runtime.workspace_stamp)
+            if routine:
+                profile = AgentProfile("codex", "gpt-6-luna", "high")
+                checks = {}
+                local_config, rollout_sha = _configuration(
+                    project, root, capability.version, profile, home=fixture / mode,
+                    deny_paths=(Path("/proc"),), sandbox_executable=Path("/codex/bin/codex"),
+                    workspace_read_only=not editing, validation=True, checks=checks)
+                print(json.dumps({"local_configuration": local_config, "rollout_sha256": rollout_sha}))
             if observer:
                 cause = "signal" if signal_test else "exit"
                 assert all(entry["termination"] == cause for entry in record["commands"]), record

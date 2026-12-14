@@ -1018,6 +1018,7 @@ def reviewed_runtime(rules, monkeypatch):
 @pytest.mark.parametrize(("version", "reason"), [
     ("0.173.0", "codex_verification_version_unsupported"),
     ("0.175.0", "codex_verification_version_unsupported"),
+    ("0.177.4", "codex_runtime_binary_unreviewed"),
     ("0.174.0", "codex_runtime_binary_unreviewed"),
 ])
 def test_runtime_advertisement_does_not_grant_execution(rules, version, reason):

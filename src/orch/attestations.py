@@ -330,7 +330,10 @@ def _publish(directory, fd, seal, latest, binding, snapshot, estimate, started, 
 
 def _shared_name(profile, mode, parent=None):
     prefix = "hardened-shared" if parent else "shared"
-    return f"{prefix}-{_digest([profile.spec, mode])}"
+    scope = [profile.spec, mode]
+    if parent and parent.runtime != codex_hardened.RUNTIME:
+        scope.append(parent.runtime)
+    return f"{prefix}-{_digest(scope)}"
 
 
 def _shared_binding(cfg, profile, invocation, projection, seal, *, method=codex_rules.METHOD, registry_sha256=None):
