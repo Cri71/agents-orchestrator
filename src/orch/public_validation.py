@@ -399,6 +399,7 @@ class CommandEvents:
         self.invalid = False
         self.diagnostics = set()
         self._executor = None
+        self.log_sha256 = None
         self._observed_workspace = None
         self._overlap = False
         self._unexpected = False
@@ -477,6 +478,7 @@ class CommandEvents:
                         data = stream.read(MAX_EXECUTOR_BYTES + 1)
                         if len(data) <= MAX_EXECUTOR_BYTES and data.endswith(b"\n"):
                             self._executor = data.decode("ascii").splitlines()
+                            self.log_sha256 = hashlib.sha256(data).hexdigest()
             except (OSError, UnicodeError):
                 self.diagnostics.add("executor_unavailable")
 
