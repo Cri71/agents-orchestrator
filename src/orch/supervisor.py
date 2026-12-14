@@ -1616,7 +1616,7 @@ class Supervisor:
         # Include all approved alternatives even before the planner starts.
         return list(dict.fromkeys([self.cfg.planner, *self.cfg.profiles]))
 
-    def _codex_backend(self, invocation, root, cwd, *, role, before_launch):
+    def _codex_backend(self, invocation, root, cwd, *, role, attempt_id, before_launch):
         from .codex_rules import Backend
 
         return Backend(self.cfg, invocation, root, cwd, role=role, before_launch=before_launch)
@@ -1696,7 +1696,7 @@ class Supervisor:
 
                 with TemporaryDirectory(prefix="orch-codex-run-", dir="/tmp") as directory:
                     backend = self._codex_backend(
-                        scope, Path(directory), attempt_cwd, role=role,
+                        scope, Path(directory), attempt_cwd, role=role, attempt_id=attempt_id,
                         before_launch=before_live_launch if slot.live_claim_id is not None else None)
                     if backend.validation is not None:
                         from .codex_hardened import workspace_identity

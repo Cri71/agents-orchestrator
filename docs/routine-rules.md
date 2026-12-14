@@ -203,6 +203,17 @@ copies. Rehearse or use only an approved compatible package rollback under
 separate authority. Never restore a database or rewrite a prior label as a
 routine recovery step. Resumption needs a reviewed decision.
 
+After a local post-execution stop, retain the case and hash its raw files
+before reading Stores on coherent copies. Reconcile recorded model starts,
+termination and usage independently of functional evaluation. A known model
+outcome is reportable even when the routine cannot finish its evidence checks.
+If the artifact and its trusted validation evidence still match the frozen
+request, the operator can run the original oracle against the exact delivery
+under read-only offline isolation. Keep the proof and any linked acceptance
+label in a separate copy of the observation's archive with its original
+source identity. Leave the stopped case, production Stores and calibration
+untouched. This supplemental result does not complete the stopped window.
+
 Record each selected request including a pre-dispatch stop. Separate admission
 or configuration refusal, launch failure, timeout, cancellation, signal,
 ordinary nonzero exit, functional failure, Reviewer rejection, integrity
