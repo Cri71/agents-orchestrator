@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import stat
 import subprocess
 import time
 from base64 import urlsafe_b64encode
@@ -100,17 +101,27 @@ def artifact(path):
 
 
 def complete_checkout(project, base, inventory):
-    names = {os.fsencode(name) for name in inventory}
-    limit = sum(len(name) + 1 for name in names)
-    # A clean Git status also accepts sparse checkouts. Require every HEAD path,
-    # and bound Git's output by the already inventoried paths.
-    with subprocess.Popen(("/usr/bin/git", "ls-tree", "-rz", "--name-only", base), cwd=project,
+    types = {os.fsencode(name): stat.S_IFMT(mode) for name, (mode, _) in inventory.items()}
+    git_types = {b"100644": stat.S_IFREG, b"100755": stat.S_IFREG,
+                 b"120000": stat.S_IFLNK, b"160000": stat.S_IFDIR}
+    # Git status can omit sparse or skip-worktree paths. Compare Git's tree
+    # with the inventory, allowing up to 80 bytes of ls-tree metadata per path
+    # (mode, type, SHA-256 object ID, separators and NUL).
+    limit = sum(len(name) + 80 for name in types)
+    with subprocess.Popen(("/usr/bin/git", "ls-tree", "-rz", base), cwd=project,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         data = process.stdout.read(limit + 1)
         if len(data) > limit:
             process.kill()
             return False
-        return process.wait() == 0 and set(data.split(b"\0")[:-1]) <= names
+        if process.wait() != 0:
+            return False
+    for entry in data.split(b"\0")[:-1]:
+        metadata, _, name = entry.partition(b"\t")
+        mode = metadata.split(b" ", 1)[0]
+        if types.get(name) != git_types.get(mode, 0):
+            return False
+    return True
 
 
 def approval(root, name, value):

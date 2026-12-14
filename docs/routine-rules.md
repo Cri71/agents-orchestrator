@@ -71,9 +71,9 @@ with trusted Git metadata. Quiesce other writers and use one case per request.
 
 The host inventories the full checkout, including Git metadata, ignored
 files, symlink targets as link text, and all modes. Every path tracked at
-the approved base must be present. The default aggregate regular-file
-budget is 256 MiB. The approved request can select a positive integer
-byte limit up to 1 GiB. The installed isolation policy also caps each
+the approved base must be present with its Git entry type. The default
+aggregate regular-file budget is 256 MiB. The approved request can select a
+positive integer byte limit up to 1 GiB. The installed isolation policy caps each
 regular file at 128 MiB and the inventory at 4,096 entries, including
 directories and the root. Large files are hashed in chunks of up to
 1 MiB. The sealed scope records the effective aggregate limit and uses

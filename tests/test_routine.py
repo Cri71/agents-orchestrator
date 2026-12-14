@@ -259,7 +259,8 @@ def test_capacity_overrides_fail_closed(case_files, changes, error, message):
     assert not (path.parent / "run").exists()
 
 
-def test_routine_requires_complete_head_tree(case_files):
+@pytest.mark.parametrize("replacement", [None, "directory", "symlink"])
+def test_routine_requires_complete_head_tree(case_files, replacement):
     _, path, _ = case_files
     request = json.loads(path.read_text())
     project = Path(request["workspace"])
@@ -269,7 +270,12 @@ def test_routine_requires_complete_head_tree(case_files):
     subprocess.run([*git, "-c", "user.name=fixture", "-c", "user.email=test@invalid",
                     "commit", "-qm", "Add tracked file"], check=True)
     subprocess.run([*git, "update-index", "--skip-worktree", "extra.txt"], check=True)
-    (project / "extra.txt").unlink()
+    tracked = project / "extra.txt"
+    tracked.unlink()
+    if replacement == "directory":
+        tracked.mkdir()
+    elif replacement == "symlink":
+        tracked.symlink_to(request["source"])
     assert not routine.gitutil.git(project, "--no-optional-locks", "status", "--porcelain",
                                   "--ignored", "--untracked-files=all")
     request["base"] = routine.gitutil.head_commit(project)
