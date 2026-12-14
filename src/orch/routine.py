@@ -133,7 +133,8 @@ class RoutineBackend(Backend):
     @contextmanager
     def launcher(self, command, cwd, *, read_only):
         run = self.routine
-        require(self.invocation.parent and cwd == run.project and read_only == self.workspace_read_only
+        require(self.invocation.parent and self.invocation.parent.runtime == run.runtime_contract
+                and cwd == run.project and read_only == self.workspace_read_only
                 and read_only == (self.role != "worker"),
                 "unexpected launch boundary")
         run.check_workspace()
@@ -363,8 +364,10 @@ class Routine:
         rehearsal = read_json(self.resource("rollback-report.json"))
         require(rehearsal == {"revision": self.request["revision"], "rollback": old, "status": "passed"}
                 and old != self.request["revision"], "missing rollback rehearsal")
+        self.runtime_contract = self.request.get("runtime_contract", codex_hardened.RUNTIME)
         policy, status = codex_hardened.inspect_policy(
-            provider_policy.Selection(self.case / "policy.json", self.request["policy_sha256"]), self.project)
+            provider_policy.Selection(self.case / "policy.json", self.request["policy_sha256"]), self.project,
+            runtime=self.runtime_contract)
         document = read_json(policy.canonical)
         self.expires = document["expires_at"]
         require(status == "approved" and self.expires - document["reviewed_at"] == POLICY_SECONDS,
@@ -402,7 +405,7 @@ class Routine:
         require(caps["account_binding"] == "account_binding_available" and not caps["configuration_blockers"]
                 and caps["registry_hash"] == REGISTRY and caps["public_validation"] == self.runtime
                 and caps["provider_policy_sha256"] == self.request["policy_sha256"]
-                and caps["runtime_contract"] == codex_hardened.RUNTIME and profile["planning_quote_usd"] == QUOTE
+                and caps["runtime_contract"] == self.runtime_contract and profile["planning_quote_usd"] == QUOTE
                 and profile["registry_status"] == "codex_requested_profile_listed", "capability mismatch")
         if stage == "before":
             require(profile["status"] == "attestation_missing", "receipt store must be fresh")
@@ -414,12 +417,13 @@ class Routine:
         started = time.time()
         require(self.expires - started >= MIN_VERIFICATION, "verification margin")
         receipt = self.routing("verify", "receipt.json", ["--scope", "shared-edit", "--qualify-runtime",
-                               codex_hardened.RUNTIME, "--estimate-usd", str(QUOTE), "--confirm-model-call"])
+                               self.runtime_contract, "--estimate-usd", str(QUOTE), "--confirm-model-call"])
         profile = self.capabilities("after")
         self.expires = min(self.expires, receipt["expires_at"])
         require(profile["status"] == "attestation_request_verified" and profile["receipt"] == receipt
                 and receipt["verified_at"] >= started and receipt["scope"] == "hardened_shared_edit"
-                and receipt["profile"] == PROFILE and self.expires - time.time() >= MIN_DISPATCH,
+                and receipt["profile"] == PROFILE and receipt["runtime_contract"] == self.runtime_contract
+                and self.expires - time.time() >= MIN_DISPATCH,
                 "fresh receipt required")
         self.verified = True
 

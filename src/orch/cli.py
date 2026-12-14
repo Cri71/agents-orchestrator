@@ -394,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
                                                     help="probe the approved runtime without network or login")
     validation_check.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     _validation_options(validation_check)
+    policy.add_argument("--runtime-contract", default=None, help="reviewed runtime contract for the policy")
     policy.add_argument("-C", "--cwd", type=Path, default=Path.cwd())
     verify_access = routing_commands.add_parser("verify", help="make one explicitly authorised verification call")
     verify_access.add_argument("--agent", required=True, metavar="BACKEND:MODEL[:EFFORT]")
@@ -1188,14 +1189,15 @@ def _cmd_provider_policy(args: argparse.Namespace) -> int:
     from . import codex_hardened, provider_policy
     from .live_routing import RoutingUnavailable
 
+    runtime = args.runtime_contract or codex_hardened.RUNTIME
     try:
         if args.policy is None:
             if args.approve_provider_policy is not None:
                 raise RoutingUnavailable("codex_hardened_provider_policy_missing")
-            report = {"status": "no_policy_selected", "required_context": codex_hardened.policy_context()}
+            report = {"status": "no_policy_selected", "required_context": codex_hardened.policy_context(runtime)}
         else:
             policy, status = codex_hardened.inspect_policy(
-                provider_policy.Selection(args.policy, args.approve_provider_policy), args.cwd)
+                provider_policy.Selection(args.policy, args.approve_provider_policy), args.cwd, runtime=runtime)
             report = {"status": status, "sha256": policy.sha256, "policy": json.loads(policy.canonical)}
     except (OSError, RoutingUnavailable, RuntimeError) as exc:
         report = {"status": str(exc) if isinstance(exc, RoutingUnavailable)

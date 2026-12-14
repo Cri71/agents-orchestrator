@@ -56,7 +56,14 @@ class RuntimeContract:
     shared_overrides: tuple[str, ...] = ()
     shared_item_types: tuple[str, ...] = ()
     machine: str | None = None
+    code_mode_host_sha256: str | None = None
+    native_helper_sha256: str | None = None
+    exec_server_sha256: str | None = None
+    hardened_only: bool = False
 
+
+SHARED_ITEM_TYPES = ("agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call",
+                     "collab_tool_call", "web_search", "todo_list", "error")
 
 # A newer runtime must pass the local configuration probe and obtain a fresh
 # scoped receipt. A version advertisement alone grants neither.
@@ -66,8 +73,15 @@ CONTRACTS = {
     "0.174.0": RuntimeContract("codex-0.174.0-linux-musl-v1", ("subscription",), ("shared-edit",),
                                "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
                                ("features.mcp_shared_repl_cwd=false",),
-                               ("agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call",
-                                "collab_tool_call", "web_search", "todo_list", "error"), machine="x86_64"),
+                               SHARED_ITEM_TYPES, machine="x86_64",
+                               code_mode_host_sha256="97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1"),
+    "0.177.4": RuntimeContract("codex-0.177.4-linux-musl-v1", ("subscription",), ("shared-edit",),
+                               "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+                               ("features.mcp_shared_repl_cwd=false",), SHARED_ITEM_TYPES, machine="x86_64",
+                               code_mode_host_sha256="474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+                               native_helper_sha256="512b7d47b27de10e13e86525a03d43c1a85422021b013bb15dc6384ae51f6425",
+                               exec_server_sha256="91440e8db05c79252bc38ecc991b327db5c84f632afc64fd1024b13e8a74e059",
+                               hardened_only=True),
 }
 
 

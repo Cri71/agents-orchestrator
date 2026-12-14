@@ -28,7 +28,7 @@ from orch.evidence_archive import verify
 from orch.store import Store
 
 
-def prepare_fake(binary, mode, monkeypatch):
+def prepare_fake(binary, mode, monkeypatch, version="0.174.0"):
     source = binary.read_text()
     start = source.index('elif role == "planner":\n')
     end = source.index('\nif mode in ("unknown-event"', start)
@@ -78,14 +78,23 @@ else:
         execute(2, validator)
     answer = "APPROVE"
 '''.replace("FAULT", repr(mode)) + source[end:]
-    binary.write_text(source)
-    binary.with_suffix(".scenario").write_text(json.dumps({"version": "0.174.0"}))
-    contract = replace(codex_capability.CONTRACTS["0.174.0"], binary_sha256=sha256(binary.read_bytes()).hexdigest())
-    monkeypatch.setitem(codex_capability.CONTRACTS, "0.174.0", contract)
+    binary.write_text(source.replace('"0.174.0" if closed_parent', f'"{version}" if closed_parent'))
+    binary.with_suffix(".scenario").write_text(json.dumps({"version": version}))
+    contract = codex_capability.CONTRACTS[version]
+    updates = {"binary_sha256": sha256(binary.read_bytes()).hexdigest()}
+    if version == "0.177.4":
+        helper = binary.parents[1] / "codex-resources/bwrap"
+        host = binary.with_name("codex-code-mode-host")
+        exec_server = binary.with_name("codex-exec-server")
+        shutil.copy2(host, exec_server)
+        updates.update(code_mode_host_sha256=sha256(host.read_bytes()).hexdigest(),
+                       native_helper_sha256=sha256(helper.read_bytes()).hexdigest(),
+                       exec_server_sha256=sha256(exec_server.read_bytes()).hexdigest())
+    monkeypatch.setitem(codex_capability.CONTRACTS, version, replace(contract, **updates))
 
 
 @pytest.fixture
-def fake_operator(tmp_path, rules, candidate_policy, saved_login, monkeypatch):  # noqa: F811
+def fake_operator(request, tmp_path, rules, candidate_policy, saved_login, monkeypatch):  # noqa: F811
     cfg, snapshot, binary = rules
     project = cfg.cwd
     project.chmod(0o700)
@@ -112,6 +121,8 @@ def fake_operator(tmp_path, rules, candidate_policy, saved_login, monkeypatch): 
 
     monkeypatch.setattr(provider_transport, "_dial", dial)
     _, policy = candidate_policy
+    version = getattr(request, "param", "0.174.0")
+    policy["runtime_contract"] = codex_capability.CONTRACTS[version].identifier
     policy["reviewed_at"] = int(time.time())
     policy["expires_at"] = policy["reviewed_at"] + routine.POLICY_SECONDS
     approved = write_policy(case / "policy.json", policy)
@@ -157,6 +168,9 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
                    observer_sha256=routine.digest(observer.read_bytes()), bundle_sha256=public_test_bundle.sha256,
                    resources=resources, record_sha256=routine.installed_record())
     request["class"] = "defect"
+    contract = json.loads((case / "policy.json").read_text())["runtime_contract"]
+    if contract != codex_capability.CONTRACTS["0.174.0"].identifier:
+        request["runtime_contract"] = contract
     path = case / "request.json"
     approval = routine.save(path, request)
     # The fake executable understands exec and app-server only. Native sandbox probes run separately.
@@ -165,10 +179,14 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
     return binary, path, approval
 
 
-@pytest.mark.parametrize("fault", ["none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop"])
+@pytest.mark.parametrize(("fault", "fake_operator"), [
+    *((fault, "0.174.0") for fault in ("none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop")),
+    ("none", "0.177.4"), ("claim", "0.177.4"),
+], indirect=["fake_operator"])
 def test_routine_dispatch(case_files, fault, monkeypatch):
     binary, path, approved = case_files
-    prepare_fake(binary, fault, monkeypatch)
+    version = json.loads(path.read_text()).get("runtime_contract", "").split("-")[1:2]
+    prepare_fake(binary, fault, monkeypatch, version[0] if version else "0.174.0")
 
     def approve(root, name, value):
         token = routine.save(root / f"{name}.json", value)

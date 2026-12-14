@@ -107,6 +107,7 @@ def _account_scope(data: dict) -> str:
     account = data.get("account")
     if not isinstance(account, dict) or account.get("type") != "chatgpt":
         raise RoutingUnavailable("codex_subscription_authentication_unavailable")
+    # Plan labels are descriptive and can change independently of account scope.
     workspace = data.get("workspaceRouting")
     if not isinstance(workspace, dict):
         raise RoutingUnavailable("codex_subscription_workspace_unverified")
@@ -123,6 +124,8 @@ def _account_scope(data: dict) -> str:
 
 
 def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Account:
+    if parent is None and capability.contract and capability.contract.hardened_only:
+        raise RoutingUnavailable("codex_hardened_execution_required")
     if changes := codex.context_changes(cfg, capability):
         raise InvocationContextChanged(changes)
     if mode in ("api-key", "subscription"):

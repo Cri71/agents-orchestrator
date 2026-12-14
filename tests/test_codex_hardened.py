@@ -104,6 +104,25 @@ def test_provider_policy_rejects_unsafe_destinations(candidate_policy, field, va
         provider_policy._parse(json.dumps(document).encode())
 
 
+def test_new_runtime_cannot_resolve_account_outside_hardened_boundary(tmp_path):
+    capability = codex_capability.Capability(True, contract=codex_capability.CONTRACTS["0.177.4"])
+    with pytest.raises(RoutingUnavailable, match="hardened_execution_required"):
+        codex_account.resolve(Config(cwd=tmp_path), capability, "subscription")
+
+
+def test_provider_policy_is_bound_to_selected_runtime(candidate_policy, tmp_path):
+    path, document = candidate_policy
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    newer = codex_capability.CONTRACTS["0.177.4"].identifier
+    old = write_policy(path, document)
+    assert codex_hardened.inspect_policy(old, workspace, runtime=newer)[1].endswith("runtime_mismatch")
+    document["runtime_contract"] = newer
+    new = write_policy(path, document)
+    assert codex_hardened.inspect_policy(new, workspace)[1].endswith("runtime_mismatch")
+    assert codex_hardened.inspect_policy(new, workspace, runtime=newer)[1] == "approved"
+
+
 def test_provider_policy_origin_approval_expiry_and_atomic_replacement(candidate_policy, tmp_path, capsys):
     path, document = candidate_policy
     workspace = tmp_path / "workspace"
@@ -179,7 +198,10 @@ def fixture_code_mode_host(executable, monkeypatch):
     host = executable.with_name("codex-code-mode-host")
     host.write_text("#!/bin/sh\nexit 0\n")
     host.chmod(0o700)
-    monkeypatch.setattr(codex_hardened, "CODE_MODE_HOST_SHA256", sha256(host.read_bytes()).hexdigest())
+    digest = sha256(host.read_bytes()).hexdigest()
+    monkeypatch.setattr(codex_hardened, "CODE_MODE_HOST_SHA256", digest)
+    monkeypatch.setitem(codex_capability.CONTRACTS, "0.174.0",
+                        replace(codex_capability.CONTRACTS["0.174.0"], code_mode_host_sha256=digest))
     return host
 
 
@@ -295,6 +317,21 @@ async def test_closed_parent_rules_with_scoped_receipt(
     assert receipt["scope"] == "hardened_shared_edit"
     assert receipt["attestation"] != ordinary_receipt["attestation"]
     assert attestations.shared_compatibility(cfg, snapshot, A, invocation, time.time())["status"] == "attestation_request_verified"
+    newer = codex_capability.CONTRACTS["0.177.4"]
+    other_parent = replace(parent, runtime=newer.identifier)
+    old_ref = attestations._shared_name(A, "subscription", parent)
+    new_ref = attestations._shared_name(A, "subscription", other_parent)
+    assert old_ref != new_ref
+    # Even a correctly signed old receipt at the other runtime's reference
+    # must fail applicability when all other inputs are held constant.
+    with attestations._storage(cfg) as (_, fd, seal):
+        ref = attestations._read(fd, old_ref, 64).decode("ascii")
+        data = attestations._receipt(fd, seal, ref)
+        binding = json.loads(json.dumps(data["binding"]))
+        binding["invocation"]["runtime_contract"] = newer.identifier
+        assert attestations._applicable(data, binding, time.time(), attestations._boot_clock()) == (
+            "attestation_invocation_changed"
+        )
     for changed in (replace(parent, mounts=(*parent.mounts, "/changed-fixture-policy")),
                     replace(parent, code_mode_host_identity=(None, "changed-fixture-code-mode-host")),
                     replace(parent, ca_sha256="changed-fixture-ca")):

@@ -12,50 +12,61 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryFile
 
-from . import isolation, provider_policy, provider_transport, public_validation
+from . import codex_capability, gitutil, isolation, provider_policy, provider_transport, public_validation
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
 
 POLICY = "hardened-subscription-v2-private-proxy"
 METHOD = "codex-exec-hardened-shared-edit-v1"
-RUNTIME = "codex-0.174.0-linux-musl-v1"
-CODE_MODE_HOST_SHA256 = "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1"
+DEFAULT_CONTRACT = codex_capability.CONTRACTS["0.174.0"]
+RUNTIME = DEFAULT_CONTRACT.identifier
+CODE_MODE_HOST_SHA256 = DEFAULT_CONTRACT.code_mode_host_sha256
+
+
+def supports(contract):
+    return bool(contract and contract.code_mode_host_sha256 and contract.binary_sha256
+                and contract in codex_capability.CONTRACTS.values())
 # Linux UAPI values, including on Python builds without the fcntl constants.
 F_ADD_SEALS = 1033
 IMMUTABLE_FILE_SEALS = 0x0F  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
-def policy_context():
+def policy_context(runtime=RUNTIME):
+    if not any(contract.identifier == runtime and supports(contract)
+               for contract in codex_capability.CONTRACTS.values()):
+        raise RoutingUnavailable("codex_hardened_runtime_unsupported")
     try:
-        return {"runtime_contract": RUNTIME,
+        return {"runtime_contract": runtime,
                 "broker_sha256": hashlib.sha256(Path(provider_transport.__file__).read_bytes()).hexdigest(),
                 "tls_ca_bundle_sha256": _ca_digest()}
     except (isolation.IsolationUnavailable, OSError):
         raise RoutingUnavailable("codex_hardened_provider_context_unavailable") from None
 
 
-def inspect_policy(selection, workspace):
+def inspect_policy(selection, workspace, *, runtime=RUNTIME):
     policy = provider_policy.load(selection, workspace)
-    context = policy_context()
+    context = policy_context(runtime)
     return policy, policy.status(selection, runtime=context["runtime_contract"], broker=context["broker_sha256"],
                                  ca_bundle=context["tls_ca_bundle_sha256"])
 
 
 def qualify(capability, selection, workspace, *, validation=None):
-    if (not capability.contract or capability.contract.identifier != RUNTIME
-            or not capability.contract.binary_sha256
+    if (not supports(capability.contract)
             or capability.binary_sha256 != capability.contract.binary_sha256
             or capability.path is None):
         raise RoutingUnavailable("codex_hardened_runtime_unsupported")
     if capability.reason != "supported":
         raise RoutingUnavailable(capability.reason)
-    policy, status = inspect_policy(selection, workspace)
+    runtime = capability.contract.identifier
+    policy, status = inspect_policy(selection, workspace, runtime=runtime)
     if status != "approved":
         raise RoutingUnavailable(status)
-    parent = ClosedParent.inspect(capability.path, transport=policy.transport)
+    parent = ClosedParent.inspect(capability.path, transport=policy.transport, contract=capability.contract)
+    if capability.contract.hardened_only and not parent.release:
+        raise RoutingUnavailable("codex_hardened_release_unverified")
     if parent.executable_identity[1] != capability.binary_sha256:
         raise RoutingUnavailable("codex_hardened_executable_changed")
-    status = policy.status(selection, runtime=RUNTIME, broker=dict(parent.implementation)["transport_source"],
+    status = policy.status(selection, runtime=runtime, broker=dict(parent.implementation)["transport_source"],
                            ca_bundle=parent.ca_sha256)
     if status != "approved":
         raise RoutingUnavailable(status)
@@ -138,8 +149,11 @@ class ClosedParent:
     provider_sha256: str | None = None
     validation: public_validation.Runtime | None = None
 
+    runtime: str = RUNTIME
+    release: str | None = None
+
     @classmethod
-    def inspect(cls, executable, *, transport=None):
+    def inspect(cls, executable, *, transport=None, contract=None):
         if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
             raise RoutingUnavailable("codex_hardened_platform_unsupported")
         helper = executable.parents[1] / "codex-resources/bwrap"
@@ -148,15 +162,27 @@ class ClosedParent:
             code_mode_host_identity = _identity(code_mode_host)
         except RoutingUnavailable:
             raise RoutingUnavailable("codex_hardened_code_mode_host_unverified") from None
-        if code_mode_host_identity[1] != CODE_MODE_HOST_SHA256:
+        if code_mode_host_identity[1] != (contract.code_mode_host_sha256 if contract else CODE_MODE_HOST_SHA256):
             raise RoutingUnavailable("codex_hardened_code_mode_host_unverified")
         try:
             mounts = isolation._system_mounts(development_tools=True)
             isolation._check_binary_formats()
             isolation._system_path(isolation.BWRAP)
             ca_sha256 = _ca_digest() if transport is not None else None
-            return cls(executable, helper, code_mode_host, _identity(executable), _identity(helper), code_mode_host_identity,
-                       _identity(isolation.BWRAP), mounts, _implementation_binding(), transport, ca_sha256)
+            executable_identity, helper_identity = _identity(executable), _identity(helper)
+            if contract is not None:
+                if not supports(contract) or executable_identity[1] != contract.binary_sha256:
+                    raise RoutingUnavailable("codex_hardened_executable_changed")
+                if contract.native_helper_sha256 and helper_identity[1] != contract.native_helper_sha256:
+                    raise RoutingUnavailable("codex_hardened_native_helper_unverified")
+                # Verify the distribution companion without mounting or running it.
+                if contract.exec_server_sha256 and (
+                        _identity(executable.with_name("codex-exec-server"))[1] != contract.exec_server_sha256):
+                    raise RoutingUnavailable("codex_hardened_exec_server_unverified")
+            return cls(executable, helper, code_mode_host, executable_identity, helper_identity, code_mode_host_identity,
+                       _identity(isolation.BWRAP), mounts, _implementation_binding(), transport, ca_sha256,
+                       runtime=contract.identifier if contract else RUNTIME,
+                       release=gitutil.orch_commit() if contract and contract.hardened_only else None)
         except (isolation.IsolationUnavailable, OSError) as exc:
             raise RoutingUnavailable("codex_hardened_mount_policy_unavailable") from exc
 
@@ -166,6 +192,7 @@ class ClosedParent:
             "code_mode_host": self.code_mode_host_identity[1],
             "bubblewrap": self.launcher_identity[1], "mounts": list(self.mounts),
             **dict(self.implementation),
+            **({"runtime_contract": self.runtime, "orch_release": self.release} if self.runtime != RUNTIME else {}),
             "tls_ca_bundle": self.ca_sha256,
             "provider_destinations": [list(item) for item in self.transport.destinations] if self.transport else None,
             "provider_policy_sha256": self.provider_sha256,
@@ -176,7 +203,7 @@ class ClosedParent:
     def require_current_policy(self):
         if self.provider_selection is None:
             return
-        policy, status = inspect_policy(self.provider_selection, self.provider_workspace)
+        policy, status = inspect_policy(self.provider_selection, self.provider_workspace, runtime=self.runtime)
         if status != "approved":
             raise RoutingUnavailable(status)
         if policy.sha256 != self.provider_sha256 or policy.transport != self.transport:
@@ -198,6 +225,8 @@ class ClosedParent:
             raise RoutingUnavailable("codex_hardened_executable_changed")
         try:
             self.require_current_policy()
+            if self.release and gitutil.orch_commit() != self.release:
+                raise RoutingUnavailable("codex_hardened_release_changed")
             if _implementation_binding() != self.implementation:
                 raise RoutingUnavailable("codex_hardened_launcher_changed")
             if self.transport is not None and not self.transport.current():

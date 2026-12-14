@@ -675,11 +675,11 @@ def preflight(cfg, selection):
 
     capability = codex_capability.inspect(cfg)
     if (capability.reason != "supported" or not capability.contract
-            or capability.contract.identifier != codex_hardened.RUNTIME or capability.path is None
+            or not codex_hardened.supports(capability.contract) or capability.path is None
             or capability.binary_sha256 != capability.contract.binary_sha256):
         raise RoutingUnavailable("public_validation_native_runtime_unsupported")
     runtime = Runtime.inspect(selection, cfg.cwd)
-    parent = codex_hardened.ClosedParent.inspect(capability.path)
+    parent = codex_hardened.ClosedParent.inspect(capability.path, contract=capability.contract)
     if parent.executable_identity[1] != capability.binary_sha256:
         raise RoutingUnavailable("codex_hardened_executable_changed")
     codex_rules.project_check(cfg.cwd)

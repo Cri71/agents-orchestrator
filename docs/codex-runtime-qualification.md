@@ -96,3 +96,47 @@ With the reviewed candidate’s Standard tiers and the default 100,000 input and
 ## Phase 10B handoff
 
 Keep the trusted installed Orch and reviewed runtime separate from the candidate checkout. The credential-bearing parent, login mount and its private invocation state must stay outside candidate write scope, as must production evidence, the active Registry and independent evaluation. Preserve the existing scoped receipt and runtime contract when evaluating a future launcher. A different trusted executable or sandbox identity requires explicit review and requalification. Reuse the prior launcher prototypes' private namespace, invocation state, read-only credential mount and the existing native tool restrictions only after independently verifying their boundaries. The event-stage and proof diagnostics can distinguish rejected streams from a missing edit or final reply when a separately approved launcher verification eventually runs.
+
+## Linux 0.177.4 candidate
+
+The hardened subscription route has a separate `codex-0.177.4-linux-musl-v1`
+contract. Verify the selected binary and its Code Mode host, native Bubblewrap
+helper and exec-server companion against the contract. The exec server stays
+outside the hardened mount layout. The account plan is descriptive. No-refresh
+account identity and routing scope remain mandatory. Requested model and
+effort evidence does not establish the provider-served model or effort.
+
+Set `ORCH_CODEX_BIN` to the explicit qualified binary path. For policy
+inspection pass `orch routing provider-policy --runtime-contract
+codex-0.177.4-linux-musl-v1` with the existing policy arguments. For the
+routine case include `"runtime_contract": "codex-0.177.4-linux-musl-v1"` in
+the approved request, binding it to the matching provider policy. Cases without
+this field retain the 0.174.0 contract. Each contract uses its own receipt
+namespace. Receipts also bind the executable, account, workspace, Registry,
+policy and launcher. For 0.177.4 the binding includes the stamped Orch release.
+
+Run the existing credential-free probes from the release archive against the
+installed stamped wheel. Supply absolute paths for `$CODEX`, the approved
+`$BUNDLE`, its SHA-256 `$BUNDLE_SHA256`, and the compiled `$OBSERVER`. Use
+a dedicated empty home, disposable Stores and the ordinary supported Linux
+namespace and ptrace context. Run once per version.
+
+```bash
+"$PYTHON" -B tests/native_codex_transport_probe.py "$CODEX" "$BUNDLE"
+for outcome in 0 1 137 sig9; do
+  "$PYTHON" -IB tests/native_validation_event_probe.py "$CODEX" "$BUNDLE" "$BUNDLE_SHA256" "$outcome" "$OBSERVER"
+done
+for role in worker routine; do
+  "$PYTHON" -IB tests/native_validation_event_probe.py "$CODEX" "$BUNDLE" "$BUNDLE_SHA256" 0 "$OBSERVER" "$role"
+done
+"$PYTHON" -m pytest -q tests/test_codex_hardened.py tests/test_routine.py tests/test_execution_facts.py tests/test_validation_snapshot.py
+```
+
+Record the selected contract, executable and companion digests, each command's
+exit status, native evidence, installed Supervisor results and compatibility
+verdict. Unknown executable versions fail local support checks. Successful
+offline checks still require a fresh scope-bound genuine High verification.
+After separate release and launch approval, the Window A verification may supply
+that receipt and must pass before Planner dispatch. The four-launch and
+USD 0.260 ceilings remain in force. To use the existing runtime, choose the
+explicit pinned 0.174.0 executable and a matching fresh approved case and policy.

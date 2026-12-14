@@ -19,7 +19,8 @@ from pytest import MonkeyPatch
 from test_provider_transport import upstream
 
 from orch.codex_account import Account
-from orch.codex_capability import CONTRACTS
+from orch.codex_capability import inspect
+from orch.config import Config
 from orch.codex_hardened import ClosedParent
 from orch.codex_rules import _filesystem, hardened_tool_environment
 from orch.live_routing import _executable_identity
@@ -35,6 +36,7 @@ login, cert, endpoint, protected, host_port, inherited, code_mode_host, *argv = 
 assert Path(login).read_text() == 'simulated login'
 assert Path(code_mode_host).is_file() and os.access(code_mode_host, os.X_OK)
 assert not os.access(code_mode_host, os.W_OK)
+assert not Path(code_mode_host).with_name("codex-exec-server").exists()
 assert not Path(protected).exists()
 for fd in os.listdir('/proc/self/fd'):
     try:
@@ -137,9 +139,12 @@ print('native boundary passed')
 
 
 def probe(binary, validation_bundle=None):
-    with binary.open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").hexdigest() == CONTRACTS["0.174.0"].binary_sha256
-    parent = ClosedParent.inspect(binary, transport=Policy((("fixture.invalid", "1.1.1.1"),)))
+    capability = inspect(Config(codex_bin=str(binary)))
+    assert capability.reason == "supported", capability.reason
+    parent = ClosedParent.inspect(binary, contract=capability.contract,
+                                  transport=Policy((("fixture.invalid", "1.1.1.1"),)))
+    print(f"runtime {parent.runtime}, binary {parent.executable_identity[1]}, "
+          f"Code Mode host {parent.code_mode_host_identity[1]}, bwrap {parent.helper_identity[1]}")
     with TemporaryDirectory(prefix="orch-native-probe-", dir="/tmp") as temp, MonkeyPatch.context() as patch:
         base = Path(temp)
         workspace = base / "project"
