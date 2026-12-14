@@ -24,7 +24,9 @@ from test_codex_hardened import (  # noqa: F401
 )
 
 from orch import codex_capability, provider_transport, public_validation, registry, routine
-from orch.evidence_archive import verify
+from orch.evidence_archive import Archive, verify
+from orch.evidence_db import native_link, validated_records
+from orch.execution_facts import KEY
 from orch.isolation import IsolationUnavailable
 from orch.store import Store
 
@@ -70,6 +72,9 @@ else:
             Path("other").replace("candidate.py")
         if FAULT == "unowned":
             Path("asset.bin").write_bytes(b"changed")
+        answer = "Updated the constant and ran the public test.\\nRESULT: " + json.dumps({
+            "summary": "Updated the constant", "interface": "candidate.value", "open_issues": [],
+        })
     else:
         try:
             Path("candidate.py").write_text("forbidden")
@@ -79,7 +84,7 @@ else:
             raise AssertionError("reviewer has write access")
         execute(1, "/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- candidate.py")
         execute(2, validator)
-    answer = "APPROVE"
+        answer = 'The diff stays within scope.\\nAPPROVE\\nSCORES: {"t1": 0.98}'
 '''.replace("FAULT", repr(mode)) + source[end:]
     binary.write_text(source.replace('"0.174.0" if closed_parent', f'"{version}" if closed_parent'))
     binary.with_suffix(".scenario").write_text(json.dumps({"version": version}))
@@ -160,9 +165,10 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
         monkeypatch.setattr(routine, "installed_record", lambda: "a" * 64)
     monkeypatch.setattr(routine, "PROVENANCE", "synthetic")
     routine.save(case / "rollback-report.json", {"status": "passed", "revision": revision, "rollback": "0" * 40})
-    (case / "runner.py").write_text("print(open('candidate.py').read())")
-    (case / "inputs").write_text("fixture")
-    (case / "expected").write_text("value = 2\n")
+    (case / "runner.py").write_text("import runpy\nimport sys\n"
+                                    "print(runpy.run_path('candidate.py')['value'] * int(sys.stdin.read()))\n")
+    (case / "inputs").write_text("3\n")
+    (case / "expected").write_text("6\n")
     resources = {name: routine.digest((case / name).read_bytes())
                  for name in ("runner.py", "inputs", "expected", "rollback.whl", "rollback-report.json")}
     request = dict(workspace=str(project), source=source.name, test=test.name, test_sha256=routine.digest(test.read_bytes()),
@@ -184,7 +190,8 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
 
 @pytest.mark.parametrize(("fault", "fake_operator"), [
     *((fault, "0.174.0") for fault in ("none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop")),
-    ("none", "0.177.4"), ("claim", "0.177.4"), ("unowned", "0.177.4"),
+    *((fault, "0.177.4") for fault in ("none", "claim", "unowned", "handoff-facts", "handoff-extra",
+                                      "attempt-id", "late-record", "oracle")),
 ], indirect=["fake_operator"])
 def test_routine_dispatch(case_files, fault, monkeypatch):
     binary, path, approved = case_files
@@ -199,39 +206,108 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
         subprocess.run([*git, "-c", "user.name=fixture", "-c", "user.email=test@invalid",
                         "commit", "-qm", "Add tracked asset"], check=True)
         request.update(base=routine.gitutil.head_commit(project), checkout_max_bytes=64 * 1024**2)
-        path.write_text(json.dumps(request))
-        approved = routine.digest(path.read_bytes())
+    if fault == "oracle":
+        expected = path.parent / "expected"
+        expected.write_text("9\n")
+        request["resources"]["expected"] = routine.digest(expected.read_bytes())
+    path.write_text(json.dumps(request))
+    approved = routine.digest(path.read_bytes())
     prepare_fake(binary, fault, monkeypatch, version[0] if version else "0.174.0")
 
-    def approve(root, name, value):
-        token = routine.save(root / f"{name}.json", value)
-        (root / f"approve-{name}.sha256").write_text(token)
-        if fault == "stop":
-            (root / "STOP").touch()
-
-    monkeypatch.setattr(routine, "approval", approve)
-    args = [str(path), "--approve-request", approved, "--confirm-model-call"]
     root = path.parent / "run"
+    save = routine.save
+
+    def operator_save(path, value):
+        token = save(path, value)
+        if path.parent == root and path.name in ("plan.json", "review.json"):
+            if fault == "late-record" and path.name == "review.json":
+                with closing(Store(root / "execution.db")) as store:
+                    worker = store.attempts(1)[1]
+                    store.update_attempt(worker["id"], wall_ms=worker["wall_ms"] + 1)
+            (root / f"approve-{path.stem}.sha256").write_text(token)
+            if fault == "stop":
+                (root / "STOP").touch()
+        return token
+
+    monkeypatch.setattr(routine, "save", operator_save)
+    if fault in ("handoff-facts", "handoff-extra"):
+        set_handoff = Store.set_attempt_handoff
+
+        def corrupt_handoff(store, attempt_id, handoff):
+            set_handoff(store, attempt_id, handoff)
+            row = next(row for row in store.attempts(1) if row["id"] == attempt_id)
+            result = json.loads(row["result_json"])
+            if fault == "handoff-facts":
+                result[KEY]["process"]["termination"] = "signal"
+            else:
+                result["unapproved"] = True
+            store.update_attempt(attempt_id, result_json=json.dumps(result))
+
+        monkeypatch.setattr(Store, "set_attempt_handoff", corrupt_handoff)
+    if fault == "attempt-id":
+        reconcile = routine.Routine.reconcile
+        attempts = Store.attempts
+
+        def reconcile_with_substituted_id(run, provenance):
+            def substitute(store, run_id):
+                rows = list(map(dict, attempts(store, run_id)))
+                rows[0]["id"] += 100
+                return rows
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Store, "attempts", substitute)
+                return reconcile(run, provenance)
+
+        monkeypatch.setattr(routine.Routine, "reconcile", reconcile_with_substituted_id)
+    args = [str(path), "--approve-request", approved, "--confirm-model-call"]
     if fault == "none":
         assert routine.main(args) == 0
-        verify(json.loads((root / "review.json").read_bytes()))
+    else:
+        reason = {"attempt-id": "attempts changed", "late-record": "reviewed records changed",
+                  "oracle": "independent functional failure"}.get(fault, "Supervisor stopped")
+        with pytest.raises(ValueError, match=reason):
+            routine.main(args)
+        assert (root / "stop.json").exists()
+        if fault not in ("attempt-id", "late-record", "oracle"):
+            assert not (root / "reviewer.log").exists()
+        if fault == "attempt-id":
+            assert not (root / "evaluation.json").exists()
+    if fault in ("none", "late-record", "oracle"):
+        packet = json.loads((root / "review.json").read_bytes())
+        evaluation = json.loads((root / "evaluation.json").read_bytes())
+        verify(packet)
+        verify(evaluation)
+        assert evaluation["passed"] == (fault != "oracle")
+        with closing(Store(root / "evidence.db", read_only=True)) as evidence, Archive(root / "archive") as archive:
+            (observation, [label]), = validated_records(evidence.conn)
+            assert archive.read(f"run-{observation['id']}.json") == observation
+            assert archive.read(f"label-{observation['id']}.json") == label
+            assert packet["label"] == label["sha256"]
+            assert label["result"]["verdict"] == ("functional_failure" if fault == "oracle" else "functional_pass")
+        if fault == "oracle":
+            assert json.loads((root / "stopped-usage.json").read_bytes())["independent_acceptance"]["functional"] == "fail"
+    if fault == "none":
         scope = json.loads((root / "scope.json").read_bytes())
         verify(scope)
         assert scope["checkout_max_bytes"] == request.get("checkout_max_bytes", 256 * 1024**2)
         assert scope["approval"] == approved
         if version == ["0.177.4"]:
             assert "asset.bin" in scope["tree"]
-    else:
-        with pytest.raises(ValueError, match="Supervisor stopped"):
-            routine.main(args)
-        assert (root / "stop.json").exists()
-        assert not (root / "reviewer.log").exists()
     with closing(Store(root / "execution.db", read_only=True)) as store:
         attempts = store.attempts(1)
         roles = ["planner"] if fault in ("owner", "stop") else ["planner", "worker"]
-        assert [row["role"] for row in attempts] == (list(routine.ROLES) if fault == "none" else roles)
+        finished_roles = fault in ("none", "attempt-id", "late-record", "oracle")
+        assert [row["role"] for row in attempts] == (list(routine.ROLES) if finished_roles else roles)
         reservation = store.routing_decision(attempts[0]["routing_decision_id"])["selection"]["admission"]
         assert reservation["review_reservation_usd"] == routine.QUOTE
+        if fault in ("none", "oracle"):
+            worker = attempts[1]
+            handoff = json.loads(worker["result_json"])
+            assert handoff["summary"] == "Updated the constant"
+            assert handoff["interface"] == "candidate.value" and handoff["open_issues"] == []
+            assert worker["execution_finished_at"] >= worker["finished_at"] and worker["reviewer_score"] == 0.98
+            assert packet["attempts"] == [routine.raw_attempt(row) for row in attempts]
+            assert native_link(store, observation) == 1
 
         if fault == "failed":
             record = json.loads(attempts[-1]["result_json"])["_execution_facts"]["public_validation"]

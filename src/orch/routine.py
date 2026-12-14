@@ -4,11 +4,12 @@ import argparse
 import asyncio
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import time
 from base64 import urlsafe_b64encode
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from functools import partial
 from hashlib import sha256
 from importlib.metadata import distribution
@@ -17,6 +18,7 @@ from tempfile import TemporaryFile
 from zipfile import ZipFile
 
 from . import cli, codex_hardened, evidence_collection, gitutil, provider_policy, public_validation, registry
+from .calibration import canonical
 from .codex_rules import Backend
 from .config import Config
 from .evidence_archive import Archive, sealed, verify
@@ -225,11 +227,17 @@ class RoutineSupervisor(Supervisor):
         self.routine = routine
         self.roles = []
         self.current_backend = None
+        self.current_attempt_id = None
 
-    def _codex_backend(self, invocation, root, cwd, *, role, before_launch):
+    def _attempt_row(self, attempt_id):
+        row, = (row for row in self.store.attempts(self.run_id) if row["id"] == attempt_id)
+        return row
+
+    def _codex_backend(self, invocation, root, cwd, *, role, attempt_id, before_launch):
         self.routine.check_current()
         require(self._shadow.snapshot.content_hash == REGISTRY, "Registry changed")
-        reservation(self.store, self.store.attempts(self.run_id)[-1], role)
+        reservation(self.store, self._attempt_row(attempt_id), role)
+        self.current_attempt_id = attempt_id
         self.current_backend = RoutineBackend(self.cfg, invocation, root, cwd, role=role,
                                               routine=self.routine, before_launch=before_launch)
         return self.current_backend
@@ -243,15 +251,17 @@ class RoutineSupervisor(Supervisor):
         if role == "worker":
             require(task and task.planned.files == [run.name] and not task.planned.depends_on, "wrong task")
         self.current_backend = None
+        self.current_attempt_id = None
         result = await super()._attempt(role, slot, prompt + "\n\n" + run.instructions(role), task, **kwargs)
         require(result.ok and self.current_backend and self.current_backend.active is None
                 and self.current_backend.actions == run.sequence(role),
                 "incomplete routine attempt")
-        row = self.store.attempts(self.run_id)[-1]
-        run.attempts.append(row["result_json"])
+        require(self.current_attempt_id == slot.attempt_id, "attempt identity changed")
+        row = self._attempt_row(self.current_attempt_id)
         if role != "planner":
             run.logs[f"{role}.log"] = self.current_backend.validation_events.log_sha256
         run.check_attempt(self.store, row, role, task.id if task else None)
+        run.attempts[row["id"]] = row["result_json"]
         run.check_workspace()
         if role == "planner":
             await asyncio.to_thread(approval, run.root, "plan", owned_plan(result.text, run.name))
@@ -259,6 +269,23 @@ class RoutineSupervisor(Supervisor):
             answer, _, rework = split_review(result.text)
             require(not rework and answer.strip().splitlines()[-1] == "APPROVE", "review declined")
         run.check_current()
+        return result
+
+    async def _work(self, task, slot):
+        result = await super()._work(task, slot)
+        if result.ok:
+            # Supervisor has now merged the parsed RESULT and recorded worker timing.
+            # Only that specific handoff may change the captured result payload.
+            row = self._attempt_row(task.ok_attempt_id)
+            self.routine.check_attempt(self.store, row, "worker", task.id)
+            before = self.routine.attempts[row["id"]]
+            final = row["result_json"]
+            if task.result:
+                expected = read_json(before) | task.result
+                require(canonical(read_json(final)) == canonical(expected), "worker handoff changed")
+            else:
+                require(final == before, "worker attempt changed")
+            self.routine.attempts[row["id"]] = final
         return result
 
 
@@ -283,7 +310,7 @@ class Routine:
         self.observer = self.case / "observer"
         self.verified = False
         self.logs = {}
-        self.attempts = []
+        self.attempts = {}
         self.delivery = None
         require(self.project == self.project.resolve(strict=True) and self.project.is_relative_to("/tmp")
                 and not self.case.is_relative_to(self.project) and not self.project.is_relative_to(self.case)
@@ -509,11 +536,11 @@ class Routine:
             validate_database(store.conn)
             validate_database(reader.conn)
             rows = store.attempts(1)
-            require([row["result_json"] for row in rows] == self.attempts, "attempts changed")
+            require({row["id"]: row["result_json"] for row in rows} == self.attempts, "attempts changed")
             attempts = [raw_attempt(row) for row in rows]
             task, = store.tasks(1)
             require(store.run(1)["status"] == "done" and task["status"] == "done", "incomplete run")
-            for role, row in zip(ROLES, store.attempts(1), strict=True):
+            for role, row in zip(ROLES, rows, strict=True):
                 self.check_attempt(store, row, role, task["id"] if role == "worker" else None)
                 decision = store.routing_decision(row["routing_decision_id"])
                 require(decision["matches_requested_profile"] and decision["reservation"]["state"] == "reconciled",
@@ -579,7 +606,12 @@ def main(argv=None):
         if (run.root / "execution.db").is_file():
             with closing(Store(run.root / "execution.db", read_only=True)) as store:
                 if store.run(1):
-                    save(run.root / "stopped-usage.json", sealed(report(store, 1)))
+                    usage = report(store, 1)
+                    # Preserve native telemetry even when acceptance evidence cannot be read.
+                    with suppress(OSError, ValueError, sqlite3.DatabaseError):
+                        with closing(Store(run.root / "evidence.db", read_only=True)) as evidence:
+                            usage = report(store, 1, evidence_store=evidence)
+                    save(run.root / "stopped-usage.json", sealed(usage))
         raise
     return 0
 
