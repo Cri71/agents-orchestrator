@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Thread
 
 COMMAND = "/orch-public-validation/bin/orch-validate"
+INSPECT = "/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- candidate.py"
 CASES = (
     (COMMAND, {"shell": "/bin/bash"}, True),
     (COMMAND, {"shell": "/usr/bin/bash"}, True),
@@ -90,7 +91,6 @@ def run_fixture(workspace, expected_exit, observed=False):
                 server.shutdown()
                 worker.join()
             assert result.returncode == 0 and server.calls == len(CASES) + 1, (mode, result.returncode, server.calls)
-        completed = 0
         root = None
         for line in result.stdout.splitlines():
             event = json.loads(line)
@@ -101,12 +101,29 @@ def run_fixture(workspace, expected_exit, observed=False):
             if item.get("type") == "command_execution":
                 assert root and all(row.get("thread_id", root) == root for row in (event, item))
                 if event["type"] == "item.completed":
-                    if expected_exit in ("0", "1") and completed < len(CASES) - 1:
+                    if expected_exit in ("0", "1") and item.get("command", "").endswith(COMMAND):
                         marker = "1 failed" if expected_exit == "1" else "1 passed"
                         assert marker in item.get("aggregated_output", ""), (mode, "pytest summary missing")
-                    completed += 1
                 print(json.dumps({"mode": mode, **({"root": root} if observed else {}), "event": event["type"], "item": {
-                    key: item.get(key) for key in ("type", "id", "command", "status", "exit_code")}}))
+                    key: item.get(key) for key in ("type", "id", "command", "status", "exit_code", "aggregated_output")}}))
+
+
+def prepare_project(project, expected_exit, signal_test, routine):
+    project.mkdir(mode=0o700)
+    subprocess.run(["/usr/bin/git", "init", "-q", str(project)], check=True)
+    source = f"def test_fixture():\n    assert {expected_exit} == 0\n"
+    if expected_exit == "137":
+        action = "os.kill(os.getpid(), 9)" if signal_test else "os._exit(137)"
+        source = f"import os\n{action}\n"
+    if routine:
+        (project / "candidate.py").write_text("value = 1\n")
+        subprocess.run(["/usr/bin/git", "add", "candidate.py"], cwd=project, check=True)
+        subprocess.run(["/usr/bin/git", "-c", "user.email=fixture@invalid", "-c", "user.name=Fixture",
+                        "commit", "-qm", "fixture"], cwd=project, check=True)
+        (project / "candidate.py").write_text("value = 2\n")
+        source = "from candidate import value\ndef test_fixture():\n    assert value == 2\n"
+    (project / "test_public.py").write_text(source)
+    return source
 
 
 def main(binary, bundle, digest, expected_exit="1", observer=None):
@@ -117,9 +134,11 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
         Runtime,
         Selection,
         matches_command,
+        _source,
     )
 
     assert expected_exit in ("0", "1") or (observer and expected_exit in ("137", "sig9"))
+    routine = CASES[0][0] == INSPECT
     signal_test = expected_exit == "sig9"
     expected_exit = "137" if signal_test else expected_exit
     binary = Path(binary).resolve(strict=True)
@@ -127,13 +146,7 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
     with tempfile.TemporaryDirectory(prefix="orch-native-events-", dir="/tmp") as directory:
         root = Path(directory)
         project = root / "project"
-        project.mkdir(mode=0o700)
-        subprocess.run(["/usr/bin/git", "init", "-q", str(project)], check=True)
-        source = f"def test_fixture():\n    assert {expected_exit} == 0\n"
-        if expected_exit == "137":
-            action = "os.kill(os.getpid(), 9)" if signal_test else "os._exit(137)"
-            source = f"import os\n{action}\n"
-        (project / "test_public.py").write_text(source)
+        source = prepare_project(project, expected_exit, signal_test, routine)
         fixture = root / "fixture"
         fixture.mkdir(mode=0o700)
         runtime = Runtime.inspect(Selection(Path(bundle), digest, ("test_public.py",)), project)
@@ -147,9 +160,12 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
                  *mounts, "--clearenv", "/usr/bin/python3", "-BI", "/probe.py", "--fixture-server", str(project), expected_exit]
             launch = nullcontext(argv)
             if observer:
-                argv.append("--observed")
-                launch = rec.observed_launch(argv, project, observer=Path(observer).resolve(), artifact=project / "test_public.py",
-                                             log=root / "kernel.log")
+                argv.append("--routine" if routine else "--observed")
+                artifact = project / ("candidate.py" if routine else "test_public.py")
+                options = dict(inspection=INSPECT, approved_source=_source(artifact),
+                               fixture_sha256=hashlib.sha256(source.encode()).hexdigest()) if routine else {}
+                launch = rec.observed_launch(argv, project, observer=Path(observer).resolve(), artifact=artifact,
+                                             log=root / "kernel.log", **options)
             with launch as command:
                 output = subprocess.check_output(command, text=True, timeout=170, env={})
         rows = [json.loads(line) for line in output.splitlines()]
@@ -166,6 +182,8 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
                     assert last["exit_code"] == int(expected_exit) and matches_command(first["command"], command), (mode, last)
                 rec.observe(began["event"], first)
                 rec.observe(ended["event"], last)
+                first.pop("aggregated_output", None)
+                last.pop("aggregated_output", None)
                 print(json.dumps(began))
                 print(json.dumps(ended))
             root, = {row.get("root") for row in items}
@@ -176,18 +194,23 @@ def main(binary, bundle, digest, expected_exit="1", observer=None):
                 assert all(entry["termination"] == cause for entry in record["commands"]), record
                 print(json.dumps({"mode": mode, "root": root, "case": "sig9" if signal_test else expected_exit,
                                   "commands": record["commands"], "runtime": record["runtime"]}))
-            assert [entry["exit_code"] for entry in record["commands"]] == [int(expected_exit)] * 3, record
+            assert [entry["exit_code"] for entry in record["commands"]] == [int(expected_exit)] * (1 if routine else 3), record
 
 
 if __name__ == "__main__":
     # Run the observer on a separate exact-command-only stream. The compound
     # control in the default probe executes a fourth, unapproved validator.
     if sys.argv[1] == "--fixture-server":
-        if sys.argv[-1] == "--observed":
+        if sys.argv[-1] == "--routine":
+            CASES = ((INSPECT, {}, False), CASES[1])
+        elif sys.argv[-1] == "--observed":
             CASES = CASES[:3]
-        run_fixture(sys.argv[2], sys.argv[3], sys.argv[-1] == "--observed")
+        run_fixture(sys.argv[2], sys.argv[3], sys.argv[-1] in ("--observed", "--routine"))
     else:
         binary, bundle, digest, *options = sys.argv[1:]
-        if options[1:]:
+        if options[2:]:
+            assert options.pop() == "routine"
+            CASES = ((INSPECT, {}, False), CASES[1])
+        elif options[1:]:
             CASES = CASES[:3]
         main(binary, bundle, digest, *options)

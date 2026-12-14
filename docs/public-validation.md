@@ -81,30 +81,45 @@ with backend.validation_events.observed_launch(
     yield traced, fds
 ```
 
-The Linux observer follows its own child tree with ptrace. It checks workspace,
-read-only runtime mount, wrapper, runner, shell and isolated interpreter at
-exec. It checks and hashes one existing regular source file of at most 1 MiB
-at the disposable checkout root, using the observed workspace and checking
-for replacement or metadata drift across validation. It reads the same
-parent's kernel
-task name at the exit stop. The isolated parent sets this bounded marker from
-its wait result, deadline or startup checks before exiting. The test process
-runs separately and its task name and output are ignored. Preserve the host
-log with the native stream. A row contains sequence, wrapper PID, normalized
-exit, artifact SHA-256 and reason. The final `done` count is mandatory.
-A wrapper signal can be observed even when the child outcome is unknown.
-Do not nest a second ptrace observer.
+The Linux observer follows the launcher's child tree with ptrace. It checks
+the workspace, read-only runtime, shell, wrapper and isolated Python runner
+at exec. At the exit stop it reads the same parent's kernel task name,
+which the parent sets from its wait, deadline or startup result. A signal to
+the wrapper leaves the test child's cause unknown.
 
-Join only serial, complete, exact-command pairs on the same invocation in
-start order with matching status, counts and exits. This relies on a trusted
-operator wrapper and the approved root stream. Codex supplies no OS PID for a
-direct join. The recorder leaves attribution unknown if the native stream
-shows any other command. The routine operator gate must enforce command
-execution and evidence completeness before using these observations.
-Compare every recorded artifact digest with the independently frozen or
-delivered bytes. Start and finish checks establish sampled file identity.
-Binding the bytes read during a mutable Worker validation requires an
-additional runtime guarantee.
+For each validation the isolated parent generates a random 256-bit receipt
+after waiting for the child or diagnosing a startup failure. It seals the
+receipt and invocation ID in a private memory file and emits the receipt
+to the command's output. The observer checks the seals and reads the
+descriptor at the parent's exit stop. A native completion must contain
+exactly one matching receipt at the end of its output. Missing, truncated,
+replayed, duplicated or mismatched receipts leave attribution unknown.
+Candidate output alone supplies no trusted status. Codex 0.174.0 supplies
+the native item ID and output association. The host verifies root session,
+role, attempt, invocation, serial ordering, count and exit agreement as well.
+
+The host log includes sequence, PID, numeric exit, file SHA-256, cause,
+device, inode, ctime in nanoseconds, launch ID, receipt and snapshot fields.
+The final `done` count is mandatory. Retain the private log outside all
+sandbox mounts. Each invocation uses a fresh observer and log.
+
+Use the [routine entry point](routine-rules.md) for artifact-bound validation.
+It requires an exact successful Git inspection before validation and records
+its item ID and output digest. For each validation the isolated parent
+opens one approved regular source at the checkout root, up to 1 MiB. It
+seals a copy and passes that descriptor to the test interpreter. The
+interpreter changes to the frozen fixture directory, restricts filesystem
+access with Landlock, and loads the module directly from sealed bytes.
+The observer's file identity and digest must match the parent receipt and
+the operator's independently captured baseline or delivery. Reviewer
+validation checks the same delivery. A bare instrumentation context as
+shown above provides termination evidence with sampled file identity only.
+
+Routine tests must use one importable Python module and a frozen root
+pytest file. Direct reads of the mutable checkout and imports by new
+interpreters from that checkout are denied. The routine requires Linux
+x86-64 with Landlock ABI 3 or later. A public exit is supplementary.
+Independent offline evaluation determines acceptance.
 
 Read `public_validation.commands[]` from attempt facts. Attributed commands
 carry `termination_source=linux_validator_wait`, `executor_pid`, `artifact_sha256`,

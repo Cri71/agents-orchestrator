@@ -320,6 +320,7 @@ def test_observer_log_requires_private_regular_file(tmp_path, kind):
     project.mkdir()
     log = tmp_path / "host.log"
     events = validation.CommandEvents()
+    (tmp_path / "runtime").mkdir()
     argv = ["--ro-bind", str(tmp_path / "runtime"), str(validation.RUNTIME)]
     with events.observed_launch(argv, project, observer=tmp_path / "observer",
                                 artifact=project / "candidate.py", log=log):
@@ -376,7 +377,8 @@ def test_observer_refuses_runtime_or_artifact_drift(tmp_path, public_test_bundle
                 "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
                 "--bind", project, project, "--chdir", project, *mounts, "--clearenv", "--", validation.COMMAND]
         result = subprocess.run(argv, env={}, timeout=10, capture_output=True, check=False)
-    assert result.returncode == 125, result
+    validation_unverified = 125
+    assert result.returncode == validation_unverified, result
     error = b"validator identity" if fault == "writable_runtime" else b"validator artifact identity"
     assert error in result.stderr, result
     assert log.read_bytes() == b""
@@ -418,7 +420,7 @@ def test_validator_kernel_collision_matrix(tmp_path, public_test_bundle, observe
                 events.observe("item.started", item("in_progress"))
                 process = subprocess.run(traced, env={}, timeout=10, capture_output=True, check=False)
             assert process.returncode == code, process
-            events.observe("item.completed", item("failed", exit_code=code))
+            events.observe("item.completed", item("failed", exit_code=code, aggregated_output=process.stdout.decode()))
             result = events.record(runtime, project, role="worker", run_id=1, attempt_id=2, task_id=3,
                                    workspace_id=runtime.workspace_stamp, root_session_id="root", terminal="ok", valid=True)
             command, = result["commands"]
@@ -435,19 +437,23 @@ def test_validator_kernel_collision_matrix(tmp_path, public_test_bundle, observe
                                      "overlap", "duplicate_pid", "launcher_failed"])
 def test_invalid_host_evidence_keeps_native_code_unknown(problem, tmp_path):
     events = validation.CommandEvents()
+    events._launch = "a" * 32
+    token = "b" * 64
+    output = "orch-receipt=" + token
+    second = "c" * 64
     events.observe("item.started", item("in_progress"))
     if problem == "overlap":
         events.observe("item.started", item("in_progress", id="item_2"))
-    events.observe("item.completed", item("failed", exit_code=137))
-    line = f"1 100 137 {'a' * 64} sig9"
+    events.observe("item.completed", item("failed", exit_code=137, aggregated_output=output))
+    line = f"1 100 137 {'a' * 64} sig9 1 2 3 {events._launch} {token} - 0 0 0"
     rows = [line, "done 1"]
     if problem == "overlap":
-        events.observe("item.completed", item("failed", exit_code=137, id="item_2"))
-        rows = [line, "2 101" + line[5:], "done 2"]
+        events.observe("item.completed", item("failed", exit_code=137, id="item_2", aggregated_output="orch-receipt=" + second))
+        rows = [line, "2 101" + line[5:].replace(token, second), "done 2"]
     elif problem == "duplicate_pid":
         events.observe("item.started", item("in_progress", id="item_2"))
-        events.observe("item.completed", item("failed", exit_code=137, id="item_2"))
-        rows = [line, "2" + line[1:], "done 2"]
+        events.observe("item.completed", item("failed", exit_code=137, id="item_2", aggregated_output="orch-receipt=" + second))
+        rows = [line, "2" + line[1:].replace(token, second), "done 2"]
     elif problem == "unrelated_command":
         events.observe("item.started", item("in_progress", id="item_2", command="git status"))
         events.observe("item.completed", item("completed", id="item_2", command="git status", exit_code=0))
@@ -475,3 +481,77 @@ def test_invalid_host_evidence_keeps_native_code_unknown(problem, tmp_path):
     assert "executor_attribution_unverified" in record["diagnostics"]
     assert [(cmd["termination"], cmd["exit_code"]) for cmd in record["commands"]] == (
         [("unknown", 137)] * (2 if problem in ("overlap", "duplicate_pid") else 1))
+
+
+@pytest.mark.parametrize("fault", [
+    None, "foreign_launch", "wrong_receipt", "duplicated_output", "missing_receipt", "swapped",
+    "reused", "wrong_bytes", "wrong_inode", "overlap", "foreign_inspection", "replaced",
+])
+def test_receipt_requires_actual_parent_and_artifact(tmp_path, fault):
+    project = tmp_path / "repo"
+    project.mkdir()
+    path = project / "candidate.py"
+    path.write_bytes(b"value = 1")
+    runtime = runtime_binding()
+    runtime.workspace_stamp = (1, 2)
+    runtime.matches_workspace = lambda cwd: cwd == project
+    events = validation.CommandEvents()
+    events._launch = "d" * 32
+    events._observed_workspace = project
+    events._artifact = path
+    events._approved = validation._source(path)
+    events._inspection = "/usr/bin/git show HEAD:candidate.py"
+    events._baseline = True
+    inspect = item("in_progress", command=events._inspection, id="item_0")
+    events.observe("item.started", inspect, unbound_turn=fault == "foreign_inspection")
+    ended = dict(inspect, status="completed", exit_code=0, aggregated_output="value = 1")
+    if fault != "overlap":
+        events.observe("item.completed", ended)
+    rows = []
+    tokens = ("a" * 64, ("a" if fault == "reused" else "b") * 64)
+    for index, token in enumerate(tokens, 1):
+        key = f"item_{index}"
+        events.observe("item.started", item("in_progress", id=key))
+        if index == 1 and fault == "overlap":
+            events.observe("item.completed", ended)
+        marker = "orch-receipt=" + token
+        if fault == "swapped":
+            marker = "orch-receipt=" + ("b" if index == 1 else "a") * 64
+        if index == len(tokens):
+            path.write_bytes(b"value = 2")
+            marker = {"wrong_receipt": "orch-receipt=" + "c" * 64, "missing_receipt": "passed",
+                      "duplicated_output": marker + "\n" + marker}.get(fault, marker)
+        events.observe("item.completed", item("completed", exit_code=0, id=key, aggregated_output=marker))
+        digest, identity = validation._source(path)
+        stamp = " ".join(map(str, identity))
+        launch = "e" * 32 if fault == "foreign_launch" else events._launch
+        captured = "9" * 64 if fault == "wrong_bytes" else digest
+        actual = "1 2 3" if fault == "wrong_inode" else stamp
+        rows.append(f"{index} {100 + index} 0 {digest} exit {stamp} {launch} {token} {captured} {actual}")
+    if fault == "replaced":
+        replacement = project / "other"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    events._executor = [*rows, "done 2"]
+    record = events.record(runtime, project, role="worker", run_id=1, task_id=1, attempt_id=2,
+                           workspace_id=(1, 2), root_session_id="root", terminal="ok", valid=True)
+    assert [row["exit_code"] for row in record["commands"]] == [0, 0]
+    assert [row["termination"] for row in record["commands"]] == ["unknown" if fault else "exit"] * 2
+    if fault:
+        assert "executor_attribution_unverified" in record["diagnostics"]
+    else:
+        assert record["inspection"]["item_id"] == "item_0"
+
+
+@pytest.mark.parametrize("exposed", ["observer", "log"])
+def test_private_observer_files_cannot_be_mounted(tmp_path, exposed):
+    project = tmp_path / "project"
+    project.mkdir()
+    other = tmp_path / "mounted"
+    other.mkdir()
+    argv = ["--ro-bind", str(tmp_path / "runtime"), str(validation.RUNTIME), "--bind", str(other), "/extra"]
+    observer = (other if exposed == "observer" else tmp_path) / "observer"
+    log = (other if exposed == "log" else tmp_path) / "host.log"
+    with pytest.raises(ValueError, match="exposed"), validation.CommandEvents().observed_launch(
+            argv, project, observer=observer, artifact=project / "candidate.py", log=log):
+        pytest.fail("private files would be visible")

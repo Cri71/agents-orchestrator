@@ -24,6 +24,7 @@ static struct {
     bool started;
     bool python;
     char reason[16];
+    char receipt[224];
     char digest[65];
     struct stat artifact;
 } processes[4096];
@@ -132,6 +133,20 @@ static void check_loader(pid_t pid) {
         require(strncmp(env+i, "LD_", 3) && strncmp(env+i, "GCONV_PATH=", 11), "loader override");
 }
 
+// The trusted parent seals this descriptor after reaping the test child.
+// A marker printed by the test alone has no matching parent descriptor.
+static void read_receipt(pid_t pid, char *receipt, size_t capacity) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/fd/198", pid);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    require(fd >= 0 && fcntl(fd, F_GET_SEALS) == seals, "unsealed parent receipt");
+    ssize_t length = read(fd, receipt, capacity);
+    close(fd);
+    require(length > 0 && (size_t)length < capacity &&
+        strspn(receipt, "0123456789abcdef -") == (size_t)length, "invalid parent receipt");
+}
+
 int main(int argc, char **argv) {
     require(argc >= 7 && strcmp(argv[5], "--") == 0, "usage: observer WORKSPACE RUNTIME_DIR ARTIFACT LOG -- EXEC");
     int fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -194,7 +209,11 @@ int main(int argc, char **argv) {
                 // A signal to the wrapper cannot establish what happened to its child.
                 if (WIFSIGNALED(status))
                     snprintf(processes[i].reason, sizeof(processes[i].reason), "wrapper_sig%d", WTERMSIG(status));
-                fprintf(log, "%u %d %d %s %s\n", processes[i].sequence, pid, code, after, processes[i].reason);
+                const struct stat *bound = &processes[i].artifact;
+                fprintf(log, "%u %d %d %s %s %lu %lu %lld %s\n", processes[i].sequence, pid, code,
+                    after, processes[i].reason, (unsigned long)bound->st_dev, (unsigned long)bound->st_ino,
+                    (long long)bound->st_ctim.tv_sec * 1000000000 + bound->st_ctim.tv_nsec,
+                    processes[i].receipt);
                 require(fflush(log) == 0, "write observed exit");
             }
             if (pid == root) {
@@ -257,6 +276,7 @@ int main(int argc, char **argv) {
                 strspn(name + 5, "abcdefghijklmnopqrstuvwxyz0123456789") == strlen(name + 5) - 1) {
                 name[strlen(name)-1] = 0;
                 strcpy(processes[i].reason, name + 5);
+                read_receipt(pid, processes[i].receipt, sizeof(processes[i].receipt));
             } else {
                 strcpy(processes[i].reason, "unknown");
             }

@@ -286,7 +286,8 @@ async def test_supervisor_abort_preserves_completed_launcher_exit(cfg, monkeypat
     result = await run_agent(Strict(cfg), AgentProfile("claude"),
                              "print('broken'); raise SystemExit(3)", cfg.cwd, 5, 5)
     assert result.status == "failed"
-    assert result.exit_code == 3 and result.facts.termination == "exit"
+    expected_exit = 3
+    assert result.exit_code == expected_exit and result.facts.termination == "exit"
 
 
 async def test_exec_format_error_is_not_command_not_found(cfg):
