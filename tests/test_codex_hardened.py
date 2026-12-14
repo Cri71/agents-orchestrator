@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from test_codex_rules import A, codex_setup, reviewed_runtime, rules, saved_login  # noqa: F401
-from test_public_validation import public_test_bundle  # noqa: F401
+from test_public_validation import observer, public_test_bundle  # noqa: F401
 
 from orch import (
     attestations,
@@ -26,6 +26,7 @@ from orch import (
     provider_policy,
     provider_transport,
     public_validation,
+    routing_usage,
 )
 from orch.agents import ClaudeBackend, run_agent
 from orch.config import Config
@@ -200,7 +201,26 @@ def test_closed_parent_requires_pinned_code_mode_host(tmp_path, present):
         codex_hardened.ClosedParent.inspect(executable)
 
 
-@pytest.mark.parametrize("validation_mode", ["off", "pass", "fail", "claim"])
+def instrument_validator(validation_mode, request, monkeypatch, tmp_path):
+    if validation_mode not in ("off", "claim"):
+        binary_observer = request.getfixturevalue("observer")
+        original = codex_rules.Backend.launcher
+
+        @contextmanager
+        def instrument(self, args, cwd, *, read_only):
+            with original(self, args, cwd, read_only=read_only) as (argv, fds):
+                if self.validation_events is None:
+                    yield argv, fds
+                    return
+                with self.validation_events.observed_launch(
+                        argv, cwd, observer=binary_observer, artifact=cwd / "candidate.py",
+                        log=tmp_path / f"observer-{read_only}.log") as traced:
+                    yield traced, fds
+
+        monkeypatch.setattr(codex_rules.Backend, "launcher", instrument)
+
+
+@pytest.mark.parametrize("validation_mode", ["off", "pass", "fail", "claim", "exit137", "signal"])
 async def test_closed_parent_rules_with_scoped_receipt(
     rules, saved_login, reviewed_runtime, candidate_policy, tmp_path, monkeypatch, capsys,  # noqa: F811
     validation_mode, request,
@@ -229,6 +249,10 @@ async def test_closed_parent_rules_with_scoped_receipt(
             "    got = subprocess.check_output([sys.executable, '-c', "
             "'from candidate import value; print(value)'], cwd=tmp_path, text=True)\n"
             f"    assert got.strip() == {str(2 if validation_mode == 'pass' else 3)!r}\n")
+        if validation_mode in ("exit137", "signal"):
+            action = "os._exit(137)" if validation_mode == "exit137" else "os.kill(os.getpid(), 9)"
+            (workspace / "test_public.py").write_text(
+                f"import os\nprint('orch:timeout', flush=True)\n{action}\n")
         cfg = replace(cfg, public_validation=selected)
         validation_flags = ["--validation-bundle", str(selected.path),
                             "--approve-validation-bundle", selected.sha256, "--validation-test", "test_public.py"]
@@ -307,6 +331,7 @@ async def test_closed_parent_rules_with_scoped_receipt(
         "--registry", str(trusted_registry), "-C", str(workspace),
         "--evidence-db", str(evidence), "--evidence-archive", str(archive), "fixture plan request",
     ]
+    instrument_validator(validation_mode, request, monkeypatch, tmp_path)
     before = workspace_manifest(workspace)
     assert await asyncio.to_thread(cli.main, command) == 0, capsys.readouterr()
     assert (workspace / "candidate.py").read_text() == "value = 2\n"
@@ -335,8 +360,13 @@ async def test_closed_parent_rules_with_scoped_receipt(
                 item, = report["commands"]
                 assert report["state"] == "observed" and item["process_started"] is True
                 assert report["diagnostics"] == ["matched_command_pair"]
-                assert item["exit_code"] == (0 if validation_mode == "pass" else 1)
-                assert item["output_present"] is True
+                assert item["exit_code"] == {"pass": 0, "fail": 1, "exit137": 137, "signal": 137}[validation_mode]
+                if validation_mode in ("pass", "fail"):
+                    assert item["output_present"] is True
+                assert item["termination"] == ("signal" if validation_mode == "signal" else "exit"), report
+                assert item["artifact_sha256"] == sha256(b"value = 2\n").hexdigest()
+                assert facts["process"]["termination"] == "exit"
+                assert routing_usage._attempt(row)["launcher_termination"] == "exit"
     with closing(Store(evidence, read_only=True)) as store:
         (record, labels), = validated_records(store.conn)
         assert record["provenance"] == "synthetic" and labels == []

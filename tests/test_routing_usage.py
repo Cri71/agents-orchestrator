@@ -56,6 +56,7 @@ def test_run_report_preserves_zero_and_separates_requested_from_served(tmp_path)
     assert attempt["actual_profile"] == attempt["provider_served"]
     assert attempt["input_tokens"] == attempt["cached_input_tokens"] == attempt["output_tokens"] == 0
     assert attempt["timing"] == "measured"
+    assert attempt["launcher_termination"] == "unknown"
     decision, = data["decisions"]
     assert decision["baseline_profile"] == attempt["requested"]
     assert decision["alternatives"][0]["admitted"] is True
@@ -413,3 +414,20 @@ def test_review_unsupported_store_schema_returns_compatibility_error(tmp_path, c
     assert main(["--db", str(path), "routing", "usage", "--run-id", str(run), "--json"]) == 2
     assert "unsupported execution Store schema 99" in capsys.readouterr().err
     assert path.read_bytes() == before
+
+@pytest.mark.parametrize(("cause", "code", "expected"), [
+    ("signal", 137, "unknown"), ("signal", -9, "signal"), ("exit", 137, "exit"),
+    ("timeout", 124, "unknown"), (None, 124, "unknown"), ("exit", -9, "unknown"),
+])
+def test_usage_termination_needs_consistent_process_evidence(cause, code, expected):
+    store, run = _db(":memory:")
+    try:
+        row = dict(store.attempts(run)[0])
+        row["exit_code"] = code
+        facts = json.loads(row["result_json"])
+        facts["_execution_facts"]["process"].update(
+            status="failed", source="monotonic_subprocess_boundary", termination=cause)
+        row["result_json"] = json.dumps(facts)
+        assert _attempt(row)["launcher_termination"] == expected
+    finally:
+        store.close()

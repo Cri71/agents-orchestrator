@@ -2,6 +2,9 @@
 
 import io
 import json
+import os
+import signal
+import subprocess
 import zipfile
 from hashlib import sha256
 from importlib.metadata import distribution
@@ -114,19 +117,21 @@ def item(status, **details):
 
 
 @pytest.mark.parametrize("form", ["{}", "/bin/bash -lc {}", "/usr/bin/bash -lc {}", "/usr/bin/bash -c {}"])
-@pytest.mark.parametrize("code", [0, 1, 125])
+@pytest.mark.parametrize("code", [0, 1, 124, 125, 127, 137])
 def test_root_command_evidence_preserves_bounded_exit_outcome(code, form, tmp_path):
     events = validation.CommandEvents()
     start = {**item("in_progress"), "command": form.format(validation.COMMAND)}
     events.observe("item.started", start)
     events.observe("item.completed", {**start, "status": "completed" if code == 0 else "failed",
-                                      "exit_code": code, "aggregated_output": "sensitive candidate output"})
+                                      "exit_code": code, "termination": "timeout",
+                                      "aggregated_output": "sensitive candidate output orch:timeout"})
     runtime = validation.Runtime(validation.Selection(Path("/reviewed.zip"), "b" * 64, ("test_public.py",)),
                                  tmp_path, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
     record = events.record(runtime, tmp_path, role="reviewer", run_id=1, attempt_id=2,
                            terminal="completed", valid=True)
     command, = record["commands"]
     assert command["exit_code"] == code and command["process_started"] is True
+    assert command["termination"] == "unknown"
     assert command["output_present"] is True and "sensitive" not in json.dumps(record)
     assert record["state"] == "observed"
 
@@ -299,3 +304,174 @@ def test_supplementary_uses_the_same_exact_shell_protocol():
     command = "git diff --no-ext-diff HEAD -- candidate.py"
     assert validation.matches_command(f"/usr/bin/bash -c '{command}'", command)
     assert not validation.matches_command(f"/usr/bin/bash -c '{command}; true'", command)
+
+
+@pytest.fixture
+def observer(tmp_path):
+    binary = tmp_path / "observer"
+    source = Path(__file__).resolve().parents[1] / "tools/observe-validation.c"
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)], check=True)
+    return binary
+
+
+@pytest.mark.parametrize("kind", ["public", "symlink", "fifo"])
+def test_observer_log_requires_private_regular_file(tmp_path, kind):
+    project = tmp_path / "project"
+    project.mkdir()
+    log = tmp_path / "host.log"
+    events = validation.CommandEvents()
+    argv = ["--ro-bind", str(tmp_path / "runtime"), str(validation.RUNTIME)]
+    with events.observed_launch(argv, project, observer=tmp_path / "observer",
+                                artifact=project / "candidate.py", log=log):
+        if kind == "public":
+            log.write_text("done 0\n")
+            log.chmod(0o644)
+        elif kind == "symlink":
+            target = tmp_path / "other.log"
+            target.write_text("done 0\n")
+            target.chmod(0o600)
+            log.symlink_to(target)
+        else:
+            os.mkfifo(log)
+    assert events._executor == []
+    assert "executor_unavailable" in events.diagnostics
+
+
+def test_observer_preserves_launcher_signal(tmp_path, observer):
+    script_dir = tmp_path / "runtime" / "bin"
+    script_dir.mkdir(parents=True)
+    (script_dir / "orch-validate").touch()
+    (script_dir.parent / "run.py").touch()
+    log = tmp_path / "host.log"
+    argv = [observer, tmp_path, script_dir.parent, tmp_path / "candidate.py", log,
+            "--", "/bin/sh", "-c", "kill -TERM $$"]
+    result = subprocess.run(argv, env={}, timeout=10, capture_output=True, check=False)
+    assert result.returncode == -signal.SIGTERM, result
+    assert log.read_text() == "done 0\n"
+
+
+@pytest.mark.parametrize("fault", ["writable_runtime", "artifact_replaced"])
+def test_observer_refuses_runtime_or_artifact_drift(tmp_path, public_test_bundle, observer, fault):
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "candidate.py"
+    artifact.write_text("value = 1\n")
+    test = project / "test_public.py"
+    test.write_text(
+        "from pathlib import Path\n"
+        "def test_fixture():\n"
+        "    original = Path('candidate.py')\n"
+        "    replacement = Path('replacement.py')\n"
+        "    replacement.write_bytes(original.read_bytes())\n"
+        "    replacement.replace(original)\n"
+    )
+    runtime = validation.Runtime.inspect(public_test_bundle, project)
+    with runtime.mounts(project) as mounts:
+        if fault == "writable_runtime":
+            mounts[0] = "--bind"
+        log = tmp_path / "host.log"
+        argv = [observer, project, mounts[1], artifact, log, "--",
+                "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+                "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+                "--bind", project, project, "--chdir", project, *mounts, "--clearenv", "--", validation.COMMAND]
+        result = subprocess.run(argv, env={}, timeout=10, capture_output=True, check=False)
+    assert result.returncode == 125, result
+    error = b"validator identity" if fault == "writable_runtime" else b"validator artifact identity"
+    assert error in result.stderr, result
+    assert log.read_bytes() == b""
+
+
+def test_validator_kernel_collision_matrix(tmp_path, public_test_bundle, observer, monkeypatch):
+    # Real sandbox and test processes. Only the enclosing native events are simulated here.
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "candidate.py"
+    artifact.write_text("value = 1\n")
+    test = project / "test_public.py"
+    test.write_text("")
+    monkeypatch.setattr(validation, "TIMEOUT", 2)
+    runtime = validation.Runtime.inspect(public_test_bundle, project)
+    cases = [
+        ("import os; os._exit(124)", 124, "exit"),
+        ("import time; time.sleep(30)", 124, "timeout"),
+        ("import os; os._exit(137)", 137, "exit"),
+        ("import os; os.kill(os.getpid(), 9)", 137, "signal"),
+        ("import os; os.kill(os.getppid(), 9)", 137, "unknown"),
+        ("import os; os._exit(125)", 125, "exit"),
+        (None, 125, "unavailable"),
+    ]
+    with runtime.mounts(project) as mounts:
+        argv = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+                "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+                "--ro-bind", str(project), str(project), "--chdir", str(project), *mounts,
+                "--clearenv", "--", validation.COMMAND]
+        for index, (script, code, cause) in enumerate(cases):
+            if script is None:
+                test.unlink()
+            else:
+                test.write_text(script + "\n")
+            events = validation.CommandEvents()
+            with events.observed_launch(argv, project, observer=observer, artifact=artifact,
+                                        log=tmp_path / f"host-{index}") as traced:
+                events.observe("item.started", item("in_progress"))
+                process = subprocess.run(traced, env={}, timeout=10, capture_output=True, check=False)
+            assert process.returncode == code, process
+            events.observe("item.completed", item("failed", exit_code=code))
+            result = events.record(runtime, project, role="worker", run_id=1, attempt_id=2, task_id=3,
+                                   workspace_id=runtime.workspace_stamp, root_session_id="root", terminal="ok", valid=True)
+            command, = result["commands"]
+            assert command["termination"] == cause, result
+            if cause == "unknown":
+                assert "wrapper_sig9" in (tmp_path / f"host-{index}").read_text()
+                assert "executor_attribution_unverified" in result["diagnostics"]
+            else:
+                assert command["signal"] == (9 if cause == "signal" else None)
+
+
+@pytest.mark.parametrize("problem", ["wrong_exit", "duplicate", "truncated", "wrong_signal", "bad_digest",
+                                     "wrong_sequence", "extra_command", "unrelated_command", "unsupported",
+                                     "overlap", "duplicate_pid", "launcher_failed"])
+def test_invalid_host_evidence_keeps_native_code_unknown(problem, tmp_path):
+    events = validation.CommandEvents()
+    events.observe("item.started", item("in_progress"))
+    if problem == "overlap":
+        events.observe("item.started", item("in_progress", id="item_2"))
+    events.observe("item.completed", item("failed", exit_code=137))
+    line = f"1 100 137 {'a' * 64} sig9"
+    rows = [line, "done 1"]
+    if problem == "overlap":
+        events.observe("item.completed", item("failed", exit_code=137, id="item_2"))
+        rows = [line, "2 101" + line[5:], "done 2"]
+    elif problem == "duplicate_pid":
+        events.observe("item.started", item("in_progress", id="item_2"))
+        events.observe("item.completed", item("failed", exit_code=137, id="item_2"))
+        rows = [line, "2" + line[1:], "done 2"]
+    elif problem == "unrelated_command":
+        events.observe("item.started", item("in_progress", id="item_2", command="git status"))
+        events.observe("item.completed", item("completed", id="item_2", command="git status", exit_code=0))
+    elif problem == "launcher_failed":
+        pass
+    elif problem == "extra_command":
+        events.observe("item.started", item("in_progress", id="item_2", command=validation.COMMAND + " || true"))
+    elif problem == "duplicate":
+        rows.insert(0, line)
+    elif problem == "truncated":
+        rows.pop()
+    else:
+        before, after = {"wrong_exit": ("137", "9"), "wrong_signal": ("sig9", "sig8"),
+                         "bad_digest": ("aaa", "z"), "wrong_sequence": ("1 ", "2 "),
+                         "unsupported": ("sig9", "claim")}[problem]
+        rows[0] = line.replace(before, after)
+    events._executor = rows
+    events._observed_workspace = tmp_path
+    runtime = runtime_binding()
+    runtime.workspace_stamp = (1, 2)
+    runtime.matches_workspace = lambda cwd: cwd == tmp_path
+    record = events.record(runtime, tmp_path, role="worker", run_id=1, attempt_id=2, task_id=3,
+                           workspace_id=(1, 2), root_session_id="root",
+                           terminal="failed" if problem == "launcher_failed" else "ok", valid=True)
+    assert "executor_attribution_unverified" in record["diagnostics"]
+    assert [(cmd["termination"], cmd["exit_code"]) for cmd in record["commands"]] == (
+        [("unknown", 137)] * (2 if problem in ("overlap", "duplicate_pid") else 1))

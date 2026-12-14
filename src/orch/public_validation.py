@@ -33,6 +33,9 @@ MAX_ENTRIES = 8192
 SCRATCH_LIMIT = 128 * 1024 * 1024
 WHEEL_NAME = re.compile(r"([a-zA-Z0-9_]+)-[^/\\]+\.whl")
 MAX_RECORDS = 32
+MAX_EXECUTOR_BYTES = 4096
+EXECUTOR_FIELDS = 5
+LINUX_MAX_SIGNAL = 64
 MAX_COMMAND_DIAGNOSTIC_LENGTH = 512
 TIMEOUT = 120
 
@@ -242,14 +245,36 @@ if sys.argv[1:] != ["--run-tests"]:
     # Probe the authorised storage directly so tempfile cannot fall back.
     with tempfile.TemporaryDirectory(dir={str(SCRATCH)!r}):
         pass
-    with subprocess.Popen([sys.executable, "-I", "-B", __file__, "--run-tests"],
-                          stdin=subprocess.DEVNULL, start_new_session=True) as child:
+    # Only the isolated parent sets its own kernel task name. The host
+    # observer checks this PID's exec chain and wait status at exit.
+    import ctypes
+
+    def finish(code, reason):
+        ctypes.CDLL(None).prctl(15, ("orch:" + reason).encode(), 0, 0, 0)  # PR_SET_NAME
+        sys.exit(code)
+
+    workspace = Path({str(workspace)!r})
+    for name in {tests!r}:
+        path = workspace / name
+        if not path.is_file() or path.resolve() != path:
+            finish(125, "missing")
+    try:
+        process = subprocess.Popen([sys.executable, "-I", "-B", __file__, "--run-tests"],
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    except (FileNotFoundError, PermissionError):
+        finish(1, "missing")
+    except OSError:
+        finish(1, "spawn")
+    with process as child:
         try:
             code = child.wait(timeout={TIMEOUT})
         except subprocess.TimeoutExpired:
             os.killpg(child.pid, signal.SIGKILL)
-            code = 124
-        sys.exit(code if code >= 0 else 128 - code)
+            child.wait()
+            finish(124, "timeout")
+        if code < 0:
+            finish(128 - code, "sig" + str(-code))
+        finish(code, "exit")
 
 sys.path.insert(0, {str(RUNTIME / 'site')!r})
 import pytest
@@ -300,6 +325,82 @@ class CommandEvents:
         self.entries = {}
         self.invalid = False
         self.diagnostics = set()
+        self._executor = None
+        self._observed_workspace = None
+        self._overlap = False
+        self._unexpected = False
+
+    @contextmanager
+    def observed_launch(self, argv, workspace, *, observer, artifact, log):
+        """Operator instrumentation around one already constructed hardened launcher.
+
+        All paths are trusted host inputs. The log must be fresh, private and
+        outside every sandbox mount. No descriptor is passed to the validator.
+        """
+        if (artifact.parent != workspace or log.is_relative_to(workspace) or observer.is_relative_to(workspace)
+                or any(not path.is_absolute() or path.resolve() != path for path in (workspace, log, observer))):
+            raise ValueError("invalid observer path")
+        if self._executor is not None or self.entries or os.path.lexists(log):
+            raise ValueError("validation observation must be invocation-local")
+        mounts = [argv[i + 1] for i in range(len(argv) - 2)
+                  if argv[i] == "--ro-bind" and argv[i + 2] == str(RUNTIME)]
+        if len(mounts) != 1:
+            raise ValueError("missing unique validation mount")
+        self._executor = []
+        self._observed_workspace = workspace
+        try:
+            yield [str(observer), str(workspace), mounts[0], str(artifact), str(log), "--", *argv]
+        finally:
+            try:
+                fd = os.open(log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                            or info.st_nlink != 1 or info.st_mode & 0o077):
+                        self.diagnostics.add("executor_unavailable")
+                    else:
+                        data = stream.read(MAX_EXECUTOR_BYTES + 1)
+                        if len(data) <= MAX_EXECUTOR_BYTES and data.endswith(b"\n"):
+                            self._executor = data.decode("ascii").splitlines()
+            except (OSError, UnicodeError):
+                self.diagnostics.add("executor_unavailable")
+
+    def _correlate(self, commands):
+        if (not commands or self._overlap or self._unexpected or self.diagnostics or
+                len(self._executor) != len(commands) + 1 or self._executor[-1] != f"done {len(commands)}"):
+            return False
+        observations = []
+        pids = set()
+        for index, command in enumerate(commands, 1):
+            fields = self._executor[index - 1].split()
+            if len(fields) != EXECUTOR_FIELDS:
+                return False
+            sequence, pid, code, digest, reason = fields
+            if (sequence != str(index) or not re.fullmatch("[1-9][0-9]{0,9}", pid)
+                    or pid in pids or not provider_policy.SHA256.fullmatch(digest)
+                    or command["process_started"] is not True
+                    or code != str(command["exit_code"])):
+                return False
+            signal = None
+            if reason == "exit":
+                cause = "exit"
+            elif reason == "timeout" and code == "124":
+                cause = "timeout"
+            elif reason == "missing" and code in ("125", "1"):
+                cause = "unavailable"
+            elif reason == "spawn" and code == "1":
+                cause = "launch_failed"
+            elif (re.fullmatch(r"sig[1-9][0-9]?", reason) and int(reason[3:]) <= LINUX_MAX_SIGNAL
+                  and command["exit_code"] == 128 + int(reason[3:])):
+                cause, signal = "signal", int(reason[3:])
+            else:
+                return False
+            pids.add(pid)
+            observations.append({"termination": cause, "signal": signal, "artifact_sha256": digest,
+                                 "executor_pid": int(pid), "termination_source": "linux_validator_wait"})
+        for command, observation in zip(commands, observations, strict=True):
+            command.update(observation)
+        return True
 
     def _reject(self, reason):
         self.diagnostics.add(reason)
@@ -314,6 +415,7 @@ class CommandEvents:
             return
         command = item.get("command")
         if not matches_command(command, COMMAND):
+            self._unexpected = True
             if previous is not None:
                 self._reject("command_identity_mismatch")
             elif (isinstance(command, str) and len(command) <= MAX_COMMAND_DIAGNOSTIC_LENGTH
@@ -336,6 +438,7 @@ class CommandEvents:
             return
         status = item.get("status")
         if kind == "item.started" and previous is None and status == "in_progress" and item.get("exit_code") is None:
+            self._overlap |= any(result is None for _, _, result in self.entries.values())
             self.entries[key] = time.monotonic(), command, None
         elif kind == "item.completed" and previous is not None and previous[2] is None:
             self._complete(key, previous, item)
@@ -376,7 +479,15 @@ class CommandEvents:
                 "output_present": None,
             })) for key, (_, _, result) in self.entries.items()]
             state = "observed" if commands else "missing"
+        for command in commands:
+            command["termination"] = "unknown"
         diagnostics = self.diagnostics.copy()
+        if self._executor is not None and (
+                terminal != "ok" or not root_session_id or not attempt_id or not run_id or role not in ("worker", "reviewer")
+                or (role == "worker" and not task_id) or (role == "reviewer" and task_id is not None)
+                or cwd != self._observed_workspace or workspace_id != runtime.workspace_stamp
+                or not runtime.matches_workspace(cwd) or not self._correlate(commands)):
+            diagnostics.add("executor_attribution_unverified")
         if not valid:
             diagnostics.add("invocation_binding_unverified")
         if any(result is None for _, _, result in self.entries.values()):
