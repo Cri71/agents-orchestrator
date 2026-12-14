@@ -90,6 +90,7 @@ The JSON request is a single object with these required fields.
 | `class`, `goal`, `workspace`, `base` | `defect` or `maintenance`, request text, absolute checkout path and full Git HEAD |
 | `source`, `baseline_sha256`, `baseline_failure` | Root module filename, initial byte digest and Boolean requiring an observed pre-edit exit 1 |
 | `test`, `test_sha256` | Frozen public test filename and byte digest |
+| `runtime_contract` | Explicit `codex-0.177.4-linux-musl-v1` for a 0.177.4 case. Omission selects the existing `codex-0.174.0-linux-musl-v1` contract. |
 | `revision`, `record_sha256` | Installed archive revision and deployed orch dist-info RECORD digest from trusted release verification |
 | `policy_sha256`, `bundle_sha256`, `observer_sha256` | Canonical provider policy digest and approved bundle and observer byte digests |
 | `resources` | Object mapping `rollback.whl`, `rollback-report.json`, `runner.py`, `inputs` and `expected` to their byte digests |
@@ -133,9 +134,10 @@ tool, overlapping action or missing trusted validation evidence stops progressio
    Check production fingerprints, seal inventory, storage headroom and recent
    errors. No production writer or training ingestion is part of the window.
 2. **Operator checks eligibility without a model.** Confirm the installed
-   revision, reviewed Registry, no-refresh account binding and Codex 0.174.0
-   binary SHA-256
-   `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f`.
+   revision, reviewed Registry, no-refresh account binding, and the reviewed binary and companion digests
+   for the selected [runtime contract](codex-runtime-qualification.md).
+   Set `ORCH_CODEX_BIN` to the explicit binary path and match the case and
+   policy contract. For 0.177.4, obtain the fresh scoped receipt in step 3.
    Run isolation and [public validation checks](public-validation.md) for
    both roles. Follow the [provider procedure](hardened-subscription.md)
    after authorisation. Corroborate fresh Windows and WSL DNS answers, verify
