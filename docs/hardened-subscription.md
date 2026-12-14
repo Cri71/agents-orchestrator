@@ -1,5 +1,7 @@
 # Hardened subscription execution
 
+See the [proposed routine Rules procedure](routine-rules.md) for ordinary operating windows and their separate approval limits.
+
 The closed parent integrates with the existing Codex Rules invocation. The disposable
 Supervisor rehearsal and credential-free native probe establish the local boundary.
 Genuine subscription transport, hardened receipt issuance and production dispatch
