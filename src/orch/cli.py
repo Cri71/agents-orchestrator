@@ -562,6 +562,8 @@ def main(argv: list[str] | None = None, *, supervisor_factory=None) -> int:
         return 2
     try:
         if args.cmd == "run":
+            if supervisor_factory is None:
+                return cmd_run(args, store)
             return cmd_run(args, store, supervisor_factory=supervisor_factory)
         if args.cmd == "runs":
             return cmd_runs(args, store)
