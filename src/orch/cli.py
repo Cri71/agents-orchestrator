@@ -476,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
 READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, supervisor_factory=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
                 "export", "models", "routing",
@@ -562,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         if args.cmd == "run":
-            return cmd_run(args, store)
+            return cmd_run(args, store, supervisor_factory=supervisor_factory)
         if args.cmd == "runs":
             return cmd_runs(args, store)
         if args.cmd == "show":
@@ -855,7 +855,7 @@ def cmd_calibration(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace, store: Store) -> int:
+def cmd_run(args: argparse.Namespace, store: Store, *, supervisor_factory=None) -> int:
     prompt = args.prompt
     if prompt == "-":
         prompt = sys.stdin.read().strip()
@@ -966,7 +966,8 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
             return 2
         from .supervisor import Supervisor
 
-        sup = Supervisor(cfg, store, log=lambda line: console.print(line, markup=False, highlight=False))
+        factory = supervisor_factory or Supervisor
+        sup = factory(cfg, store, log=lambda line: console.print(line, markup=False, highlight=False))
         try:
             run_id = asyncio.run(sup.run(prompt))
         except KeyboardInterrupt:

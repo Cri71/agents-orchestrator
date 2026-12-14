@@ -1,0 +1,218 @@
+"""Installed Rules path with disposable Stores, approvals and transport."""
+
+import json
+import shutil
+import socket
+import subprocess
+import time
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+from test_codex_hardened import (  # noqa: F401
+    candidate_policy,
+    codex_setup,
+    fixture_code_mode_host,
+    observer,
+    public_test_bundle,
+    rules,
+    saved_login,
+    write_policy,
+)
+
+from orch import codex_capability, provider_transport, public_validation, registry, routine
+from orch.evidence_archive import verify
+from orch.store import Store
+
+
+def prepare_fake(binary, mode, monkeypatch):
+    source = binary.read_text()
+    start = source.index('elif role == "planner":\n')
+    end = source.index('\nif mode in ("unknown-event"', start)
+    source = source[:start] + '''
+elif role == "planner":
+    name = "bad.py" if FAULT == "owner" else "candidate.py"
+    answer = json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
+                                    "files": [name], "depends_on": []}]})
+else:
+    import subprocess
+    import shlex
+
+    def execute(index, command):
+        item = {"id": f"item_{index}", "type": "command_execution",
+                "command": "/usr/bin/bash -c " + shlex.quote(command)}
+        emit("item.started", item={**item, "status": "in_progress"})
+        result = subprocess.run(["/usr/bin/bash", "-c", command], capture_output=True, text=True, timeout=30,
+                                env={"PATH": "/usr/bin:/bin", "GIT_OPTIONAL_LOCKS": "0"})
+        output = result.stdout if FAULT != "claim" else "I observed a normal exit"
+        emit("item.completed", item={**item, "status": "completed" if result.returncode == 0 else "failed",
+                                    "exit_code": result.returncode, "aggregated_output": output})
+
+    validator = "/orch-public-validation/bin/orch-validate"
+    if role == "worker":
+        execute(1, "/usr/bin/git show HEAD:candidate.py")
+        execute(2, validator)
+        if FAULT == "overlap":
+            emit("item.started", item={"type":"file_change", "id":"item_3", "status":"in_progress",
+                 "changes":[{"kind":"update","path":"candidate.py"}]})
+            execute(9, validator)
+        Path("candidate.py").write_text("value = 3" if FAULT == "failed" else "value = 2")
+        emit("item.completed", item={"type":"file_change", "id":"item_3", "status":"completed",
+             "changes":[{"kind":"update","path":"candidate.py"}]})
+        if FAULT != "missing":
+            execute(4, validator)
+        if FAULT == "replaced":
+            Path("other").write_text("value = 2")
+            Path("other").replace("candidate.py")
+    else:
+        try:
+            Path("candidate.py").write_text("forbidden")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("reviewer has write access")
+        execute(1, "/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- candidate.py")
+        execute(2, validator)
+    answer = "APPROVE"
+'''.replace("FAULT", repr(mode)) + source[end:]
+    binary.write_text(source)
+    binary.with_suffix(".scenario").write_text(json.dumps({"version": "0.174.0"}))
+    contract = replace(codex_capability.CONTRACTS["0.174.0"], binary_sha256=sha256(binary.read_bytes()).hexdigest())
+    monkeypatch.setitem(codex_capability.CONTRACTS, "0.174.0", contract)
+
+
+@pytest.fixture
+def fake_operator(tmp_path, rules, candidate_policy, saved_login, monkeypatch):  # noqa: F811
+    cfg, snapshot, binary = rules
+    project = cfg.cwd
+    project.chmod(0o700)
+    cfg.registry_path.unlink()
+    case = tmp_path / "operator"
+    case.mkdir(mode=0o700)
+    (case / "home").mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(case / "home"))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", str(binary))
+    monkeypatch.setenv("ORCH_CODEX_BIN", str(binary))
+    saved_login.write_text("synthetic hardened login")
+    helper = binary.parents[1] / "codex-resources/bwrap"
+    helper.parent.mkdir(exist_ok=True)
+    helper.write_text("#!/bin/sh\nexit 1\n")
+    helper.chmod(0o700)
+    fixture_code_mode_host(binary, monkeypatch)
+
+    def dial(address):
+        assert address == "1.1.1.1"
+        left, right = socket.socketpair()
+        with right:
+            right.sendall(b"fixture upstream")
+        return left
+
+    monkeypatch.setattr(provider_transport, "_dial", dial)
+    _, policy = candidate_policy
+    policy["reviewed_at"] = int(time.time())
+    policy["expires_at"] = policy["reviewed_at"] + routine.POLICY_SECONDS
+    approved = write_policy(case / "policy.json", policy)
+    return project, binary, snapshot, case, approved
+
+
+@pytest.fixture
+def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noqa: F811
+    project, binary, snapshot, case, approved = fake_operator
+    shutil.copy2(observer, case / "observer")
+    shutil.copy2(public_test_bundle.path, case / "bundle.zip")
+    data = snapshot.as_dict()
+    model = data["models"][0]
+    model["pricing"][0].update(input="0.25", output="2")
+    snapshot = registry.parse(data)
+    monkeypatch.setattr(routine, "REGISTRY", snapshot.content_hash)
+    monkeypatch.setattr(routine, "PROFILE", "codex:gpt-example-2026-11-01:high")
+    (case / "registry.json").write_text(snapshot.payload)
+    source = project / "candidate.py"
+    source.write_text("value = 1")
+    test = project / "test_public.py"
+    test.write_text("import candidate\ndef test_public(): assert candidate.value == 2\n")
+    git = ["/usr/bin/git", "-C", str(project)]
+    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=fixture", "-c", "user.email=test@invalid",
+                                                "commit", "-qm", "baseline"]):
+        subprocess.run([*git, *args], check=True)
+    with ZipFile(case / "rollback.whl", "w") as wheel:
+        wheel.writestr("orch/data/source-revision.txt", "0" * 40)
+    revision = routine.gitutil.orch_commit() or "1" * 40
+    if "site-packages" not in Path(routine.__file__).parts:
+        monkeypatch.setattr(routine.gitutil, "orch_commit", lambda: revision)
+        monkeypatch.setattr(routine, "installed_record", lambda: "a" * 64)
+    monkeypatch.setattr(routine, "PROVENANCE", "synthetic")
+    routine.save(case / "rollback-report.json", {"status": "passed", "revision": revision, "rollback": "0" * 40})
+    (case / "runner.py").write_text("print(open('candidate.py').read())")
+    (case / "inputs").write_text("fixture")
+    (case / "expected").write_text("value = 2\n")
+    resources = {name: routine.digest((case / name).read_bytes())
+                 for name in ("runner.py", "inputs", "expected", "rollback.whl", "rollback-report.json")}
+    request = dict(workspace=str(project), source=source.name, test=test.name, test_sha256=routine.digest(test.read_bytes()),
+                   goal="fixture plan request", baseline_failure=True, baseline_sha256=routine.digest(source.read_bytes()),
+                   base=routine.gitutil.head_commit(project), revision=revision, policy_sha256=approved.approval,
+                   observer_sha256=routine.digest(observer.read_bytes()), bundle_sha256=public_test_bundle.sha256,
+                   resources=resources, record_sha256=routine.installed_record())
+    request["class"] = "defect"
+    path = case / "request.json"
+    approval = routine.save(path, request)
+    # The fake executable understands exec and app-server only. Native sandbox probes run separately.
+    monkeypatch.setattr(public_validation, "preflight", lambda config, selection: {
+        "runtime": public_validation.Runtime.inspect(selection, config.cwd).binding()})
+    return binary, path, approval
+
+
+@pytest.mark.parametrize("fault", ["none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop"])
+def test_routine_dispatch(case_files, fault, monkeypatch):
+    binary, path, approved = case_files
+    prepare_fake(binary, fault, monkeypatch)
+
+    def approve(root, name, value):
+        token = routine.save(root / f"{name}.json", value)
+        (root / f"approve-{name}.sha256").write_text(token)
+        if fault == "stop":
+            (root / "STOP").touch()
+
+    monkeypatch.setattr(routine, "approval", approve)
+    args = [str(path), "--approve-request", approved, "--confirm-model-call"]
+    root = path.parent / "run"
+    if fault == "none":
+        assert routine.main(args) == 0
+        verify(json.loads((root / "review.json").read_bytes()))
+    else:
+        with pytest.raises(ValueError, match="Supervisor stopped"):
+            routine.main(args)
+        assert (root / "stop.json").exists()
+        assert not (root / "reviewer.log").exists()
+    with closing(Store(root / "execution.db", read_only=True)) as store:
+        attempts = store.attempts(1)
+        roles = ["planner"] if fault in ("owner", "stop") else ["planner", "worker"]
+        assert [row["role"] for row in attempts] == (list(routine.ROLES) if fault == "none" else roles)
+        reservation = store.routing_decision(attempts[0]["routing_decision_id"])["selection"]["admission"]
+        assert reservation["review_reservation_usd"] == routine.QUOTE
+
+        if fault == "failed":
+            record = json.loads(attempts[-1]["result_json"])["_execution_facts"]["public_validation"]
+            assert record["commands"][-1]["termination"] == "exit"
+            assert record["commands"][-1]["exit_code"] == 1
+        if fault == "claim":
+            record = json.loads(attempts[-1]["result_json"])["_execution_facts"]["public_validation"]
+            assert all(command["termination"] == "unknown" for command in record["commands"])
+
+
+def test_protected_reserve(case_files, monkeypatch):
+    binary, path, approved = case_files
+    prepare_fake(binary, "none", monkeypatch)
+    monkeypatch.setattr(routine, "CAP", routine.QUOTE * 2)
+    with pytest.raises(ValueError, match="insufficient budget"):
+        routine.main([str(path), "--approve-request", approved, "--confirm-model-call"])
+    assert not (path.parent / "run" / "receipt.json").exists()
+
+
+def test_stale_approval(tmp_path):
+    (tmp_path / "approve-plan.sha256").touch()
+    with pytest.raises(ValueError, match="stale operator approval"):
+        routine.approval(tmp_path, "plan", {})
