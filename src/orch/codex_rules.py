@@ -534,8 +534,11 @@ def quote(snapshot, cfg, profile):
 
 
 def accounted_cost(snapshot, profile, facts):
+    return accounted_usage(snapshot, profile, facts.usage("codex"))
+
+
+def accounted_usage(snapshot, profile, usage):
     rows = rates(snapshot, profile)
-    usage = facts.usage("codex")
     if not rows or usage["status"] != "complete":
         return None
     cached = usage["cache_read_tokens"]
