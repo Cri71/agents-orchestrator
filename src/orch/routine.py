@@ -9,7 +9,7 @@ import stat
 import subprocess
 import time
 from base64 import urlsafe_b64encode
-from contextlib import closing, contextmanager, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
 from hashlib import sha256
 from importlib.metadata import distribution
@@ -17,9 +17,9 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from zipfile import ZipFile
 
-from . import cli, codex_hardened, evidence_collection, gitutil, provider_policy, public_validation, registry
-from .calibration import canonical
-from .codex_rules import Backend
+from . import benchmark_manifest, cli, codex_hardened, evidence_collection, gitutil, provider_policy, public_validation, registry
+from .calibration import canonical, digest as document_digest
+from .codex_rules import Backend, accounted_usage
 from .config import Config
 from .evidence_archive import Archive, sealed, verify
 from .evidence_db import native_link, validated_records
@@ -30,6 +30,7 @@ from .routing_usage import report
 from .store import Store, validate_database
 from .supervisor import Supervisor
 from .validation_snapshot import allowed
+from .profiles import parse_spec
 
 PROVENANCE = "observational"
 PROFILE = "codex:gpt-6-luna:high"
@@ -45,7 +46,7 @@ DEFAULT_CHECKOUT_MAX_BYTES = 256 * 1024**2
 REQUEST_FIELDS = frozenset(("class", "goal", "workspace", "base", "source", "baseline_sha256", "baseline_failure",
                             "test", "test_sha256", "revision", "record_sha256", "policy_sha256", "bundle_sha256",
                             "observer_sha256", "resources"))
-OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes"))
+OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes", "assignment"))
 
 
 def require(ok, reason):
@@ -139,6 +140,7 @@ def approval(root, name, value):
     require(approval_path.is_file() and not approval_path.is_symlink()
             and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
             "operator approval mismatch")
+    return expected
 
 
 def owned_plan(text, name):
@@ -245,7 +247,7 @@ class RoutineSupervisor(Supervisor):
     async def _attempt(self, role, slot, prompt, task, **kwargs):
         run = self.routine
         require(run.verified and tuple(self.roles + [role]) == ROLES[:len(self.roles) + 1]
-                and slot.profile.spec == PROFILE and self._rules_codex, "unexpected dispatch")
+                and slot.profile.spec == run.profiles[role] and self._rules_codex, "unexpected dispatch")
         run.check_current()
         self.roles.append(role)
         if role == "worker":
@@ -309,6 +311,13 @@ class Routine:
         self.baseline = self.request["baseline_failure"]
         self.observer = self.case / "observer"
         self.verified = False
+        self.profiles = dict.fromkeys(ROLES, PROFILE)
+        self.assignment = self.request.get("assignment")
+        self.verifications = {}
+        self.verification_diagnostics = {}
+        self.functional = None
+        self.final_packet = None
+        self.stop_digest = None
         self.logs = {}
         self.attempts = {}
         self.delivery = None
@@ -350,6 +359,8 @@ class Routine:
         require(not os.path.lexists(self.root / "STOP") and self.expires > time.time(), "dispatch stopped")
         require(all(digest((self.root / name).read_bytes()) == expected for name, expected in self.logs.items()),
                 "routine evidence changed")
+        if self.assignment:
+            require(digest((self.case / "registry.json").read_bytes()) == self.registry_bytes, "Registry changed")
         require(codex_hardened._identity(self.observer)[1] == self.request["observer_sha256"],
                 "observer changed")
 
@@ -380,7 +391,9 @@ class Routine:
         return prompt
 
     def check_attempt(self, store, row, role, task_id):
-        require(row["role"] == role and row["task_id"] == task_id and row["session_id"]
+        profile = self.profiles[role]
+        require(f'{row["backend"]}:{row["model"]}:{row["effort"]}' == profile
+                and row["role"] == role and row["task_id"] == task_id and row["session_id"]
                 and row["status"] == "ok" and row["exit_code"] == 0 and row["retry_reason"] is None,
                 "attempt mismatch")
         facts = read_json(row["result_json"])["_execution_facts"]
@@ -418,6 +431,46 @@ class Routine:
         require(data and digest(data) == self.request["resources"][name], f"{name} digest mismatch")
         return data
 
+    def bind_assignment(self):
+        require(isinstance(self.assignment, dict) and self.assignment.keys() == {"archive", "batch", "cell"},
+                "invalid benchmark assignment")
+        path = Path(self.assignment["archive"])
+        require(path.is_absolute() and not path.is_relative_to(self.project) and not path.is_relative_to(self.case)
+                and not self.project.is_relative_to(path) and not self.case.is_relative_to(path),
+                "unsafe benchmark archive")
+        with Archive(path) as archive:
+            plan, cell = benchmark_manifest.routine_assignment(archive, self.assignment["batch"], self.assignment["cell"])
+            require(archive.manifest["mode"] == PROVENANCE, "benchmark archive provenance mismatch")
+        scope = plan["scope"]
+        require(scope.get("record") == self.request["record_sha256"]
+                and scope.get("observer") == self.request["observer_sha256"], "benchmark release binding mismatch")
+        require(scope["implementation"] == self.request["revision"] and scope["registry"] == REGISTRY
+                and scope["runtime"] == document_digest(self.runtime_contract)
+                and cell["seed_commit"] == self.request["base"] and cell["goal"] == document_digest(self.request["goal"])
+                and cell["fixture"] == benchmark_manifest.fixture(self.request)
+                and cell["evaluator"] == benchmark_manifest.evaluator(self.request["resources"]),
+                "benchmark task binding mismatch")
+        self.profiles = {role: cell["config"][role] for role in ROLES}
+        require(self.profiles["planner"] == self.profiles["reviewer"] == PROFILE, "wrong fixed benchmark roles")
+        baseline, = parse_spec(PROFILE)
+        worker, = parse_spec(self.profiles["worker"])
+        require(worker.spec == self.profiles["worker"] and worker.backend == baseline.backend
+                and worker.model == baseline.model and worker.effort in ("high", "low"),
+                "unsupported benchmark Worker profile")
+        amount = sum(len(ROLES) + benchmark_manifest.verification_count(c["config"]) for c in plan["cells"])
+        require(amount * round(QUOTE * 1000) <= scope["max_admission_mills"], "benchmark exceeds admission cap")
+
+    def claim_assignment(self):
+        with Archive(Path(self.assignment["archive"])) as archive, archive.import_lock():
+            batch, cell = self.assignment["batch"], self.assignment["cell"]
+            for row in benchmark_manifest.status(archive, batch):
+                if row["cell"] == cell:
+                    break
+                require(row["status"] == "recorded", "prior benchmark assignment did not complete")
+                previous = archive.read(f"result-{batch}-{row['cell']}.json")
+                require(previous["measurement"]["stage"] == "completed", "prior benchmark assignment stopped")
+            require(benchmark_manifest.claim(archive, batch, cell), "benchmark assignment already claimed")
+
     def preflight(self):
         require(gitutil.orch_commit() and gitutil.orch_commit() == self.request["revision"], "wrong installation")
         require(installed_record() == self.request["record_sha256"], "unapproved installation")
@@ -429,6 +482,12 @@ class Routine:
         require(rehearsal == {"revision": self.request["revision"], "rollback": old, "status": "passed"}
                 and old != self.request["revision"], "missing rollback rehearsal")
         self.runtime_contract = self.request.get("runtime_contract", codex_hardened.RUNTIME)
+        if "assignment" in self.request:
+            self.bind_assignment()
+            registry_path = self.case / "registry.json"
+            self.registry_bytes = digest(registry_path.read_bytes())
+            self.registry_snapshot = registry.load(registry_path)
+            require(self.registry_snapshot.content_hash == REGISTRY, "Registry changed")
         policy, status = codex_hardened.inspect_policy(
             provider_policy.Selection(self.case / "policy.json", self.request["policy_sha256"]), self.project,
             runtime=self.runtime_contract)
@@ -457,38 +516,81 @@ class Routine:
                     "candidate_cost_unknown", "review_cost_unknown", "prediction_unavailable"},
                     "preflight gate failed")
 
-    def routing(self, operation, output, options):
-        with (self.root / output).open("x") as stream, redirect_stdout(stream):
-            rc = cli.main(["routing", operation, *self.common, "--auth", "subscription", "--agent", PROFILE, *options])
+    @contextmanager
+    def capture_verification(self, operation, output, profiles):
+        if not self.assignment or operation != "verify":
+            yield
+            return
+        path = self.root / output.replace(".json", ".stderr")
+        try:
+            with path.open("x") as stream, redirect_stderr(stream):
+                yield
+        finally:
+            self.logs[path.name] = digest(path.read_bytes())
+            for line in path.read_bytes().splitlines():
+                with suppress(ValueError):
+                    item = read_json(line)
+                    if isinstance(item, dict) and item.get("kind") == "codex_shared_edit_verification":
+                        self.verification_diagnostics[profiles[0]] = item
+                        counts = item["observations"].get("token_counts") or {}
+                        fields = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+                        tokens = {field: counts.get(field) for field in fields}
+                        total, cached, written, output_tokens = tokens.values()
+                        cost = None
+                        if (item["observations"].get("usage_status") == "complete"
+                                and all(type(value) is int and value >= 0 for value in (total, cached, output_tokens))
+                                and (written is None or type(written) is int and written >= 0)
+                                and cached + (written or 0) <= total):
+                            profile, = parse_spec(profiles[0])
+                            cost = accounted_usage(self.registry_snapshot, profile, {
+                                "status": "complete", "input_tokens": total, "cache_read_tokens": cached,
+                                "cache_write_tokens": written, "output_tokens": output_tokens})
+                        item["api_equivalent_usd"] = cost
+                        item["wall_ms"] = None
+
+    def routing(self, operation, output, options, profiles):
+        with (self.root / output).open("x") as stream, redirect_stdout(stream), self.capture_verification(operation, output, profiles):
+            rc = cli.main(["routing", operation, *self.common, "--auth", "subscription",
+                           *[item for profile in profiles for item in ("--agent", profile)], *options])
         require(rc == 0, f"{operation} refused")
         return read_json((self.root / output).read_bytes())
 
     def capabilities(self, stage):
-        caps = self.routing("capabilities", f"{stage}.json", ["--json"])
-        profile, = caps["profiles"]
+        profiles = tuple(dict.fromkeys(self.profiles.values()))
+        caps = self.routing("capabilities", f"{stage}.json", ["--json"], profiles)
         require(caps["account_binding"] == "account_binding_available" and not caps["configuration_blockers"]
                 and caps["registry_hash"] == REGISTRY and caps["public_validation"] == self.runtime
                 and caps["provider_policy_sha256"] == self.request["policy_sha256"]
-                and caps["runtime_contract"] == self.runtime_contract and profile["planning_quote_usd"] == QUOTE
-                and profile["registry_status"] == "codex_requested_profile_listed", "capability mismatch")
-        if stage == "before":
-            require(profile["status"] == "attestation_missing", "receipt store must be fresh")
-        return profile
+                and caps["runtime_contract"] == self.runtime_contract
+                and [profile["profile"] for profile in caps["profiles"]] == list(profiles),
+                "capability mismatch")
+        for profile in caps["profiles"]:
+            require(profile["planning_quote_usd"] == QUOTE
+                    and profile["registry_status"] == "codex_requested_profile_listed", "profile not approved by Registry")
+            if stage == "before":
+                require(profile["status"] == "attestation_missing", "receipt store must be fresh")
+        return {profile["profile"]: profile for profile in caps["profiles"]}
 
     def verify(self):
-        self.check_current()
-        self.check_workspace()
-        started = time.time()
-        require(self.expires - started >= MIN_VERIFICATION, "verification margin")
-        receipt = self.routing("verify", "receipt.json", ["--scope", "shared-edit", "--qualify-runtime",
-                               self.runtime_contract, "--estimate-usd", str(QUOTE), "--confirm-model-call"])
-        profile = self.capabilities("after")
-        self.expires = min(self.expires, receipt["expires_at"])
-        require(profile["status"] == "attestation_request_verified" and profile["receipt"] == receipt
-                and receipt["verified_at"] >= started and receipt["scope"] == "hardened_shared_edit"
-                and receipt["profile"] == PROFILE and receipt["runtime_contract"] == self.runtime_contract
-                and self.expires - time.time() >= MIN_DISPATCH,
-                "fresh receipt required")
+        for index, spec in enumerate(dict.fromkeys(self.profiles.values())):
+            self.check_current()
+            self.check_workspace()
+            started = time.time()
+            require(self.expires - started >= MIN_VERIFICATION, "verification margin")
+            name = "receipt.json" if index == 0 else f"receipt-{index}.json"
+            receipt = self.routing("verify", name, ["--scope", "shared-edit", "--qualify-runtime",
+                                   self.runtime_contract, "--estimate-usd", str(QUOTE), "--confirm-model-call"], (spec,))
+            require(receipt["verified_at"] >= started and receipt["scope"] == "hardened_shared_edit"
+                    and receipt["profile"] == spec and receipt["runtime_contract"] == self.runtime_contract,
+                    "fresh receipt required")
+            self.verifications[spec] = receipt
+            if self.assignment:
+                self.logs[name] = digest((self.root / name).read_bytes())
+            self.expires = min(self.expires, receipt["expires_at"])
+        caps = self.capabilities("after")
+        require(all(profile["status"] == "attestation_request_verified"
+                    and profile["receipt"] == self.verifications[spec] for spec, profile in caps.items())
+                and self.expires - time.time() >= MIN_DISPATCH, "fresh receipt required")
         self.verified = True
 
     def dispatch(self, root, provenance):
@@ -497,7 +599,8 @@ class Routine:
         Store(root / "evidence.db").close()
         args = ["--db", str(root / "execution.db"), "run", *self.common, "--router", "rules",
                 "--codex-auth", "subscription", "--workspace", "shared", "--topology", "fanout",
-                "--backend", "codex", "--agent", PROFILE, "--planner", PROFILE, "--allow-codex-request", PROFILE,
+                "--backend", "codex", "--agent", self.profiles["worker"], "--planner", self.profiles["planner"],
+                *[item for profile in dict.fromkeys(self.profiles.values()) for item in ("--allow-codex-request", profile)],
                 "--agents", "1", "--max-tasks", "1", "--max-attempts", "1", "--timeout", "240",
                 "--stall-timeout", "150", "--max-cost", str(CAP), "--explore", "0", "--no-tui",
                 "--codex-input-tokens", "100000", "--codex-output-tokens", "20000",
@@ -555,34 +658,83 @@ class Routine:
         passed, proof = self.evaluate()
         verdict = "functional_pass" if passed else "functional_failure"
         now = time.time()
-        with Archive(self.root / "archive") as archive:
-            label = evidence_collection.attach(archive, observation["id"], verdict, self.delivery[0],
-                                               digest(json.dumps(self.request["resources"], sort_keys=True).encode()),
-                                               proof, now, now, integrity_confirmed=passed)
-            require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
-        with closing(Store(evidence, read_only=True)) as reader:
-            require(list(validated_records(reader.conn)) == [(observation, [label])], "label readback mismatch")
+        attribution = (verdict, self.delivery[0],
+                       digest(json.dumps(self.request["resources"], sort_keys=True).encode()), proof, now, now)
+        if self.assignment:
+            label = evidence_collection.prepare_label(observation, *attribution, integrity_confirmed=passed)
+        else:
+            with Archive(self.root / "archive") as archive:
+                label = evidence_collection.attach(archive, observation["id"], *attribution, integrity_confirmed=passed)
+                require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
+        expected_records = [(observation, [] if self.assignment else [label])]
         files = {p.name: digest(p.read_bytes()) for p in self.root.iterdir() if p.is_file()
                  and not p.name.endswith((".db", "-shm", "-wal"))}
         summary = sealed({"verdict": verdict, "attempts": attempts, "files": files, "observation": observation["sha256"],
                           "label": label["sha256"], "delivery": self.delivery})
         self.check_current()
-        approval(self.root, "review", summary)
+        approved_packet = approval(self.root, "review", summary)
         self.check_current()
-        verify(read_json((self.root / "review.json").read_bytes()))
+        packet = (self.root / "review.json").read_bytes()
+        require(digest(packet) == approved_packet, "reviewed packet changed")
+        verify(read_json(packet))
         require(all(digest((self.root / name).read_bytes()) == value for name, value in files.items()),
                 "reviewed evidence changed")
         with (closing(Store(self.root / "execution.db", read_only=True)) as store,
               closing(Store(evidence, read_only=True)) as reader):
             require([raw_attempt(row) for row in store.attempts(1)] == attempts and report(store, 1) == usage
-                    and list(validated_records(reader.conn)) == [(observation, [label])]
+                    and list(validated_records(reader.conn)) == expected_records
                     and native_link(store, observation) == 1, "reviewed records changed")
-        with Archive(self.root / "archive") as archive:
-            require(archive.read(f"run-{observation['id']}.json") == observation
-                    and archive.read(f"label-{observation['id']}.json") == label,
-                    "reviewed archive changed")
         self.check_workspace()
-        require(passed, "independent functional failure")
+        with Archive(self.root / "archive") as archive:
+            previous_label = None if self.assignment else label
+            require(archive.read(f"run-{observation['id']}.json") == observation
+                    and evidence_collection.accepted_label(archive, observation) == previous_label,
+                    "reviewed archive changed")
+            if self.assignment:
+                archive.publish(f"label-{observation['id']}.json", label)
+                require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
+        with closing(Store(evidence, read_only=True)) as reader:
+            require(list(validated_records(reader.conn)) == [(observation, [label])], "label readback mismatch")
+        self.functional = verdict
+        self.final_packet = approved_packet
+        if not self.assignment:
+            require(passed, "independent functional failure")
+
+    def finish_assignment(self, stage, error=None):
+        name = "usage.json" if stage == "completed" else "stopped-usage.json"
+        path = self.root / name
+        usage = read_json(path.read_bytes()) if path.is_file() else None
+        launches = None
+        if stage == "completed" and usage:
+            launches = {role: sum(row["role"] == role and row["process_started"] is True
+                                  for row in usage["attempts"]) for role in benchmark_manifest.ROLES}
+        functional = {"functional_pass": "pass", "functional_failure": "fail"}.get(self.functional) if stage == "completed" else None
+        failure = None
+        if error is not None:
+            failure = "unknown"
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                failure = "interrupted"
+            elif isinstance(error, (OSError, TimeoutError, sqlite3.DatabaseError)):
+                failure = "infrastructure"
+            elif stage == "dispatch" and str(error) == "Supervisor stopped":
+                decisions = (usage or {}).get("decisions", ())
+                failure = ("admission" if decisions and decisions[-1]["selected_profile"] is None
+                           and any(item["admitted"] is False for item in decisions[-1]["alternatives"])
+                           else "orchestration")
+            elif str(error) in ("attempts changed", "reviewed records changed", "reviewed evidence changed",
+                                "reviewed archive changed", "reviewed packet changed", "observation mismatch", "workspace or delivery drift",
+                                "validation evidence mismatch", "attempt identity changed", "fresh receipt required"):
+                failure = "evidence_integrity"
+        outcome = ("passed" if functional == "pass" else "failed") if stage == "completed" else (
+            "interrupted" if failure == "interrupted" else "invalid")
+        evidence = {"packet": self.final_packet, "stop": self.stop_digest,
+                    "receipts": {profile: receipt["attestation"] for profile, receipt in self.verifications.items()}}
+        with Archive(Path(self.assignment["archive"])) as archive:
+            benchmark_manifest.finish(archive, self.assignment["batch"], self.assignment["cell"], outcome,
+                                      launches, self.delivery[0] if self.delivery else None,
+                                      measurement={"stage": stage, "failure": failure, "functional": functional, "usage": usage,
+                                                   "verifications": self.verification_diagnostics,
+                                                   "evidence": evidence})
 
 
 def main(argv=None):
@@ -593,26 +745,40 @@ def main(argv=None):
                         help="authorise a verification and at most one launch per Supervisor role")
     args = parser.parse_args(argv)
     run = Routine(args.request, args.approve_request)
+    stage = "admission"
+    claimed = False
     try:
         run.preflight()
         if not args.confirm_model_call:
             print("Preflight passed. Prepare a fresh case before authorised execution.")
             return 0
+        if run.assignment:
+            run.claim_assignment()
+            claimed = True
+        stage = "verification"
         run.verify()
+        stage = "dispatch"
         require(run.dispatch(run.root, PROVENANCE) == 0, "Supervisor stopped")
+        stage = "reconciliation"
         run.reconcile(PROVENANCE)
     except BaseException as exc:
-        save(run.root / "stop.json", sealed({"reason": str(exc), "when": time.time()}))
+        run.stop_digest = save(run.root / "stop.json", sealed({"reason": str(exc), "when": time.time()}))
         if (run.root / "execution.db").is_file():
             with closing(Store(run.root / "execution.db", read_only=True)) as store:
                 if store.run(1):
                     usage = report(store, 1)
                     # Preserve native telemetry even when acceptance evidence cannot be read.
-                    with suppress(OSError, ValueError, sqlite3.DatabaseError):
-                        with closing(Store(run.root / "evidence.db", read_only=True)) as evidence:
-                            usage = report(store, 1, evidence_store=evidence)
+                    if not run.assignment:
+                        with suppress(OSError, ValueError, sqlite3.DatabaseError):
+                            with closing(Store(run.root / "evidence.db", read_only=True)) as evidence:
+                                usage = report(store, 1, evidence_store=evidence)
                     save(run.root / "stopped-usage.json", sealed(usage))
+        if claimed:
+            run.finish_assignment(stage, exc)
         raise
+    if claimed:
+        run.finish_assignment("completed")
+        return int(run.functional != "functional_pass")
     return 0
 
 

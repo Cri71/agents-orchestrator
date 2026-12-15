@@ -525,6 +525,16 @@ def _row_with_label(doc, label):
 def attach(archive, id_, verdict, artifact, evaluator, proof, observed_at, available_at, *,
            imported=None, integrity_confirmed=False):
     doc = observation(archive, id_)
+    label = prepare_label(doc, verdict, artifact, evaluator, proof, observed_at, available_at,
+                          imported=imported, integrity_confirmed=integrity_confirmed)
+    archive.publish(f"label-{id_}.json", label, equivalent=lambda a, b: (
+        {**a, "sha256": None, "result": {**a["result"], "available_at": 0}}
+        == {**b, "sha256": None, "result": {**b["result"], "available_at": 0}}))
+    return archive.read(f"label-{id_}.json")
+
+
+def prepare_label(doc, verdict, artifact, evaluator, proof, observed_at, available_at, *,
+                  imported=None, integrity_confirmed=False):
     requested.require(verdict in FORMAL | MANUAL and all(requested.is_hash(v) for v in (artifact, evaluator, proof)),
                       "invalid acceptance attribution")
     row = doc["requested"]
@@ -540,11 +550,7 @@ def attach(archive, id_, verdict, artifact, evaluator, proof, observed_at, avail
               "integrity": False if verdict == "integrity_failure" else True if integrity_confirmed else None}
     if imported is not None:
         result = {k: v for k, v in imported.items() if k != "observation"}
-    label = label_document(doc, result)
-    archive.publish(f"label-{id_}.json", label, equivalent=lambda a, b: (
-        {**a, "sha256": None, "result": {**a["result"], "available_at": 0}}
-        == {**b, "sha256": None, "result": {**b["result"], "available_at": 0}}))
-    return archive.read(f"label-{id_}.json")
+    return label_document(doc, result)
 
 
 def label_document(doc, result):
