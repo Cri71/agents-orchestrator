@@ -16,7 +16,7 @@ import time
 from . import benchmark_manifest as manifest, benchmark_report, provider_policy, public_validation, registry, routine
 from .calibration import digest
 from .evidence_archive import Archive, sealed, verify
-from .live_routing import _private
+from .live_routing import RoutingUnavailable, _private
 from .requested_evidence import fields, is_hash
 
 KIND = "orch_fixed_rules_batch_authority_v1"
@@ -122,6 +122,12 @@ class Authority:
                         "batch account, runtime or provider binding mismatch")
 
     def admit(self, run, role, invocation, profile):
+        try:
+            self.reserve(run, role, invocation, profile)
+        except (OSError, ValueError) as exc:
+            raise RoutingUnavailable(f"batch admission refused: {exc}") from None
+
+    def reserve(self, run, role, invocation, profile):
         self.check_invocation(run, invocation)
         data = self.document
         routine.require(routine.installed_record() == data["record"], "batch installation changed")
@@ -148,6 +154,8 @@ class Authority:
         print(f"Batch admission {current}/{data['max_starts']} {role} {profile}. "
               f"{data['max_admission_mills'] - current * self.quote} admission mills remaining.",
               file=self.output, flush=True)
+        self.check()
+        routine.require(run.expires > time.time(), "dispatch stopped")
 
 
 def recorded_reservations(authority):

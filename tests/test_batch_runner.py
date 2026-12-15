@@ -10,7 +10,7 @@ from test_routine import (  # noqa: F401
     observer, prepare_fake, public_test_bundle, rules, saved_login,
 )
 
-from orch import batch_runner, benchmark_manifest as bm, codex_account, live_routing, routine
+from orch import batch_runner, benchmark_manifest as bm, codex_account, codex_rules, live_routing, routine
 from orch.calibration import digest
 from orch.evidence_archive import Archive
 
@@ -172,3 +172,25 @@ def test_batch_outcomes(batch, request):
         (path.parent / "STOP").unlink(missing_ok=True)
         assert invoke(path, authority, "--resume") == 1
         assert read_results(authority) == results
+
+
+@pytest.mark.parametrize("fake_operator", ["0.177.4"], indirect=True)
+def test_stop_at_verifier_spawn_blocks_process_start(batch, monkeypatch):
+    path, authority, plan = batch
+    witness = codex_rules.witness
+
+    async def stopping_witness(cfg, invocation, profile, *, diagnostics, before_spawn):
+        def stop_before_spawn():
+            path.parent.joinpath("STOP").touch()
+            before_spawn()
+
+        return await witness(cfg, invocation, profile, diagnostics=diagnostics, before_spawn=stop_before_spawn)
+
+    monkeypatch.setattr(codex_rules, "witness", stopping_witness)
+    assert invoke(path, authority) == 1
+    stopped, = read_results(authority)
+    assert stopped["outcome"] == "interrupted" and stopped["measurement"]["stage"] == "verification"
+    assert stopped["measurement"]["verifications"] == {}
+    directory = Path(authority["cases"][plan["cells"][0]["id"]]["execution"]["directory"])
+    assert not list((directory / "run").glob("batch-admission-*.json"))
+    assert not (directory / "run" / "plan.json").exists()

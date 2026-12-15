@@ -49,7 +49,7 @@ REQUEST_FIELDS = frozenset(("class", "goal", "workspace", "base", "source", "bas
 OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes", "assignment"))
 
 
-class OperatorStopped(ValueError):
+class OperatorStopped(RuntimeError):
     """An explicit operator stop before another admission."""
 
 

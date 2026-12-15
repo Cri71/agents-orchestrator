@@ -469,9 +469,8 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
             method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
             binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,
                                       registry_sha256=snapshot.content_hash)
-            if admit is not None:
-                admit(invocation, profile)
-            request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics)
+            options = {} if admit is None else {"before_spawn": lambda: admit(invocation, profile)}
+            request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics, **options)
             return _publish(directory, fd, seal, _shared_name(profile, authentication, invocation.parent), binding,
                             snapshot, estimate, started, request)
     except live_routing.InvocationContextChanged as exc:
