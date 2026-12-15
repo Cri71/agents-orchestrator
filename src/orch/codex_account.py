@@ -126,8 +126,7 @@ def _account_scope(data: dict) -> str:
 def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Account:
     if parent is None and capability.contract and capability.contract.hardened_only:
         raise RoutingUnavailable("codex_hardened_execution_required")
-    if changes := codex.context_changes(cfg, capability):
-        raise InvocationContextChanged(changes)
+    codex.require_current(cfg, capability, phase="account_resolution")
     if mode in ("api-key", "subscription"):
         codex.require_scope(capability, mode, "shared-edit")
     if mode == "api-key":
@@ -158,6 +157,7 @@ def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Acc
                     raise RoutingUnavailable("codex_hardened_provider_account_context_mismatch")
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
             raise RoutingUnavailable("codex_subscription_account_probe_failed") from None
-    if changes := account.context_changes(cfg) or codex.context_changes(cfg, capability):
+    if changes := account.context_changes(cfg):
         raise InvocationContextChanged(changes)
+    codex.require_current(cfg, capability, phase="account_resolution")
     return Account(mode, binding, source=source, stamp=stamp, launcher=launcher)

@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 
 from .agents import CodexBackend, run_agent
 from .execution_facts import count, mapping
-from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, _executable_identity
+from .live_routing import SANDBOX_TEMP_ROOTS, InvocationContextChanged, RoutingUnavailable, _executable_identity
 from .registry import Invalid, _constant, _object, _safe_state_path
 
 AUDITED_VERSION = "0.172.0"
@@ -320,13 +320,13 @@ def require_scope(capability, authentication, scope):
         raise RoutingUnavailable("codex_runtime_authentication_or_scope_unsupported")
 
 
-def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
+def context_changes(cfg, capability: Capability, *, blockers=None) -> tuple[str, ...]:
     """Check the original binding and report only the mismatched component class."""
     if cfg.permissions != "edit":
         return ("permission_scope",)
     if cfg.codex_args or cfg.allowed_tools:
         return ("invocation_configuration",)
-    if _scope_problem(cfg):
+    if _scope_problem(cfg, blockers):
         return ("managed_configuration",)
     if capability.reason != "supported":
         return ("cli_version",) if capability.reason == "codex_verification_version_unsupported" else (
@@ -340,6 +340,12 @@ def context_changes(cfg, capability: Capability) -> tuple[str, ...]:
     except RoutingUnavailable:
         pass
     return ("executable_identity",)
+
+
+def require_current(cfg, capability: Capability, *, phase):
+    blockers = _configuration_blockers()
+    if changes := context_changes(cfg, capability, blockers=blockers):
+        raise InvocationContextChanged(changes, configuration_blockers=blockers, phase=phase)
 
 
 def current(cfg, capability: Capability) -> bool:

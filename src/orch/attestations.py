@@ -419,6 +419,15 @@ def shared_compatibility(cfg, snapshot, profile, invocation, now):
         return {"status": "attestation_unverifiable"}
 
 
+def _configuration_context(before, detected, phase):
+    try:
+        after_failure = list(codex._configuration_blockers())
+    except OSError:
+        after_failure = None
+    return {"observer": "orch_host", "phase": phase, "before": list(before),
+            "detected": list(detected), "after_failure": after_failure}
+
+
 async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentication, diagnostics=None,
                         qualify_runtime=None, hardened=False, provider_policy=None, validation=None):
 
@@ -437,6 +446,9 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
         diagnostics["cli_version"] = capability.version
         diagnostics["runtime_contract"] = capability.contract.identifier if capability.contract else None
     if capability.reason != "supported":
+        if diagnostics is not None and capability.configuration_blockers:
+            diagnostics["configuration_context"] = _configuration_context(
+                capability.configuration_blockers, capability.configuration_blockers, "initial_inspection")
         raise live_routing.RoutingUnavailable(capability.reason)
     contract = capability.contract
     if (contract.binary_sha256 or qualify_runtime is not None) and qualify_runtime != contract.identifier:
@@ -450,15 +462,21 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
         if (hardened or cfg.codex_execution == "hardened") and estimate < quote:
             raise live_routing.RoutingUnavailable("codex_hardened_verification_estimate_below_quote")
     codex.require_scope(capability, authentication, "shared-edit")
-    invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened,
-                                                provider_policy=provider_policy, validation=validation)
-    with _storage(cfg, create=True) as (directory, fd, seal):
-        method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
-        binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,
-                                  registry_sha256=snapshot.content_hash)
-        request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics)
-        return _publish(directory, fd, seal, _shared_name(profile, authentication, invocation.parent), binding,
-                        snapshot, estimate, started, request)
+    try:
+        invocation = codex_rules.Invocation.resolve(cfg, capability, authentication, hardened=hardened,
+                                                    provider_policy=provider_policy, validation=validation)
+        with _storage(cfg, create=True) as (directory, fd, seal):
+            method = codex_hardened.METHOD if invocation.parent else codex_rules.METHOD
+            binding = _shared_binding(cfg, profile, invocation, projection, seal, method=method,
+                                      registry_sha256=snapshot.content_hash)
+            request = await codex_rules.witness(cfg, invocation, profile, diagnostics=diagnostics)
+            return _publish(directory, fd, seal, _shared_name(profile, authentication, invocation.parent), binding,
+                            snapshot, estimate, started, request)
+    except live_routing.InvocationContextChanged as exc:
+        if diagnostics is not None and "managed_configuration" in exc.changes:
+            diagnostics["configuration_context"] = _configuration_context(
+                capability.configuration_blockers, exc.configuration_blockers, exc.phase)
+        raise
 
 
 def shared_evidence(cfg, snapshot, profile, invocation, now):

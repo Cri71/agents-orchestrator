@@ -34,9 +34,11 @@ class RoutingUnavailable(RuntimeError):
 class InvocationContextChanged(RoutingUnavailable):
     """A failed context check with category codes, without binding values."""
 
-    def __init__(self, changes: tuple[str, ...]):
+    def __init__(self, changes: tuple[str, ...], *, configuration_blockers=(), phase=None):
         super().__init__("codex_invocation_context_changed")
         self.changes = changes
+        self.configuration_blockers = configuration_blockers
+        self.phase = phase
 
 
 def _hash(value) -> str:

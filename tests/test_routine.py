@@ -23,7 +23,8 @@ from test_codex_hardened import (  # noqa: F401
     write_policy,
 )
 
-from orch import benchmark_manifest, codex_capability, live_routing, provider_transport, public_validation, registry, routine
+from orch import (benchmark_manifest, codex_capability, codex_rules, live_routing, provider_transport,
+                  public_validation, registry, routine)
 from orch.benchmark_report import report as paired_report
 from orch.calibration import digest as document_digest
 from orch.evidence_archive import Archive, verify
@@ -194,7 +195,8 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
     *((fault, "0.174.0") for fault in ("none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop")),
     *((fault, "0.177.4") for fault in ("none", "claim", "unowned", "handoff-facts", "handoff-extra",
                                       "attempt-id", "late-record", "oracle", "benchmark", "benchmark-fixture", "benchmark-receipt",
-                                      "benchmark-late-record", "benchmark-oracle", "benchmark-observer")),
+                                      "benchmark-late-record", "benchmark-oracle", "benchmark-observer",
+                                      "benchmark-marker-transient", "benchmark-marker-persistent")),
 ], indirect=["fake_operator"])
 def test_routine_dispatch(case_files, fault, monkeypatch):
     binary, path, approved = case_files
@@ -292,6 +294,43 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
         with Archive(archive_path) as archive:
             assert all(row["status"] == "unstarted" for row in benchmark_manifest.status(archive, batch))
         assert not (root / "receipt.json").exists()
+        return
+    if fault in ("benchmark-marker-transient", "benchmark-marker-persistent"):
+        marker = path.parent.parent / ".codex"
+        monkeypatch.setattr(codex_capability, "VERIFICATION_ANCESTOR_CONFIG", (marker,))
+        handle = codex_rules.Backend.handle
+        blockers = codex_capability._configuration_blockers
+
+        def concurrent_marker(backend, event, state, result):
+            if event.get("type") == "thread.started":
+                subprocess.run(["/usr/bin/mkdir", str(marker)], check=True)
+            return handle(backend, event, state, result)
+
+        def check_marker():
+            paths = blockers()
+            if str(marker) in paths and fault == "benchmark-marker-transient":
+                marker.rmdir()
+            return paths
+
+        monkeypatch.setattr(codex_rules.Backend, "handle", concurrent_marker)
+        monkeypatch.setattr(codex_capability, "_configuration_blockers", check_marker)
+        with pytest.raises(ValueError, match="verify refused"):
+            routine.main(args)
+        assert not (root / "plan.json").exists() and not (root / "execution.db").exists()
+        assert not (root / "receipt.json").stat().st_size
+        with Archive(archive_path) as archive:
+            result = archive.read(f"result-{batch}-{cell}.json")
+            assert result["outcome"] == "invalid" and result["measurement"]["stage"] == "verification"
+            assert result["measurement"]["evidence"]["receipts"] == {}
+            verification, = result["measurement"]["verifications"].values()
+            assert verification["process_started"] and verification["cli_exit_code"] == 0
+            assert all(verification["checks"].values())
+            assert verification["context_changes"] == ["managed_configuration"]
+            assert verification["configuration_context"] == {
+                "observer": "orch_host", "phase": "after_process_exit", "before": [],
+                "detected": [str(marker)], "after_failure": [str(marker)] if marker.exists() else [],
+            }
+            assert marker.exists() == (fault == "benchmark-marker-persistent")
         return
     if fault == "benchmark-receipt":
         routing = routine.Routine.routing
