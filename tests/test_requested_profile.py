@@ -163,7 +163,7 @@ def test_context_diagnostics_are_category_only(tmp_path, monkeypatch):
     binary = tmp_path / "private-codex-binary"
     cap = codex_capability.Capability(True, binary, (1,), "0.172.0", reason="supported")
     cfg = Config(cwd=tmp_path)
-    monkeypatch.setattr(codex_capability, "_scope_problem", lambda _: None)
+    monkeypatch.setattr(codex_capability, "_configuration_blockers", lambda: ())
     monkeypatch.setattr(codex_capability, "_binary", lambda _: (binary, (1,)))
     monkeypatch.setenv("CODEX_API_KEY", "private-new-key")
     account = codex_account.Account("api-key", "private-binding", "private-key")
@@ -171,6 +171,7 @@ def test_context_diagnostics_are_category_only(tmp_path, monkeypatch):
     with pytest.raises(InvocationContextChanged) as caught:
         current.require_current(cfg)
     assert caught.value.changes == ("credential_state",)
+    assert caught.value.configuration_blockers == ()
     assert "private" not in str(caught.value)
     assert current.context_changes(replace(cfg, permissions="commands")) == ("permission_scope",)
     assert current.context_changes(replace(cfg, codex_args=["private-override"])) == ("invocation_configuration",)
