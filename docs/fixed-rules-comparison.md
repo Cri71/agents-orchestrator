@@ -18,3 +18,54 @@ Planner and Reviewer use the existing fixed High profile. The Worker must be an 
 The archive result includes the final packet or stop digest, available receipt identities, and usage from the existing native attempt report. It keeps the original model exits and independent functional result distinct. Reporting retains unstarted and interrupted cells, reports measured resource subtotals and missing samples, and shows paired functional outcomes by split. It never ranks profiles. A verification exit is reported when measured. Verification wall time stays unknown. API-equivalent costs use the reviewed Registry and represent token-price estimates. Supplemental labels stay attached to existing observations and create no extra launches.
 
 Use eligible root Python files with in-process tests and independently checked acceptance. Keep hidden files, references and tests with answers outside model mounts. Pin each seed and confirm separately that the public and private tests fail the seed and pass the reference. A pilot can validate instrumentation and reveal workflow problems. Comparative claims require many independent matched families and a larger untouched holdout. Ordinary operating windows retain their own completion criteria.
+
+## Native batch runner
+
+Run this in an ordinary WSL terminal. Use a second native terminal to read the log and submit the existing approval files. Keep managed-tool sessions that introduce guarded configuration paths clear of the host during execution. The runner uses the same routine, Supervisor, hardened transport, receipts, independent oracle, and evidence archive as a single assignment.
+
+Prepare two separate private cases per remaining cell using the existing routine artifacts. Each case has an empty owner-only `home`, a clean checkout at its own approved workspace path, and the existing Registry, bundle, observer, rollback and oracle files. Leave the reviewed request and canonical policy in owner-only `request.review.json` and `policy.review.json`. The runner checks the approved hashes and stages their exact bytes immediately before use. The call-free case is consumed independently of the execution case.
+
+Record reviews of the exact per-case request and provider digests in one prospective authorization document. Each policy still requires the DNS, numeric peer and TLS review in the hardened subscription procedure. The runner makes no fresh provider-policy selections and cannot renew expiry or change the pins. Obtain the subscription binding privately through the existing hardened no-refresh account procedure with an approved policy. With the installed interpreter and the normal trusted Codex environment, the following returns only the derived binding digest. The policy must already have separate authority for account inspection.
+
+```bash
+"$PYTHON" -IB - "$PROJECT" "$APPROVED_POLICY_FILE" "$APPROVED_POLICY_SHA256" <<'PY'
+from pathlib import Path
+import sys
+from orch import codex_capability, codex_rules, provider_policy
+from orch.config import Config
+
+project, policy, approved = sys.argv[1:]
+cfg = Config(cwd=Path(project), workspace="shared")
+invocation = codex_rules.Invocation.resolve(
+    cfg, codex_capability.inspect(cfg), "subscription", hardened=True,
+    provider_policy=provider_policy.Selection(Path(policy), approved))
+print(invocation.account.binding)
+PY
+```
+
+Use a private absolute path for the owner-only authorization file. Its exact SHA-256 is the operator’s launch authority. The JSON fields are:
+
+| Fields | Approved values |
+| --- | --- |
+| `kind` | `orch_fixed_rules_batch_authority_v1` |
+| `archive`, `batch` | Absolute existing archive path and registered batch digest |
+| `release`, `record`, `registry`, `runtime_contract` | Exact installed revision, RECORD digest, frozen Registry hash, and `codex-0.177.4-linux-musl-v1` |
+| `account_binding`, `provider_authorities` | Derived subscription binding digest and sorted, unique approved hostnames |
+| `not_before`, `expires_at` | Integer Unix times bounding the authority and approved policy lifetime |
+| `max_starts`, `max_admission_mills`, `reviewer_reserve_mills` | Whole-batch ceilings, including any already completed cells and their Reviewer reserves |
+| `retries`, `fallbacks`, `exploration` | All zero |
+| `cases` | Object keyed by frozen cell ID. Each entry has `preflight` and `execution` objects with `directory`, `request`, and `policy`. Use absolute case directories and exact review-file SHA-256 values. |
+
+The frozen manifest binds task and role identities, order, and executable scope. For a previously started batch, use `--resume` and include exact approvals for all remaining cells. The runner accounts for completed verification and role starts first. It refuses unknown launch counts, gaps, and consumed incomplete cells. The prospective limits cover the whole batch. A documented functional rejection published after final approval is a completed cell.
+
+```bash
+export CODEX_HOME=/home/tianyizh/.codex
+export ORCH_CODEX_BIN=/home/tianyizh/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/bin/codex
+export ORCH_CLAUDE_BIN=/home/tianyizh/.local/share/claude/versions/2.1.319
+"$PYTHON" -uIB -m orch.batch_runner "$AUTHORITY_JSON" \
+    --approve-authority "$APPROVED_AUTHORITY_SHA256" --resume
+```
+
+Omit `--resume` for an untouched batch. The runner admits one case at a time. It checks the exact account and provider binding before preflight and before each genuine launch, reserves each launch durably before execution, and retains admission reservations for attempts with uncertain starts. Mandatory Planner scope validation still runs before the operator reviews `plan.json`. The first proposal and final sealed packet still require operator-written `approve-plan.sha256` and `approve-review.sha256` as in the ordinary routine. The runner does not write them. The final label is published only after evidence reconciliation and approval.
+
+An owner-created `STOP` beside the authorization file blocks further admissions and stops approval waits. Use native foreground Ctrl-C for immediate interruption. After an orderly pause between cells, the operator may clear STOP and use `--resume` under a still valid authority. A stopped or uncertain claim blocks later cells. If a call-free case was consumed before a claim, prepare fresh case paths and obtain exact approval of a replacement authority before continuing. Keep prior authorizations and artifacts. The runner prints the stop reason, elapsed time, confirmed and conservatively reserved starts, remaining admission and the existing paired report. Use `orch.benchmark_manifest report` independently for sealed readback.

@@ -477,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
 READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
 
 
-def main(argv: list[str] | None = None, *, supervisor_factory=None) -> int:
+def main(argv: list[str] | None = None, *, supervisor_factory=None, verification_admit=None, account_check=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
                 "export", "models", "routing",
@@ -492,7 +492,7 @@ def main(argv: list[str] | None = None, *, supervisor_factory=None) -> int:
     if args.cmd == "models":  # registry commands never open a database
         return cmd_models(args)
     if args.cmd == "routing":
-        return cmd_routing(args)
+        return cmd_routing(args, verification_admit=verification_admit, account_check=account_check)
     if args.cmd == "run" and args.router == "adaptive":
         refusal = {"status": "policy_incompatible", "reason": "adaptive_live_unavailable"}
         if args.promotion:
@@ -1004,7 +1004,7 @@ def cmd_run(args: argparse.Namespace, store: Store, *, supervisor_factory=None) 
     return 0
 
 
-def cmd_routing(args: argparse.Namespace) -> int:
+def cmd_routing(args: argparse.Namespace, *, verification_admit=None, account_check=None) -> int:
     if args.routing_cmd == "lifecycle":
         from .routing_lifecycle import human, report
 
@@ -1076,7 +1076,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
             return 2
         return 0
     if args.routing_cmd == "capabilities":
-        return _cmd_codex_capabilities(args)
+        return _cmd_codex_capabilities(args, account_check=account_check)
     if args.routing_cmd == "isolation-check":
         from .execution_preflight import check
         from .isolation import IsolationUnavailable
@@ -1127,7 +1127,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 verifier = attestations.verify
                 if diagnostics is not None:
                     verifier = attestations.verify_shared
-                    options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime)
+                    options.update(diagnostics=diagnostics, qualify_runtime=args.qualify_runtime,
+                                   admit=verification_admit)
                     if args.codex_execution:
                         if validation:
                             from .public_validation import preflight
@@ -1207,7 +1208,7 @@ def _cmd_provider_policy(args: argparse.Namespace) -> int:
                                     "codex_hardened_provider_policy_approval_missing") else 2
 
 
-def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
+def _cmd_codex_capabilities(args: argparse.Namespace, *, account_check=None) -> int:
     from . import attestations, codex_capability, registry
     from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable
 
@@ -1239,6 +1240,8 @@ def _cmd_codex_capabilities(args: argparse.Namespace) -> int:
                                                         provider_policy=selection, validation=validation)
                     else:
                         invocation = Invocation(capability, resolve(cfg, capability, args.auth))
+                    if account_check is not None:
+                        account_check(invocation)
                     auth_status = "account_binding_available"
                 except RoutingUnavailable as exc:
                     auth_status = str(exc)

@@ -49,6 +49,10 @@ REQUEST_FIELDS = frozenset(("class", "goal", "workspace", "base", "source", "bas
 OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes", "assignment"))
 
 
+class OperatorStopped(ValueError):
+    """An explicit operator stop before another admission."""
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -127,7 +131,7 @@ def complete_checkout(project, base, inventory):
     return True
 
 
-def approval(root, name, value):
+def approval(root, name, value, *, check=None):
     path = root / f"{name}.json"
     approval_path = root / f"approve-{name}.sha256"
     require(not os.path.lexists(approval_path), "stale operator approval")
@@ -135,8 +139,12 @@ def approval(root, name, value):
     print(f"Review {path} and approve SHA-256 {expected}", flush=True)
     deadline = time.monotonic() + 600
     while not approval_path.exists():
+        if check is not None:
+            check()
         require(not (root / "STOP").exists() and time.monotonic() < deadline, "approval stopped")
         time.sleep(0.25)
+    if check is not None:
+        check()
     require(approval_path.is_file() and not approval_path.is_symlink()
             and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
             "operator approval mismatch")
@@ -175,6 +183,8 @@ class RoutineBackend(Backend):
         with super().launcher(command, cwd, read_only=read_only) as (argv, fds):
             run.check_current()
             if self.role == "planner":
+                if run.batch_guard is not None:
+                    run.batch_guard.admit(run, self.role, self.invocation, run.profiles[self.role])
                 yield argv, fds
                 return
             require(self.validation.binding() == run.runtime, "validation runtime changed")
@@ -182,6 +192,8 @@ class RoutineBackend(Backend):
                     argv, cwd, observer=run.observer, artifact=run.source, log=run.root / f"{self.role}.log",
                     approved_source=run.delivery or run.initial, fixture_sha256=run.request["test_sha256"],
                     inspection=run.inspection(self.role), baseline=self.role == "worker" and run.baseline) as traced:
+                if run.batch_guard is not None:
+                    run.batch_guard.admit(run, self.role, self.invocation, run.profiles[self.role])
                 yield traced, fds
 
     def handle(self, obj, state, result):
@@ -266,7 +278,7 @@ class RoutineSupervisor(Supervisor):
         run.attempts[row["id"]] = row["result_json"]
         run.check_workspace()
         if role == "planner":
-            await asyncio.to_thread(approval, run.root, "plan", owned_plan(result.text, run.name))
+            await asyncio.to_thread(run.approve, "plan", owned_plan(result.text, run.name))
         elif role == "reviewer":
             answer, _, rework = split_review(result.text)
             require(not rework and answer.strip().splitlines()[-1] == "APPROVE", "review declined")
@@ -292,7 +304,8 @@ class RoutineSupervisor(Supervisor):
 
 
 class Routine:
-    def __init__(self, request, approved):
+    def __init__(self, request, approved, *, batch_guard=None):
+        self.batch_guard = batch_guard
         self.case = request.parent
         require(request == request.resolve(strict=True) and request.name == "request.json"
                 and self.case.stat().st_mode & 0o077 == 0 and Path.home() == self.case / "home",
@@ -355,7 +368,14 @@ class Routine:
                 and artifact(self.source) == (self.delivery or self.initial),
                 "workspace or delivery drift")
 
+    def approve(self, name, packet):
+        if self.batch_guard is None:
+            return approval(self.root, name, packet)
+        return approval(self.root, name, packet, check=self.batch_guard.check)
+
     def check_current(self):
+        if self.batch_guard is not None:
+            self.batch_guard.check()
         require(not os.path.lexists(self.root / "STOP") and self.expires > time.time(), "dispatch stopped")
         require(all(digest((self.root / name).read_bytes()) == expected for name, expected in self.logs.items()),
                 "routine evidence changed")
@@ -550,8 +570,15 @@ class Routine:
 
     def routing(self, operation, output, options, profiles):
         with (self.root / output).open("x") as stream, redirect_stdout(stream), self.capture_verification(operation, output, profiles):
-            rc = cli.main(["routing", operation, *self.common, "--auth", "subscription",
-                           *[item for profile in profiles for item in ("--agent", profile)], *options])
+            args = ["routing", operation, *self.common, "--auth", "subscription",
+                    *[item for profile in profiles for item in ("--agent", profile)], *options]
+            if self.batch_guard is not None and operation == "verify":
+                rc = cli.main(args, verification_admit=lambda invocation, profile: self.batch_guard.admit(
+                    self, "verification", invocation, profile.spec))
+            elif self.batch_guard is not None and operation == "capabilities":
+                rc = cli.main(args, account_check=partial(self.batch_guard.check_invocation, self))
+            else:
+                rc = cli.main(args)
         require(rc == 0, f"{operation} refused")
         return read_json((self.root / output).read_bytes())
 
@@ -672,7 +699,7 @@ class Routine:
         summary = sealed({"verdict": verdict, "attempts": attempts, "files": files, "observation": observation["sha256"],
                           "label": label["sha256"], "delivery": self.delivery})
         self.check_current()
-        approved_packet = approval(self.root, "review", summary)
+        approved_packet = self.approve("review", summary)
         self.check_current()
         packet = (self.root / "review.json").read_bytes()
         require(digest(packet) == approved_packet, "reviewed packet changed")
@@ -712,7 +739,7 @@ class Routine:
         failure = None
         if error is not None:
             failure = "unknown"
-            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            if isinstance(error, (KeyboardInterrupt, SystemExit, OperatorStopped)):
                 failure = "interrupted"
             elif isinstance(error, (OSError, TimeoutError, sqlite3.DatabaseError)):
                 failure = "infrastructure"
@@ -737,19 +764,13 @@ class Routine:
                                                    "evidence": evidence})
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("request", type=Path)
-    parser.add_argument("--approve-request", required=True)
-    parser.add_argument("--confirm-model-call", action="store_true",
-                        help="authorise a verification and at most one launch per Supervisor role")
-    args = parser.parse_args(argv)
-    run = Routine(args.request, args.approve_request)
+def execute(run, *, confirm):
+    """Use the same claim, receipt, dispatch and reconciliation path for all callers."""
     stage = "admission"
     claimed = False
     try:
         run.preflight()
-        if not args.confirm_model_call:
+        if not confirm:
             print("Preflight passed. Prepare a fresh case before authorised execution.")
             return 0
         if run.assignment:
@@ -758,7 +779,10 @@ def main(argv=None):
         stage = "verification"
         run.verify()
         stage = "dispatch"
-        require(run.dispatch(run.root, PROVENANCE) == 0, "Supervisor stopped")
+        dispatched = run.dispatch(run.root, PROVENANCE)
+        if dispatched != 0 and run.batch_guard is not None and run.batch_guard.stopped():
+            raise OperatorStopped("batch operator stop")
+        require(dispatched == 0, "Supervisor stopped")
         stage = "reconciliation"
         run.reconcile(PROVENANCE)
     except BaseException as exc:
@@ -780,6 +804,16 @@ def main(argv=None):
         run.finish_assignment("completed")
         return int(run.functional != "functional_pass")
     return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("--approve-request", required=True)
+    parser.add_argument("--confirm-model-call", action="store_true",
+                        help="authorise a verification and at most one launch per Supervisor role")
+    args = parser.parse_args(argv)
+    return execute(Routine(args.request, args.approve_request), confirm=args.confirm_model_call)
 
 
 if __name__ == "__main__":
