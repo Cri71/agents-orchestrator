@@ -8,10 +8,12 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import time
 
-from . import benchmark_manifest as manifest, benchmark_report, provider_policy, registry, routine
+from . import benchmark_manifest as manifest, benchmark_report, provider_policy, public_validation, registry, routine
 from .calibration import digest
 from .evidence_archive import Archive, sealed, verify
 from .live_routing import _private
@@ -267,7 +269,89 @@ def run(authority, *, resume):
                               "paired": paired}, indent=2), flush=True)
 
 
+def prepare(argv):
+    """Produce inert cases and the digest table for prospective review."""
+    parser = argparse.ArgumentParser(prog="orch.batch_runner prepare", description=prepare.__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("batch")
+    parser.add_argument("assets", type=Path)
+    parser.add_argument("families", type=Path, help="JSON object mapping family IDs to private seed and template directories")
+    parser.add_argument("policy", type=Path, help="reviewable provider policy to bind to every prepared case")
+    parser.add_argument("output", type=Path, help="new private operator directory")
+    args = parser.parse_args(argv)
+    archive_path = args.archive.absolute()
+    output = args.output.absolute()
+    sources = routine.read_json(private_bytes(args.families.absolute()))
+    policy = provider_policy._parse(private_bytes(args.policy.absolute())).canonical
+    policy_sha = routine.digest(policy)
+    with Archive(archive_path) as archive:
+        plan = manifest._load(archive, args.batch)
+        remaining, _ = pending(archive, plan, resume=True)
+    scope = plan["scope"]
+    routine.require(scope.get("protocol") == manifest.ROUTINE and scope["implementation"] == routine.gitutil.orch_commit()
+                    and scope.get("record") == routine.installed_record() and scope["registry"] == routine.REGISTRY,
+                    "batch installation mismatch")
+    runtime = routine.read_json(policy)["runtime_contract"]
+    routine.require(scope["runtime"] == digest(runtime), "policy runtime differs from frozen batch")
+    assets = {}
+    with provider_policy._trusted_directory(args.assets.absolute()) as directory:
+        for name in ("observer", "registry.json", "bundle.zip", "rollback.whl", "rollback-report.json"):
+            with registry._state_file(name, directory) as stream:
+                assets[name] = stream.read(public_validation.LIMIT + 1)
+                routine.require(len(assets[name]) <= public_validation.LIMIT, "oversized case asset")
+    routine.require(routine.digest(assets["observer"]) == scope["observer"]
+                    and registry.parse(routine.read_json(assets["registry.json"])).content_hash == scope["registry"],
+                    "observer or Registry mismatch")
+    with provider_policy._trusted_directory(output.parent):
+        output.mkdir(mode=0o700)
+    cases = {}
+    for cell in remaining:
+        family = Path(sources[cell["family"]])
+        routine.require(family.is_absolute() and family.resolve(strict=True) == family, "unsafe family directory")
+        template = routine.read_json(private_bytes(family / "request-template.json"))
+        resources = {name: private_bytes(family / name) for name in ("runner.py", "inputs", "expected")}
+        routine.require(all(routine.digest(data) == template["resources"][name] for name, data in resources.items())
+                        and manifest.fixture(template) == cell["fixture"]
+                        and manifest.evaluator(template["resources"]) == cell["evaluator"]
+                        and digest(template["goal"]) == cell["goal"] and template["base"] == cell["seed_commit"]
+                        and template["bundle_sha256"] == routine.digest(assets["bundle.zip"]),
+                        "case inputs differ from frozen assignment")
+        seed = family / "seed"
+        with provider_policy._trusted_directory(seed):
+            routine.require(routine.gitutil.head_commit(seed) == cell["seed_commit"], "seed revision mismatch")
+        template["resources"].update({name: routine.digest(assets[name])
+                                      for name in ("rollback.whl", "rollback-report.json")})
+        cases[cell["id"]] = {}
+        for purpose in ("preflight", "execution"):
+            case = output / f"{cell['id']}-{purpose}"
+            case.mkdir(mode=0o700)
+            (case / "home").mkdir(mode=0o700)
+            project = Path(tempfile.mkdtemp(prefix="orch-batch-checkout-", dir="/tmp"))
+            subprocess.run(["/usr/bin/git", "clone", "-q", "--no-local", "--", str(seed), str(project)], check=True,
+                           env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+            routine.require(routine.gitutil.head_commit(project) == cell["seed_commit"], "cloned seed revision mismatch")
+            request = {**template, "workspace": str(project), "policy_sha256": policy_sha,
+                       "revision": scope["implementation"], "record_sha256": scope["record"],
+                       "observer_sha256": scope["observer"], "runtime_contract": runtime,
+                       "assignment": {"archive": str(archive_path), "batch": args.batch, "cell": cell["id"]}}
+            for name, data in {**assets, **resources, "policy.review.json": policy}.items():
+                with (case / name).open("xb") as stream:
+                    stream.write(data)
+            (case / "observer").chmod(0o700)
+            request_sha = routine.save(case / "request.review.json", request)
+            cases[cell["id"]][purpose] = {"directory": str(case), "request": request_sha, "policy": policy_sha}
+    print(json.dumps({"archive": str(archive_path), "batch": args.batch, "cases": cases}, indent=2))
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["prepare"]:
+        previous = os.umask(0o077)
+        try:
+            return prepare(argv[1:])
+        finally:
+            os.umask(previous)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("authority", type=Path)
     parser.add_argument("--approve-authority", required=True)

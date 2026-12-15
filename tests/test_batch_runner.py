@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import time
 
 import pytest
@@ -17,7 +16,7 @@ from orch.evidence_archive import Archive
 
 
 @pytest.fixture
-def batch(case_files, monkeypatch, request):
+def batch(case_files, monkeypatch, request, capsys):
     mode = getattr(request, "param", "none")
     # The individual routine fixture deliberately uses a single attestation root.
     # Batch execution must exercise the production per-HOME receipt lookup.
@@ -44,29 +43,21 @@ def batch(case_files, monkeypatch, request):
                         for name, worker in (("a", high), ("b", low))])
     with Archive(archive_path, initialize="synthetic") as archive:
         plan = bm.register(archive, {**scope, "families": [family]})
-    cases = {}
-    raw_policy = batch_runner.provider_policy._parse((source / "policy.json").read_bytes()).canonical
+    family_root = source.with_name("family")
+    family_root.mkdir(mode=0o700)
+    shutil.copytree(project, family_root / "seed")
+    for name in ("runner.py", "inputs", "expected"):
+        shutil.copyfile(source / name, family_root / name).chmod(0o600)
+    template = family_root / "request-template.json"
+    routine.save(template, request)
+    template.chmod(0o600)
+    families = source.with_name("families.json")
+    routine.save(families, {family["family"]: str(family_root)})
+    families.chmod(0o600)
     now = int(time.time())
-    for index, cell in enumerate(plan["cells"]):
-        cases[cell["id"]] = {}
-        for purpose in ("preflight", "execution"):
-            directory = source.with_name(f"{index}-{purpose}")
-            directory.mkdir(mode=0o700)
-            (directory / "home").mkdir(mode=0o700)
-            clone = directory.with_name(f"workspace-{index}-{purpose}")
-            subprocess.run(["/usr/bin/git", "clone", "-q", "--no-local", str(project), str(clone)], check=True)
-            clone.chmod(0o700)
-            for name in (*request["resources"], "registry.json", "bundle.zip", "observer"):
-                shutil.copy2(source / name, directory / name)
-            case_request = {**request, "workspace": str(clone), "assignment": {
-                "archive": str(archive_path), "batch": plan["sha256"], "cell": cell["id"]}}
-            raw = json.dumps(case_request).encode()
-            for name, content in (("policy.review.json", raw_policy), ("request.review.json", raw)):
-                path = directory / name
-                path.touch(mode=0o600)
-                path.write_bytes(content)
-            cases[cell["id"]][purpose] = dict(directory=str(directory), request=routine.digest(raw),
-                                             policy=routine.digest(raw_policy))
+    assert batch_runner.main(["prepare", str(archive_path), plan["sha256"], str(source), str(families),
+                              str(source / "policy.json"), str(source.with_name("prepared"))]) == 0
+    cases = json.loads(capsys.readouterr().out)["cases"]
     account = codex_account._account_scope({"account": {"type": "chatgpt"}, "userId": "private-fake-user",
                                            "workspaceRouting": {"chatgptAccountId": "private-fake-workspace",
                                                                 "backendOrigin": "https://chatgpt.com",
@@ -99,7 +90,11 @@ def batch(case_files, monkeypatch, request):
 
     original = routine.approval
     monkeypatch.setattr(routine, "approval", write_approval)
-    return authority_path, authority, plan
+    yield authority_path, authority, plan
+    for entry in cases.values():
+        for case in entry.values():
+            draft = json.loads((Path(case["directory"]) / "request.review.json").read_bytes())
+            shutil.rmtree(draft["workspace"])
 
 
 def invoke(path, document, *args):

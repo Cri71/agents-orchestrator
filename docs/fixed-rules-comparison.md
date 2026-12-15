@@ -25,6 +25,15 @@ Run this in an ordinary WSL terminal. Use a second native terminal to read the l
 
 Prepare two separate private cases per remaining cell using the existing routine artifacts. Each case has an empty owner-only `home`, a clean checkout at its own approved workspace path, and the existing Registry, bundle, observer, rollback and oracle files. Leave the reviewed request and canonical policy in owner-only `request.review.json` and `policy.review.json`. The runner checks the approved hashes and stages their exact bytes immediately before use. The call-free case is consumed independently of the execution case.
 
+To produce the inert cases in one step, put the common artifacts in a private assets directory (using the case filename `bundle.zip`). Supply an owner-only JSON object mapping each frozen family ID to an absolute private directory with `seed/`, `request-template.json`, `runner.py`, `inputs`, and `expected`. Reuse the frozen request templates and seed repositories. This command verifies them and clones distinct preflight and execution checkouts. It prints the `archive`, `batch`, and `cases` fields for the authorization review. The output directory must be new.
+
+```bash
+"$PYTHON" -IB -m orch.batch_runner prepare "$ARCHIVE" "$BATCH_SHA256" "$ASSETS" \
+    "$FAMILY_DIRECTORIES_JSON" "$POLICY_REVIEW_JSON" "$NEW_PRIVATE_CASE_ROOT"
+```
+
+Use the printed hashes as review material. Preparation neither approves the policy nor stages live authority.
+
 Record reviews of the exact per-case request and provider digests in one prospective authorization document. Each policy still requires the DNS, numeric peer and TLS review in the hardened subscription procedure. The runner makes no fresh provider-policy selections and cannot renew expiry or change the pins. Obtain the subscription binding privately through the existing hardened no-refresh account procedure with an approved policy. With the installed interpreter and the normal trusted Codex environment, the following returns only the derived binding digest. The policy must already have separate authority for account inspection.
 
 ```bash
