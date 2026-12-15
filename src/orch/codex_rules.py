@@ -70,8 +70,9 @@ class Invocation:
     def current(self, cfg):
         return not self.context_changes(cfg)
 
-    def require_current(self, cfg):
-        if changes := self.context_changes(cfg):
+    def require_current(self, cfg, *, phase="before_launch"):
+        codex.require_current(cfg, self.capability, phase=phase)
+        if changes := self.account.context_changes(cfg):
             raise InvocationContextChanged(changes)
         codex.require_scope(self.capability, self.account.mode, "shared-edit")
         if self.parent is not None:
@@ -414,7 +415,7 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             reasons.append("codex_verification_stream_invalid")
         if reasons:
             raise RoutingUnavailable(reasons[0])
-    invocation.require_current(cfg)
+    invocation.require_current(cfg, phase="after_process_exit")
     return {"configured": configured, "observed": {"model": None, "version": None, "effort": None},
             "verified_capabilities": ["text_input", "text_output", "workspace_edit"],
             "completed": True, "usage": {name: usage[name] for name in ("input_tokens", "output_tokens")},
