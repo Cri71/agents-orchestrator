@@ -140,6 +140,7 @@ def approval(root, name, value):
     require(approval_path.is_file() and not approval_path.is_symlink()
             and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
             "operator approval mismatch")
+    return expected
 
 
 def owned_plan(text, name):
@@ -659,9 +660,11 @@ class Routine:
         summary = sealed({"verdict": verdict, "attempts": attempts, "files": files, "observation": observation["sha256"],
                           "label": label["sha256"], "delivery": self.delivery})
         self.check_current()
-        approval(self.root, "review", summary)
+        approved_packet = approval(self.root, "review", summary)
         self.check_current()
-        verify(read_json((self.root / "review.json").read_bytes()))
+        packet = (self.root / "review.json").read_bytes()
+        require(digest(packet) == approved_packet, "reviewed packet changed")
+        verify(read_json(packet))
         require(all(digest((self.root / name).read_bytes()) == value for name, value in files.items()),
                 "reviewed evidence changed")
         with (closing(Store(self.root / "execution.db", read_only=True)) as store,
@@ -675,7 +678,7 @@ class Routine:
                     "reviewed archive changed")
         self.check_workspace()
         self.functional = verdict
-        self.final_packet = summary["sha256"]
+        self.final_packet = approved_packet
         if not self.assignment:
             require(passed, "independent functional failure")
 
@@ -703,7 +706,7 @@ class Routine:
                            and any(item["admitted"] is False for item in decisions[-1]["alternatives"])
                            else "orchestration")
             elif str(error) in ("attempts changed", "reviewed records changed", "reviewed evidence changed",
-                                "reviewed archive changed", "observation mismatch", "workspace or delivery drift",
+                                "reviewed archive changed", "reviewed packet changed", "observation mismatch", "workspace or delivery drift",
                                 "validation evidence mismatch", "attempt identity changed", "fresh receipt required"):
                 failure = "evidence_integrity"
         outcome = ("passed" if functional == "pass" else "failed") if stage == "completed" else (

@@ -318,6 +318,7 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
                 result = archive.read(f"result-{batch}-{cell}.json")
                 assert result["outcome"] == "passed"
                 assert result["measurement"]["functional"] == "pass"
+                assert result["measurement"]["evidence"]["packet"] == (root / "approve-review.sha256").read_text()
                 assert set(result["measurement"]["verifications"]) == {high, low}
                 assert [row["requested"]["effort"] for row in result["measurement"]["usage"]["attempts"]] == [
                     "high", "low", "high"]
