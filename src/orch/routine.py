@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from threading import Event
 from base64 import urlsafe_b64encode
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
@@ -145,6 +146,7 @@ def approval(root, name, value, *, check=None):
         time.sleep(0.25)
     if check is not None:
         check()
+    require(not (root / "STOP").exists() and time.monotonic() < deadline, "approval stopped")
     require(approval_path.is_file() and not approval_path.is_symlink()
             and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
             "operator approval mismatch")
@@ -278,7 +280,7 @@ class RoutineSupervisor(Supervisor):
         run.attempts[row["id"]] = row["result_json"]
         run.check_workspace()
         if role == "planner":
-            await asyncio.to_thread(run.approve, "plan", owned_plan(result.text, run.name))
+            await run.approve_plan(owned_plan(result.text, run.name))
         elif role == "reviewer":
             answer, _, rework = split_review(result.text)
             require(not rework and answer.strip().splitlines()[-1] == "APPROVE", "review declined")
@@ -368,10 +370,24 @@ class Routine:
                 and artifact(self.source) == (self.delivery or self.initial),
                 "workspace or delivery drift")
 
-    def approve(self, name, packet):
-        if self.batch_guard is None:
+    def approve(self, name, packet, *, cancelled=None):
+        if self.batch_guard is None and cancelled is None:
             return approval(self.root, name, packet)
-        return approval(self.root, name, packet, check=self.batch_guard.check)
+
+        def check():
+            if cancelled is not None and cancelled.is_set():
+                raise OperatorStopped("operator interrupted the approval wait")
+            if self.batch_guard is not None:
+                self.batch_guard.check()
+
+        return approval(self.root, name, packet, check=check)
+
+    async def approve_plan(self, packet):
+        cancelled = Event()
+        try:
+            return await asyncio.to_thread(self.approve, "plan", packet, cancelled=cancelled)
+        finally:
+            cancelled.set()
 
     def check_current(self):
         if self.batch_guard is not None:
@@ -718,6 +734,7 @@ class Routine:
                     and evidence_collection.accepted_label(archive, observation) == previous_label,
                     "reviewed archive changed")
             if self.assignment:
+                self.check_current()
                 archive.publish(f"label-{observation['id']}.json", label)
                 require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
         with closing(Store(evidence, read_only=True)) as reader:
@@ -780,6 +797,8 @@ def execute(run, *, confirm):
         run.verify()
         stage = "dispatch"
         dispatched = run.dispatch(run.root, PROVENANCE)
+        if dispatched == 130:
+            raise KeyboardInterrupt
         if dispatched != 0 and run.batch_guard is not None and run.batch_guard.stopped():
             raise OperatorStopped("batch operator stop")
         require(dispatched == 0, "Supervisor stopped")
