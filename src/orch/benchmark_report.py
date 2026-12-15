@@ -83,7 +83,7 @@ def _summary(cells):
 
 def report(archive, batch):
     plan = manifest._load(archive, batch)
-    require(plan["scope"].get("protocol") == manifest.ROUTINE, "not a hardened routine batch")
+    require(plan["scope"].get("protocol") in manifest.ROUTINE_PROTOCOLS, "not a hardened routine batch")
     groups = defaultdict(list)
     families = defaultdict(dict)
     for cell, state in zip(plan["cells"], manifest.status(archive, batch), strict=True):
@@ -119,6 +119,9 @@ def report(archive, batch):
                           "exact_p_value": p_value,
                           "right_minus_left_worker_wall_ms": stats.quantiles(latency_delta, .95, independent=True),
                           "right_minus_left_worker_api_equivalent_usd": stats.quantiles(cost_delta, .95, independent=True)})
-    return {"batch": batch, "ranking": None, "pairs": pairs,
+    scope = plan["scope"]
+    mode = ({"approval_method": manifest.DETERMINISTIC, "implementation": scope["implementation"]}
+            if scope["protocol"] == manifest.UNATTENDED else {})
+    return {"batch": batch, "ranking": None, "pairs": pairs, **mode,
             "profiles": [{"window": window, "profile": worker, **_summary(cells)}
                          for (window, worker), cells in sorted(groups.items())]}

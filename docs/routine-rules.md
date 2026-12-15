@@ -129,6 +129,8 @@ Create `$CASE/run/STOP` to refuse further admissions. Interrupt the operator
 process for immediate cancellation of work in progress. Retain the entire
 case including `stop.json` and stopped usage when available.
 
+The live per-case Planner proposal and final evidence approval instructions in this document apply to ordinary maintenance and interactive comparisons. Only the separately approved, explicitly versioned bounded unattended benchmark procedure in fixed-rules-comparison.md may use prospective deterministic decisions for both gates. This exception cannot confer authority on ordinary tasks or previously frozen batches.
+
 Only the following native tool sequence is eligible. The Worker inspects with
 `/usr/bin/git show HEAD:<source>`, runs the validator if a failing baseline is
 required, uses a single file update, then runs the validator. The Reviewer

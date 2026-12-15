@@ -20,6 +20,7 @@ from .live_routing import RoutingUnavailable, _private
 from .requested_evidence import fields, is_hash
 
 KIND = "orch_fixed_rules_batch_authority_v1"
+UNATTENDED_KIND = "orch_fixed_rules_batch_authority_v2"
 LIMITS = "max_starts max_admission_mills reviewer_reserve_mills retries fallbacks exploration"
 
 
@@ -53,16 +54,19 @@ def batch_lock(archive, batch):
 
 
 class Authority:
-    def __init__(self, path, approved):
+    def __init__(self, path, approved, *, unattended=False):
         self.path, self.approved = path, approved
         self.output = sys.stdout
         raw = private_bytes(path)
         routine.require(routine.digest(raw) == approved, "batch authority digest mismatch")
         self.document = data = routine.read_json(raw)
+        self.unattended = unattended
         fields(data, "kind archive batch release record registry runtime_contract account_binding provider_authorities "
-               "not_before expires_at cases " + LIMITS, "invalid batch authority")
-        routine.require(data["kind"] == KIND and all(is_hash(data[k]) for k in
-                        ("batch", "record", "registry", "account_binding"))
+               "not_before expires_at cases " + LIMITS + (" unattended_contract" if unattended else ""),
+               "invalid batch authority")
+        routine.require(data["kind"] == (UNATTENDED_KIND if unattended else KIND)
+                        and (not unattended or data["unattended_contract"] == manifest.UNATTENDED_CONTRACT)
+                        and all(is_hash(data[k]) for k in ("batch", "record", "registry", "account_binding"))
                         and data["release"] == routine.gitutil.orch_commit()
                         and data["record"] == routine.installed_record()
                         and data["registry"] == routine.REGISTRY
@@ -98,7 +102,8 @@ class Authority:
     def bind(self, plan, remaining, used):
         data = self.document
         scope = plan["scope"]
-        routine.require(scope["implementation"] == data["release"] and scope.get("record") == data["record"]
+        routine.require((scope["protocol"] == manifest.UNATTENDED) == self.unattended
+                        and scope["implementation"] == data["release"] and scope.get("record") == data["record"]
                         and scope["registry"] == data["registry"] and scope["runtime"] == digest(data["runtime_contract"]),
                         "batch scope mismatch")
         cells = {c["id"] for c in plan["cells"]}
@@ -120,6 +125,14 @@ class Authority:
                         and parent.release == data["release"] and parent.provider_sha256 == run.request["policy_sha256"]
                         and {host for host, _ in parent.transport.destinations} <= set(data["provider_authorities"]),
                         "batch account, runtime or provider binding mismatch")
+        if self.unattended:
+            if run.batch_account is None:
+                run.batch_account = invocation.account
+            else:
+                routine.require(run.batch_account.stamp == invocation.account.stamp
+                                and run.batch_account.source == invocation.account.source
+                                and run.batch_account.launcher == invocation.account.launcher,
+                                "unattended login context changed")
 
     def admit(self, run, role, invocation, profile):
         try:
@@ -142,15 +155,19 @@ class Authority:
         # Persist admission before the process can start. A crash leaves an uncertain
         # reservation and a consumed claim, which prevents automatic continuation.
         path = run.root / f"batch-admission-{name}.json"
+        entry = sealed({"batch": data["batch"], "cell": run.assignment["cell"], "authority": self.approved,
+                        "role": role, "profile": profile, "sequence": current,
+                        "admission_mills": self.quote, "when": time.time()})
         with path.open("x") as stream:
-            json.dump(sealed({"batch": data["batch"], "cell": run.assignment["cell"], "authority": self.approved,
-                              "role": role, "profile": profile, "sequence": current,
-                              "admission_mills": self.quote, "when": time.time()}), stream)
+            json.dump(entry, stream)
             stream.flush()
             os.fsync(stream.fileno())
         with provider_policy._trusted_directory(run.root) as directory:
             os.fsync(directory)
         self.starts, self.reviewers = current, reserved
+        if self.unattended:
+            run.admissions.append(entry)
+            run.logs[path.name] = routine.digest(path.read_bytes())
         print(f"Batch admission {current}/{data['max_starts']} {role} {profile}. "
               f"{data['max_admission_mills'] - current * self.quote} admission mills remaining.",
               file=self.output, flush=True)
@@ -237,7 +254,7 @@ def run(authority, *, resume):
     stop_reason = None
     with batch_lock(authority.archive, batch), Archive(authority.archive) as archive:
         plan = manifest._load(archive, batch)
-        routine.require(plan["scope"].get("protocol") == manifest.ROUTINE, "not a hardened routine batch")
+        routine.require(plan["scope"].get("protocol") in manifest.ROUTINE_PROTOCOLS, "not a hardened routine batch")
         routine.require(archive.manifest["mode"] == routine.PROVENANCE, "batch archive provenance mismatch")
         try:
             remaining, used = pending(archive, plan, resume)
@@ -296,7 +313,7 @@ def prepare(argv):
         plan = manifest._load(archive, args.batch)
         remaining, _ = pending(archive, plan, resume=True)
     scope = plan["scope"]
-    routine.require(scope.get("protocol") == manifest.ROUTINE and scope["implementation"] == routine.gitutil.orch_commit()
+    routine.require(scope.get("protocol") in manifest.ROUTINE_PROTOCOLS and scope["implementation"] == routine.gitutil.orch_commit()
                     and scope.get("record") == routine.installed_record() and scope["registry"] == routine.REGISTRY,
                     "batch installation mismatch")
     runtime = routine.read_json(policy)["runtime_contract"]
@@ -364,12 +381,13 @@ def main(argv=None):
     parser.add_argument("authority", type=Path)
     parser.add_argument("--approve-authority", required=True)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--unattended", action="store_true")
     args = parser.parse_args(argv)
     old_umask = os.umask(0o077)
     try:
         routine.require(Path(os.environ["HOME"]).is_absolute() and Path(os.environ["CODEX_HOME"]).is_absolute(),
                         "explicit host HOME and CODEX_HOME required")
-        run(Authority(args.authority.absolute(), args.approve_authority), resume=args.resume)
+        run(Authority(args.authority.absolute(), args.approve_authority, unattended=args.unattended), resume=args.resume)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:

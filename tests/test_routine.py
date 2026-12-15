@@ -39,13 +39,26 @@ from orch.store import Store
 
 def prepare_fake(binary, mode, monkeypatch, version="0.174.0"):
     source = binary.read_text()
+    if mode.startswith("unattended"):
+        source = source.replace('elif "fixture plan request" in prompt and "Task 1" not in prompt:',
+                                'elif "No tools or other text." in prompt:')
     start = source.index('elif role == "planner":\n')
     end = source.index('\nif mode in ("unknown-event"', start)
     source = source[:start] + '''
 elif role == "planner":
-    name = "bad.py" if FAULT == "owner" else "candidate.py"
-    answer = json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
-                                    "files": [name], "depends_on": []}]})
+    if FAULT.startswith("unattended"):
+        answer = prompt.split("No tools or other text.\\n", 1)[1]
+        if FAULT in ("unattended-invalid", "unattended-extra"):
+            proposal = json.loads(answer)
+            if FAULT == "unattended-invalid":
+                proposal["tasks"][0]["prompt"] = "Change the experiment"
+            else:
+                proposal["tasks"][0]["files"].append("test_public.py")
+            answer = json.dumps(proposal)
+    else:
+        name = "bad.py" if FAULT == "owner" else "candidate.py"
+        answer = json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
+                                        "files": [name], "depends_on": []}]})
 else:
     import subprocess
     import shlex
