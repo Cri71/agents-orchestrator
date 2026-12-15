@@ -339,7 +339,8 @@ class Backend(CodexBackend):
 def verification_diagnostics() -> dict:
     return {
         "kind": "codex_shared_edit_verification", "result": "unverified",
-        "cli_version": None, "cli_exit_code": None, "reasons": [],
+        "cli_version": None, "cli_exit_code": None, "process_started": None,
+        "launcher_termination": None, "reasons": [],
         "checks": dict.fromkeys((
             "cli_completed", "structured_stream_valid", *CONFIGURATION_REASONS,
             "completed_edit_event", "proof_absent_before", "proof_file_exists", "proof_content_match",
@@ -382,6 +383,8 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             raise RoutingUnavailable(reasons[0]) from None
         checks["cli_completed"] = result.ok
         report["cli_exit_code"] = result.exit_code
+        report["process_started"] = result.facts.process_started
+        report["launcher_termination"] = result.facts.termination
         if not result.ok:
             reasons.append("codex_verification_usage_limit" if usage_limit_error(result)
                            else "codex_verification_incomplete")

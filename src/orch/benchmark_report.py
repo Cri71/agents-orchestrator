@@ -18,6 +18,11 @@ def _native(row):
     return "unknown"
 
 
+def _functional(result):
+    measurement = result.get("measurement", {})
+    return measurement.get("functional") if measurement.get("stage") == "completed" else None
+
+
 def _worker(result):
     attempts = (result.get("measurement", {}).get("usage") or {}).get("attempts", [])
     return next((row for row in attempts if row["role"] == "worker"), {})
@@ -32,11 +37,12 @@ def _summary(cells):
         worker.append(_worker(result))
         launches.extend(row for row in attempts if row["process_started"] is True)
         for verification in measurement.get("verifications", {}).values():
-            if verification["cli_exit_code"] is not None:
+            exit_code = verification["cli_exit_code"]
+            if verification.get("process_started", exit_code is not None) is True:
                 counts = verification["observations"].get("token_counts") or {}
                 launches.append({"role": "verification", "process_started": True,
-                                 "exit_code": verification["cli_exit_code"],
-                                 "launcher_termination": None, "wall_ms": None,
+                                 "exit_code": exit_code, "wall_ms": None,
+                                 "launcher_termination": verification.get("launcher_termination", "exit"),
                                  "input_tokens": counts.get("input_tokens"), "output_tokens": counts.get("output_tokens"),
                                  "cached_input_tokens": counts.get("cached_input_tokens"),
                                  "api_equivalent_usd": verification.get("api_equivalent_usd")})
@@ -45,10 +51,12 @@ def _summary(cells):
         values = [row[key] for row in launches if row.get(key) is not None]
         resource[key] = {"measured": len(values), "missing_for_confirmed_launches": len(launches) - len(values),
                          "subtotal": sum(values) if values else None}
-    verdicts = [result.get("measurement", {}).get("functional") for _, result in cells]
+    verdicts = [_functional(result) for _, result in cells]
     accepted = sum(result.get("outcome") == "passed" for _, result in cells)
     costs = resource["api_equivalent_usd"]
     complete = all(result.get("measurement", {}).get("stage") == "completed" for _, result in cells)
+    expected = sum(sum(cell["expected"].values()) + manifest.verification_count(cell["config"])
+                   for cell, _ in cells)
     return {
         "assigned": len(cells),
         "outcomes": dict(Counter(result["outcome"] for _, result in cells)),
@@ -59,8 +67,7 @@ def _summary(cells):
         "accepted_assignments": accepted,
         "confirmed_native_launches": len(launches),
         "native_outcomes_by_role": {role: dict(Counter(
-            ("success" if row["exit_code"] == 0 else "failure") if role == "verification" else _native(row)
-            for row in launches if row["role"] == role)) for role in ("verification", "planner", "worker", "reviewer")},
+            _native(row) for row in launches if row["role"] == role)) for role in ("verification", "planner", "worker", "reviewer")},
         "worker_native_outcomes": dict(Counter(_native(row) if row else "unknown" for row in worker)),
         "worker_wall_ms": stats.quantiles([row["wall_ms"] for row in worker
                                          if row.get("timing") == "measured" and row["wall_ms"] is not None],
@@ -68,7 +75,8 @@ def _summary(cells):
         "verification_wall_ms": None,
         "resources": resource,
         "api_equivalent_cost_per_accepted": (costs["subtotal"] / accepted
-                                             if accepted and complete and not costs["missing_for_confirmed_launches"]
+                                             if accepted and complete and len(launches) == expected
+                                             and not costs["missing_for_confirmed_launches"]
                                              else None),
     }
 
@@ -92,7 +100,7 @@ def report(archive, batch):
         for left, right in combinations(profiles, 2):
             assigned = [values for (split, _), values in families.items() if window == split
                         and {left, right} <= values.keys()]
-            verdicts = [tuple(values[arm].get("measurement", {}).get("functional") for arm in (left, right))
+            verdicts = [tuple(_functional(values[arm]) for arm in (left, right))
                         for values in assigned]
             known = [pair for pair in verdicts if None not in pair]
             worker_pairs = [(_worker(values[left]), _worker(values[right])) for values in assigned]

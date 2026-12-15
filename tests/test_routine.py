@@ -23,7 +23,7 @@ from test_codex_hardened import (  # noqa: F401
     write_policy,
 )
 
-from orch import benchmark_manifest, codex_capability, provider_transport, public_validation, registry, routine
+from orch import benchmark_manifest, codex_capability, live_routing, provider_transport, public_validation, registry, routine
 from orch.benchmark_report import report as paired_report
 from orch.calibration import digest as document_digest
 from orch.evidence_archive import Archive, verify
@@ -193,7 +193,8 @@ def case_files(fake_operator, observer, public_test_bundle, monkeypatch):  # noq
 @pytest.mark.parametrize(("fault", "fake_operator"), [
     *((fault, "0.174.0") for fault in ("none", "owner", "claim", "replaced", "failed", "missing", "overlap", "stop")),
     *((fault, "0.177.4") for fault in ("none", "claim", "unowned", "handoff-facts", "handoff-extra",
-                                      "attempt-id", "late-record", "oracle", "benchmark", "benchmark-fixture", "benchmark-receipt")),
+                                      "attempt-id", "late-record", "oracle", "benchmark", "benchmark-fixture", "benchmark-receipt",
+                                      "benchmark-late-record", "benchmark-oracle", "benchmark-observer")),
 ], indirect=["fake_operator"])
 def test_routine_dispatch(case_files, fault, monkeypatch):
     binary, path, approved = case_files
@@ -208,7 +209,7 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
         subprocess.run([*git, "-c", "user.name=fixture", "-c", "user.email=test@invalid",
                         "commit", "-qm", "Add tracked asset"], check=True)
         request.update(base=routine.gitutil.head_commit(project), checkout_max_bytes=64 * 1024**2)
-    if fault == "oracle":
+    if fault in ("oracle", "benchmark-oracle"):
         expected = path.parent / "expected"
         expected.write_text("9\n")
         request["resources"]["expected"] = routine.digest(expected.read_bytes())
@@ -223,6 +224,8 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
             plan = benchmark_manifest.register(archive, {
                 "protocol": benchmark_manifest.ROUTINE, "seed": 0, "implementation": request["revision"],
                 "runtime": document_digest(request["runtime_contract"]), "registry": routine.REGISTRY,
+                "record": request["record_sha256"],
+                "observer": "0" * 64 if fault == "benchmark-observer" else request["observer_sha256"],
                 "max_invocations": 9, "max_admission_mills": 585,
                 "families": [{"family": document_digest("benchmark"), "window": "training",
                               "seed_commit": request["base"], "goal": document_digest(request["goal"]),
@@ -242,7 +245,7 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
     def operator_save(path, value):
         token = save(path, value)
         if path.parent == root and path.name in ("plan.json", "review.json"):
-            if fault == "late-record" and path.name == "review.json":
+            if fault in ("late-record", "benchmark-late-record") and path.name == "review.json":
                 with closing(Store(root / "execution.db")) as store:
                     worker = store.attempts(1)[1]
                     store.update_attempt(worker["id"], wall_ms=worker["wall_ms"] + 1)
@@ -282,8 +285,9 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
 
         monkeypatch.setattr(routine.Routine, "reconcile", reconcile_with_substituted_id)
     args = [str(path), "--approve-request", approved, "--confirm-model-call"]
-    if fault == "benchmark-fixture":
-        with pytest.raises(ValueError, match="benchmark task binding mismatch"):
+    if fault in ("benchmark-fixture", "benchmark-observer"):
+        binding = "release" if fault == "benchmark-observer" else "task"
+        with pytest.raises(ValueError, match=f"benchmark {binding} binding mismatch"):
             routine.main(args)
         with Archive(archive_path) as archive:
             assert all(row["status"] == "unstarted" for row in benchmark_manifest.status(archive, batch))
@@ -311,13 +315,29 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
             assert comparison["pairs"][0]["missing_pairs"] == 1
             assert all(item["functional"]["labeled"] == 0 for item in comparison["profiles"])
         return
-    if fault in ("none", "benchmark"):
-        assert routine.main(args) == 0
-        if fault == "benchmark":
+    if fault == "benchmark-late-record":
+        with pytest.raises(ValueError, match="reviewed records changed"):
+            routine.main(args)
+        with (closing(Store(root / "evidence.db", read_only=True)) as evidence,
+              Archive(root / "archive") as local, Archive(archive_path) as archive):
+            (observation, labels), = validated_records(evidence.conn)
+            assert not labels and f"label-{observation['id']}.json" not in local.names()
+            result = archive.read(f"result-{batch}-{cell}.json")
+            assert result["measurement"]["failure"] == "evidence_integrity"
+            assert result["measurement"]["functional"] is None
+            comparison = paired_report(archive, batch)
+            assert comparison["pairs"][0]["missing_pairs"] == 1
+            row = next(item for item in comparison["profiles"] if item["profile"] == low)
+            assert row["confirmed_native_launches"] == 5 and row["functional"]["labeled"] == 0
+        return
+    if fault in ("none", "benchmark", "benchmark-oracle"):
+        rejected = fault == "benchmark-oracle"
+        assert routine.main(args) == int(rejected)
+        if fault.startswith("benchmark"):
             with Archive(archive_path) as archive:
                 result = archive.read(f"result-{batch}-{cell}.json")
-                assert result["outcome"] == "passed"
-                assert result["measurement"]["functional"] == "pass"
+                assert result["outcome"] == ("failed" if rejected else "passed")
+                assert result["measurement"]["functional"] == ("fail" if rejected else "pass")
                 assert result["measurement"]["evidence"]["packet"] == (root / "approve-review.sha256").read_text()
                 assert set(result["measurement"]["verifications"]) == {high, low}
                 assert [row["requested"]["effort"] for row in result["measurement"]["usage"]["attempts"]] == [
@@ -326,8 +346,36 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
                 comparison = paired_report(archive, batch)
                 assert comparison["ranking"] is None and comparison["pairs"][0]["missing_pairs"] == 1
                 row, = [item for item in comparison["profiles"] if item["profile"] == low]
-                assert row["confirmed_native_launches"] == 5 and row["functional"]["positive"] == 1
+                assert row["confirmed_native_launches"] == 5 and row["functional"]["positive"] == int(not rejected)
                 assert row["verification_wall_ms"] is None
+            second_case = path.parent.with_name("second-operator")
+            second_case.mkdir(mode=0o700)
+            (second_case / "home").mkdir(mode=0o700)
+            for name in (*request["resources"], "observer", "bundle.zip", "registry.json", "policy.json"):
+                shutil.copy2(path.parent / name, second_case / name)
+            second_project = second_case.with_name("second-project")
+            subprocess.run(["/usr/bin/git", "clone", "--no-local", "-q", request["workspace"], str(second_project)],
+                           check=True)
+            second_project.chmod(0o700)
+            second_request = {**request, "workspace": str(second_project),
+                              "assignment": {**request["assignment"], "cell": plan["cells"][1]["id"]}}
+            second_path = second_case / "request.json"
+            second_approval = save(second_path, second_request)
+            first_root = root
+            root = second_case / "run"
+            with monkeypatch.context() as patch:
+                patch.setenv("HOME", str(second_case / "home"))
+                patch.setattr(live_routing, "_directory", lambda: second_case / "attestations")
+                assert routine.main([str(second_path), "--approve-request", second_approval,
+                                     "--confirm-model-call"]) == int(rejected)
+            with Archive(archive_path) as archive:
+                comparison = paired_report(archive, batch)
+                pair, = comparison["pairs"]
+                assert pair["assigned_pairs"] == pair["evaluated_pairs"] == 1 and pair["missing_pairs"] == 0
+                row = next(item for item in comparison["profiles"] if item["profile"] == high)
+                assert row["confirmed_native_launches"] == 4 and row["functional"]["positive"] == int(not rejected)
+                assert all(state["status"] == "recorded" for state in benchmark_manifest.status(archive, batch))
+            root = first_root
     else:
         reason = {"attempt-id": "attempts changed", "late-record": "reviewed records changed",
                   "oracle": "independent functional failure"}.get(fault, "Supervisor stopped")
@@ -338,18 +386,18 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
             assert not (root / "reviewer.log").exists()
         if fault == "attempt-id":
             assert not (root / "evaluation.json").exists()
-    if fault in ("none", "late-record", "oracle", "benchmark"):
+    if fault in ("none", "late-record", "oracle", "benchmark", "benchmark-oracle"):
         packet = json.loads((root / "review.json").read_bytes())
         evaluation = json.loads((root / "evaluation.json").read_bytes())
         verify(packet)
         verify(evaluation)
-        assert evaluation["passed"] == (fault != "oracle")
+        assert evaluation["passed"] == (fault not in ("oracle", "benchmark-oracle"))
         with closing(Store(root / "evidence.db", read_only=True)) as evidence, Archive(root / "archive") as archive:
             (observation, [label]), = validated_records(evidence.conn)
             assert archive.read(f"run-{observation['id']}.json") == observation
             assert archive.read(f"label-{observation['id']}.json") == label
             assert packet["label"] == label["sha256"]
-            assert label["result"]["verdict"] == ("functional_failure" if fault == "oracle" else "functional_pass")
+            assert label["result"]["verdict"] == ("functional_failure" if fault in ("oracle", "benchmark-oracle") else "functional_pass")
         if fault == "oracle":
             assert json.loads((root / "stopped-usage.json").read_bytes())["independent_acceptance"]["functional"] == "fail"
     if fault == "none":
@@ -362,11 +410,11 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
     with closing(Store(root / "execution.db", read_only=True)) as store:
         attempts = store.attempts(1)
         roles = ["planner"] if fault in ("owner", "stop") else ["planner", "worker"]
-        finished_roles = fault in ("none", "attempt-id", "late-record", "oracle", "benchmark")
+        finished_roles = fault in ("none", "attempt-id", "late-record", "oracle", "benchmark", "benchmark-oracle")
         assert [row["role"] for row in attempts] == (list(routine.ROLES) if finished_roles else roles)
         reservation = store.routing_decision(attempts[0]["routing_decision_id"])["selection"]["admission"]
         assert reservation["review_reservation_usd"] == routine.QUOTE
-        if fault in ("none", "oracle", "benchmark"):
+        if fault in ("none", "oracle", "benchmark", "benchmark-oracle"):
             worker = attempts[1]
             handoff = json.loads(worker["result_json"])
             assert handoff["summary"] == "Updated the constant"

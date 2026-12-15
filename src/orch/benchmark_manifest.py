@@ -37,8 +37,11 @@ def rotate(items, offset):
 
 def freeze(spec):
     routine = spec.get("protocol") == ROUTINE
+    release_fields = ("record", "observer") if routine and {"record", "observer"} & spec.keys() else ()
     fields(spec, "seed implementation registry runtime families max_invocations" +
-           (" protocol max_admission_mills" if routine else ""), "invalid benchmark specification")
+           (" protocol max_admission_mills" if routine else "") + "".join(f" {key}" for key in release_fields),
+           "invalid benchmark specification")
+    require(all(is_hash(spec[key]) for key in release_fields), "invalid benchmark release binding")
     if routine:
         require(count(spec["max_admission_mills"]) and spec["max_admission_mills"] > 0,
                 "invalid benchmark admission cap")
@@ -50,6 +53,7 @@ def freeze(spec):
     content = {k: spec[k] for k in ("seed", "implementation", "registry", "runtime", "max_invocations")}
     if routine:
         content.update(protocol=ROUTINE, max_admission_mills=spec["max_admission_mills"])
+        content.update({key: spec[key] for key in release_fields})
     family_counter = {"training": 0, "holdout": 0}
     for family in spec["families"]:
         fields(family, " ".join((*family_fields, "arms")), "invalid case definition")
