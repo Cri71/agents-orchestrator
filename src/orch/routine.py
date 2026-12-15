@@ -320,8 +320,14 @@ class RoutineSupervisor(Supervisor):
                 require(final == before, "worker attempt changed")
             self.routine.attempts[row["id"]] = final
             if self.routine.unattended_descriptor is not None:
-                require(task.result and {"summary", "interface", "open_issues"} <= task.result.keys(),
-                        "missing structured Worker RESULT")
+                _, tag, payload = result.text.rpartition("RESULT:")
+                require(tag and task.result, "missing structured Worker RESULT")
+                handoff = read_json(payload.strip().removesuffix("```").strip())
+                require(isinstance(handoff, dict) and handoff.keys() == {"summary", "interface", "open_issues"}
+                        and isinstance(handoff["summary"], str) and handoff["summary"].strip()
+                        and isinstance(handoff["interface"], str) and isinstance(handoff["open_issues"], list)
+                        and all(isinstance(issue, str) for issue in handoff["open_issues"])
+                        and canonical(handoff) == canonical(task.result), "invalid structured Worker RESULT")
                 persisted = dict(row)
                 original = self.routine.attempt_snapshots[row["id"]]
                 handoff = {"result_json", "execution_finished_at", "execution_span_ms"}
