@@ -1,5 +1,8 @@
 """Exercise the native runner with the actual hardened comparative lifecycle."""
 from contextlib import closing
+import csv
+from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
@@ -11,7 +14,7 @@ from test_routine import (  # noqa: F401
     observer, prepare_fake, public_test_bundle, rules, saved_login,
 )
 
-from orch import batch_runner, benchmark_manifest as bm, codex_account, codex_rules, live_routing, routine
+from orch import batch_runner, benchmark_export, benchmark_manifest as bm, codex_account, codex_rules, live_routing, routine
 from orch.calibration import digest
 from orch.evidence_archive import Archive, verify
 from orch.evidence_db import validated_records
@@ -232,7 +235,7 @@ def test_stop_at_verifier_spawn_blocks_process_start(batch, monkeypatch):
 @pytest.mark.parametrize("fake_operator", ["0.177.4"], indirect=True)
 @pytest.mark.parametrize("batch", ["unattended"], indirect=True)
 @pytest.mark.parametrize("pause", [False, True])
-def test_four_assignments_unattended(batch, monkeypatch, pause):
+def test_four_assignments_unattended(batch, monkeypatch, pause, capsys):
     path, authority, plan = batch
     assert invoke(path, authority) == 1  # Explicit opt-in required.
     assert read_results(authority) == []
@@ -277,8 +280,46 @@ def test_four_assignments_unattended(batch, monkeypatch, pause):
         with closing(Store(root / "execution.db", read_only=True)) as store:
             worker, = [row for row in store.attempts(1) if row["role"] == "worker"]
             assert json.loads(worker["result_json"])["summary"] == "Updated the constant"
+    output = capsys.readouterr().out
+    assert "Call-free admission refusal confirmed as expected" in output
+    assert "Verification 2/2" in output
+    for index in range(1, 5):
+        assert f"assignment {index}/4] Local Run #1 · worker ok" in output
+    directory = Path(output.rsplit("Batch results: ", 1)[1].splitlines()[0])
+    files = {p.name: p.read_text() for p in directory.iterdir()}
+    assert set(files) == {"batch-summary.json", "paired-report.json", "performance.csv", "execution.log",
+                          "usage-summary.json", "verification-usage.json", "persistence-report.json", "manifest.sha256"}
+    for line in files["manifest.sha256"].splitlines():
+        checksum, name = line.split()
+        assert sha256(files[name].encode()).hexdigest() == checksum
+    rows = list(csv.DictReader(StringIO(files["performance.csv"])))
+    assert len(rows) == 18
+    assert sorted(int(row["admission_sequence"]) for row in rows) == list(range(1, 19))
+    assert {row["run_id"] for row in rows if row["role"] == "worker"} == {"1"}
+    assert len({row["execution_uid"] for row in rows}) == 4
+    assert len({row["observation"] for row in rows}) == 4
+    verification = json.loads(files["verification-usage.json"])["records"]
+    assert len(verification) == 6 and all(v["wall_ms"] is None for v in verification)
+    assert all(v["process_started"] is True and v["receipt"] for v in verification)
+    links = json.loads(files["persistence-report.json"])["assignments"]
+    assert all(link["local_status"] == "verified" and link["central_ingestion"] == "not_checked" for link in links)
+    usage = results[0]["measurement"]["usage"]
+    evidence = results[0]["measurement"]["evidence"]
+    wrong = benchmark_export.case_persistence(Path(links[1]["execution_store"]).parent, usage, evidence, True)
+    assert wrong["local_status"] == "mismatch" and "label" not in wrong
+    assert all("synthetic hardened login" not in content and "private-fake-user" not in content
+               and authority["account_binding"] not in content for content in files.values())
     assert invoke(path, authority, "--unattended", "--resume") == 0
     assert read_results(authority) == results
+    resumed = Path(capsys.readouterr().out.rsplit("Batch results: ", 1)[1].splitlines()[0])
+    for name in ("paired-report.json", "performance.csv", "usage-summary.json", "verification-usage.json"):
+        assert (resumed / name).read_text() == files[name]
+    if pause:
+        subset = {**authority, "cases": {plan["cells"][-1]["id"]: authority["cases"][plan["cells"][-1]["id"]]}}
+        assert invoke(path, subset, "--unattended", "--resume") == 0
+        reduced = Path(capsys.readouterr().out.rsplit("Batch results: ", 1)[1].splitlines()[0])
+        missing = json.loads((reduced / "persistence-report.json").read_bytes())["assignments"][0]
+        assert missing["local_status"] == "unavailable" and missing["label"] == evidence["approval"]["label"]
 
 
 @pytest.mark.parametrize("fake_operator", ["0.177.4"], indirect=True)
@@ -358,7 +399,7 @@ def test_unattended_expired_provider_policy_is_ineligible(batch):
 
 @pytest.mark.parametrize("fake_operator", ["0.177.4"], indirect=True)
 @pytest.mark.parametrize("batch", ["unattended"], indirect=True)
-def test_unattended_ctrl_c_keeps_verified_start_and_consumed_claim(batch, monkeypatch):
+def test_unattended_ctrl_c_keeps_verified_start_and_consumed_claim(batch, monkeypatch, capsys):
     path, authority, _ = batch
     dispatch = routine.Routine.dispatch
 
@@ -373,6 +414,14 @@ def test_unattended_ctrl_c_keeps_verified_start_and_consumed_claim(batch, monkey
     assert stopped["outcome"] == "interrupted" and stopped["measurement"]["stage"] == "dispatch"
     (verification,) = stopped["measurement"]["verifications"].values()
     assert verification["process_started"] is True and verification["cli_exit_code"] == 0
+    output = capsys.readouterr().out
+    directory = Path(output.rsplit("Batch results: ", 1)[1].splitlines()[0])
+    summary = json.loads((directory / "batch-summary.json").read_bytes())
+    assert summary["stop"] == "KeyboardInterrupt" and summary["confirmed_starts"] == 1
+    assert [row["status"] for row in summary["assignments"]] == ["interrupted"] + ["unstarted"] * 3
+    rows = list(csv.DictReader((directory / "performance.csv").read_text().splitlines()))
+    assert len(rows) == 4 and rows[0]["role"] == "verification" and rows[0]["wall_ms"] == ""
+    assert not any(row["label"] for row in rows)
     assert invoke(path, authority, "--unattended", "--resume") == 1
     assert read_results(authority) == [stopped]
 

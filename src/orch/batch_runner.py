@@ -6,14 +6,14 @@ import argparse
 import fcntl
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 
-from . import benchmark_manifest as manifest, benchmark_report, provider_policy, public_validation, registry, routine
+from . import benchmark_export, benchmark_manifest as manifest, benchmark_report, provider_policy, public_validation, registry, routine
 from .calibration import digest
 from .evidence_archive import Archive, sealed, verify
 from .live_routing import RoutingUnavailable, _private
@@ -57,6 +57,9 @@ class Authority:
     def __init__(self, path, approved, *, unattended=False):
         self.path, self.approved = path, approved
         self.output = sys.stdout
+        self.context = ""
+        self.events = []
+        self.stop_type = None
         raw = private_bytes(path)
         routine.require(routine.digest(raw) == approved, "batch authority digest mismatch")
         self.document = data = routine.read_json(raw)
@@ -88,6 +91,12 @@ class Authority:
         self.starts = 0
         self.reviewers = 0
         self.check()
+
+    def progress(self, message):
+        text = f"{self.context}{message}"
+        self.events.append(f"{time.strftime('%H:%M:%S')} {text}")
+        with suppress(OSError):
+            print(text, file=self.output, flush=True)
 
     def stopped(self):
         return os.path.lexists(self.path.parent / "STOP")
@@ -168,9 +177,8 @@ class Authority:
         if self.unattended:
             run.admissions.append(entry)
             run.logs[path.name] = routine.digest(path.read_bytes())
-        print(f"Batch admission {current}/{data['max_starts']} {role} {profile}. "
-              f"{data['max_admission_mills'] - current * self.quote} admission mills remaining.",
-              file=self.output, flush=True)
+        self.progress(f"Reserved launch {current}/{data['max_starts']} for {role} {profile} · "
+                      f"Registry admission {current * self.quote}/{data['max_admission_mills']} mills.")
         self.check()
         routine.require(run.expires > time.time(), "dispatch stopped")
 
@@ -259,24 +267,34 @@ def run(authority, *, resume):
         try:
             remaining, used = pending(archive, plan, resume)
             authority.bind(plan, remaining, used)
+            authority.progress(f"Batch {batch} · {len(plan['cells']) - len(remaining)} completed, "
+                               f"{len(remaining)} remaining · {used}/{data['max_starts']} confirmed starts from sealed results")
             for index, cell in enumerate(remaining, len(plan["cells"]) - len(remaining) + 1):
+                authority.context = f"[{batch[:12]} assignment {index}/{len(plan['cells'])}] "
                 authority.check()
                 entry = data["cases"][cell["id"]]
                 fields(entry, "preflight execution", "missing preflight or execution approval")
                 before = read_case(authority, cell, entry["preflight"], "preflight")
                 execute = read_case(authority, cell, entry["execution"], "execution")
                 routine.require(before[0] != execute[0] and before[1] != execute[1], "preflight and execution must be separate")
-                print(f"Assignment {index}/{len(plan['cells'])} {cell['id']} · Worker {cell['config']['worker']} · preflight", flush=True)
+                title = cell.get("planner_descriptor", {}).get("title") or cell["family"]
+                authority.progress(f"{title} · family {cell['family']} ({cell['window']}) · "
+                                   f"Worker {cell['config']['worker']} · call-free preflight")
                 started = time.monotonic()
                 stage(authority, before[0], *before[2:], confirm=False)
                 execute = read_case(authority, cell, entry["execution"], "execution")
-                print("Starting scoped verification and dispatch.", flush=True)
+                authority.progress("Call-free preflight passed · starting scoped verification")
                 stage(authority, execute[0], *execute[2:], confirm=True)
                 result = archive.read(f"result-{batch}-{cell['id']}.json")
                 routine.require(result["measurement"]["stage"] == "completed", "batch assignment did not complete")
-                print(f"Assignment {index} {result['outcome']} in {time.monotonic() - started:.1f}s.", flush=True)
+                authority.progress(f"Independent functional verdict {result['outcome']} · "
+                                   f"assignment {time.monotonic() - started:.1f}s · batch {time.monotonic() - began:.1f}s · "
+                                   f"{index} completed, {len(plan['cells']) - index} remaining · "
+                                   f"{authority.starts}/{data['max_starts']} confirmed starts")
         except BaseException as exc:
             stop_reason = str(exc) or type(exc).__name__
+            authority.stop_type = type(exc).__name__
+            authority.progress(f"Stopped ({authority.stop_type}). See the batch outcome and sealed case evidence.")
             raise
         finally:
             paired = benchmark_report.report(archive, batch)
@@ -285,13 +303,35 @@ def run(authority, *, resume):
                 reserved = max(confirmed, recorded_reservations(authority))
             except (OSError, ValueError, KeyError, TypeError):
                 reserved = None  # A damaged journal cannot establish spare launch authority.
-            print(json.dumps({"batch": batch, "confirmed_starts": confirmed,
+            summary = {"batch": batch, "confirmed_starts": confirmed, "authorised_starts": data["max_starts"],
+                              "confirmed_starts_basis": "sealed_batch_results",
                               "conservatively_reserved_starts": reserved,
+                              "authorised_admission_mills": data["max_admission_mills"],
+                              "protected_reviewer_mills": data["reviewer_reserve_mills"],
+                              "reserved_admission_mills": None if reserved is None else reserved * authority.quote,
                               "remaining_admission_mills": (None if reserved is None else
                                                             data["max_admission_mills"] - reserved * authority.quote),
                               "elapsed_seconds": round(time.monotonic() - began, 3),
                               "assignments": manifest.status(archive, batch), "stop": stop_reason,
-                              "paired": paired}, indent=2), flush=True)
+                              "paired": paired}
+            authority.context = ""
+            measured = [row["resources"]["api_equivalent_usd"]["subtotal"] for row in paired["profiles"]]
+            costs = [cost for cost in measured if cost is not None]
+            passes = sum(row["outcomes"].get("passed", 0) for row in paired["profiles"])
+            fails = sum(row["outcomes"].get("failed", 0) for row in paired["profiles"])
+            cost_text = f"USD {sum(costs):.8f} measured subtotal" if costs else "unknown"
+            authority.progress(f"Batch final · {passes} functional pass, {fails} functional fail · "
+                               f"{confirmed}/{data['max_starts']} confirmed starts in sealed results · {reserved} reserved · "
+                               f"Registry admission {summary['reserved_admission_mills']}/{data['max_admission_mills']} mills · "
+                               f"API-equivalent usage {cost_text} · {summary['elapsed_seconds']:.1f}s")
+            try:
+                directory = benchmark_export.write(authority, archive, plan, summary, authority.events)
+            except Exception as exc:
+                print(f"Batch result export failed ({type(exc).__name__}). Sealed evidence is in {authority.archive}.",
+                      flush=True)
+            else:
+                print(f"Batch results: {directory}", flush=True)
+            print(json.dumps(summary, indent=2), flush=True)
 
 
 def prepare(argv):
