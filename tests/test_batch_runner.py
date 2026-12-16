@@ -282,12 +282,14 @@ def test_four_assignments_unattended(batch, monkeypatch, pause):
 
 
 @pytest.mark.parametrize("fake_operator", ["0.177.4"], indirect=True)
-@pytest.mark.parametrize("batch", ["unattended-invalid", "unattended-extra", "unattended-tamper", "unattended-late", "unattended-unknown"],
+@pytest.mark.parametrize("batch", ["unattended-invalid", "unattended-extra", "unattended-tamper",
+                                   "unattended-late", "unattended-unknown", "unattended-record-drift"],
                          indirect=True)
 def test_unattended_stops_without_acceptance(batch, request, monkeypatch):
     path, authority, plan = batch
     mode = request.node.callspec.params["batch"]
     reconcile, evaluate = routine.Routine.reconcile, routine.Routine.evaluate
+    installed_record = routine.installed_record
 
     def before_reconcile(run, provenance):
         if mode == "unattended-tamper":
@@ -302,6 +304,8 @@ def test_unattended_stops_without_acceptance(batch, request, monkeypatch):
             with closing(Store(run.root / "execution.db")) as store:
                 worker, = [row for row in store.attempts(1) if row["role"] == "worker"]
                 store.update_attempt(worker["id"], wall_ms=worker["wall_ms"] + 1)
+        if mode == "unattended-record-drift":
+            monkeypatch.setattr(routine, "installed_record", lambda: "0" * 64)
         return result
 
     monkeypatch.setattr(routine.Routine, "reconcile", before_reconcile)
@@ -316,9 +320,13 @@ def test_unattended_stops_without_acceptance(batch, request, monkeypatch):
         assert not any(name.startswith("label-") for name in archive.names())
     invalid_plan = mode in ("unattended-invalid", "unattended-extra")
     assert stopped["measurement"]["stage"] == ("dispatch" if invalid_plan else "reconciliation")
+    if mode == "unattended-record-drift":
+        assert stopped["measurement"]["failure"] == "evidence_integrity"
     if invalid_plan:
         attempts = stopped["measurement"]["usage"]["attempts"]
         assert [a["role"] for a in attempts if a["process_started"]] == ["planner"]
+    if mode == "unattended-record-drift":
+        monkeypatch.setattr(routine, "installed_record", installed_record)
     assert invoke(path, authority, "--unattended", "--resume") == 1
     assert read_results(authority) == [stopped]
 

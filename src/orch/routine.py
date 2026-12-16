@@ -847,6 +847,10 @@ class Routine:
                     and evidence_collection.accepted_label(archive, observation) == previous_label,
                     "reviewed archive changed")
             if self.assignment:
+                if self.unattended_descriptor is not None:
+                    require(gitutil.orch_commit() == self.request["revision"]
+                            and installed_record() == self.request["record_sha256"],
+                            "installed release changed before acceptance")
                 self.check_current()
                 archive.publish(f"label-{observation['id']}.json", label)
                 require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
@@ -883,7 +887,8 @@ class Routine:
                            else "orchestration")
             elif str(error) in ("attempts changed", "reviewed records changed", "reviewed evidence changed",
                                 "reviewed archive changed", "reviewed packet changed", "observation mismatch", "workspace or delivery drift",
-                                "validation evidence mismatch", "attempt identity changed", "fresh receipt required"):
+                                "validation evidence mismatch", "attempt identity changed", "fresh receipt required",
+                                "installed release changed before acceptance", "installed RECORD mismatch"):
                 failure = "evidence_integrity"
         outcome = ("passed" if functional == "pass" else "failed") if stage == "completed" else (
             "interrupted" if failure == "interrupted" else "invalid")
