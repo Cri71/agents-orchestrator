@@ -13,8 +13,97 @@ The specification extends existing frozen assignments with `protocol: "hardened-
 
 Supply `"assignment": {"archive": "/absolute/private/archive", "batch": "<sha256>", "cell": "<sha256>"}` in the exact routine request. Register before requesting approvals. Run [the ordinary routine procedure](routine-rules.md) with separate preflight and untouched execution cases, fresh provider policy and exact request approvals. Registration does not confer execution authority. The routine only claims a cell once after successful preflight and immediately before verification. It enforces the published cell order. A completed, approved functional failure can be followed by the next cell. A local or integrity stop blocks the remaining batch. Guard the archive and retain any consumed case. Never recreate a claim by copying the archive.
 
-Planner and Reviewer use the existing fixed High profile. The Worker must be an exact effort on the same model and present in the reviewed Registry. The current snapshot lists High and Low. For a differing Worker profile, verification first binds the High profile and then binds the chosen Worker profile before any Planner launch. Each receipt must satisfy the existing scope and validity gates. The routine keeps one task and one launch per role, protects the Reviewer reserve and checks per-batch admission including verifications. Neither exploration nor model grading is part of this route. Proposal and final evidence approvals remain mandatory. Publish the independent acceptance label after the final packet is approved and its evidence is rechecked.
+Planner and Reviewer use the existing fixed High profile. The Worker must be an exact effort on the same model and present in the reviewed Registry. The current snapshot lists High and Low. For a differing Worker profile, verification first binds the High profile and then binds the chosen Worker profile before any Planner launch. Each receipt must satisfy the existing scope and validity gates. The routine keeps one task and one launch per role, protects the Reviewer reserve and checks per-batch admission including verifications. Neither exploration nor model grading is part of this route. Interactive proposal and final evidence approvals remain mandatory. Publish the independent acceptance label after the final packet is approved and its evidence is rechecked.
 
 The archive result includes the final packet or stop digest, available receipt identities, and usage from the existing native attempt report. It keeps the original model exits and independent functional result distinct. Reporting retains unstarted and interrupted cells, reports measured resource subtotals and missing samples, and shows paired functional outcomes by split. It never ranks profiles. A verification exit is reported when measured. Verification wall time stays unknown. API-equivalent costs use the reviewed Registry and represent token-price estimates. Supplemental labels stay attached to existing observations and create no extra launches.
 
 Use eligible root Python files with in-process tests and independently checked acceptance. Keep hidden files, references and tests with answers outside model mounts. Pin each seed and confirm separately that the public and private tests fail the seed and pass the reference. A pilot can validate instrumentation and reveal workflow problems. Comparative claims require many independent matched families and a larger untouched holdout. Ordinary operating windows retain their own completion criteria.
+
+### Bounded unattended benchmark mode
+
+Interactive operation remains the default. A distinct unattended Fixed Rules protocol revision may be used only for a newly preregistered controlled comparison whose sealed batch identifies this approval mode and the versioned deterministic Planner and evidence contracts. The interactive procedure applies to ordinary maintenance, existing batches, and any comparison without an exact unattended designation and approved authority. Protocol or approval-mode changes require a new batch identity.
+
+The operator may replace the two post-launch per-cell approvals with one prospective authorization in this mode. The operator reviews and explicitly approves the exact authorization digest before any genuine launch. Authority binds the registered batch digest, deployment revision and RECORD, runtime and subscription account binding, frozen Registry and observer, exact ordered cells and role profiles, task seeds, request and policy digests, authorized paths and initial bytes, acceptance contract and oracle artifacts, provider destinations and network pins, approval protocol and validator version, launch and admission caps, Reviewer reserves, zero retries/fallbacks/substitutions/exploration, expiry and stop rules. Policy DNS and TLS review, scoped receipt applicability, hardened read-only Reviewer, workspace isolation and the native admission boundary remain mandatory. Authority and provider policy cannot renew automatically.
+
+Before Worker admission, validate and seal a deterministic Planner admission packet. Require exactly one task whose canonical descriptor equals the prospectively frozen descriptor, including the single source path, task ID, frozen Worker instructions and empty dependencies. Reject ambiguous JSON, duplicate keys, additional fields, paths, tasks, commands, privileges, profile or budget overrides, and semantic redirection through free-form Worker instructions. Preserve both the observed proposal and the validated descriptor. The Reviewer and Worker receive the existing hardened role constraints. Failure to validate ends the cell and prevents new admissions.
+
+Before publishing an acceptance label, independently validate and seal the execution packet. Require complete verified telemetry and accounting, the exact claimed cell and roles, captured Worker RESULT, the identical immutable artifact throughout Worker validation, Reviewer validation and oracle evaluation, the required hardened read-only Reviewer decision, all attempt and reservation reconciliation, unchanged workspace and fixture inventory, and complete private oracle execution. Re-read all referenced evidence and the sealed packet before publication and verify label readback after publication. An independently determined functional failure with complete evidence may be published with its failure verdict and allow progression. A missing check, incomplete or unknown start count, integrity problem, unexpected authorization change or cancellation ends the cell without a functional acceptance label.
+
+Record each automatic decision as prospective_deterministic and bind it to the approved authority digest, contract version, cell, decision packet hash and supporting evidence. The acceptance label and sealed batch record must identify the actual approval method. Never create or represent approve-plan.sha256 or approve-review.sha256 as human approval in this mode. Keep historical and interactive evidence readable and unchanged. Do not count unattended results as ordinary maintenance window sign-offs.
+
+Stop on expired authority, account, runtime, provider, budget, scope or evidence mismatch, incomplete verification, missing Reviewer approval, unknown accounting, or an operator stop. Preserve the claim and all partial evidence. Continue only across a contiguous prefix of sealed completed cells under still-valid exact authority, with an explicit resume and the aggregate count and reserve reconciled. Never retry a consumed cell.
+
+## Native batch runner
+
+Run this in an ordinary WSL terminal. Use a second native terminal to read the log and submit the existing approval files. Keep managed-tool sessions that introduce guarded configuration paths clear of the host during execution. The runner uses the same routine, Supervisor, hardened transport, receipts, independent oracle, and evidence archive as a single assignment.
+
+Prepare two separate private cases per remaining cell using the existing routine artifacts. Each case has an empty owner-only `home`, a clean checkout at its own approved workspace path, and the existing Registry, bundle, observer, rollback and oracle files. Leave the reviewed request and canonical policy in owner-only `request.review.json` and `policy.review.json`. The runner checks the approved hashes and stages their exact bytes immediately before use. The call-free case is consumed independently of the execution case.
+
+To produce the inert cases in one step, put the common artifacts in a private assets directory (using the case filename `bundle.zip`). Supply an owner-only JSON object mapping each frozen family ID to an absolute private directory with `seed/`, `request-template.json`, `runner.py`, `inputs`, and `expected`. Reuse the frozen request templates and seed repositories. This command verifies them and clones distinct preflight and execution checkouts. It prints the `archive`, `batch`, and `cases` fields for the authorization review. The output directory must be new.
+
+```bash
+"$PYTHON" -IB -m orch.batch_runner prepare "$ARCHIVE" "$BATCH_SHA256" "$ASSETS" \
+    "$FAMILY_DIRECTORIES_JSON" "$POLICY_REVIEW_JSON" "$NEW_PRIVATE_CASE_ROOT"
+```
+
+Use the printed hashes as review material. Preparation neither approves the policy nor stages live authority.
+
+Record reviews of the exact per-case request and provider digests in one prospective authorization document. Each policy still requires the DNS, numeric peer and TLS review in the hardened subscription procedure. The runner makes no fresh provider-policy selections and cannot renew expiry or change the pins. Obtain the subscription binding privately through the existing hardened no-refresh account procedure with an approved policy. With the installed interpreter and the normal trusted Codex environment, the following returns only the derived binding digest. The policy must already have separate authority for account inspection.
+
+```bash
+"$PYTHON" -IB - "$PROJECT" "$APPROVED_POLICY_FILE" "$APPROVED_POLICY_SHA256" <<'PY'
+from pathlib import Path
+import sys
+from orch import codex_capability, codex_rules, provider_policy
+from orch.config import Config
+
+project, policy, approved = sys.argv[1:]
+cfg = Config(cwd=Path(project), workspace="shared")
+invocation = codex_rules.Invocation.resolve(
+    cfg, codex_capability.inspect(cfg), "subscription", hardened=True,
+    provider_policy=provider_policy.Selection(Path(policy), approved))
+print(invocation.account.binding)
+PY
+```
+
+Use a private absolute path for the owner-only authorization file. Its exact SHA-256 is the operator’s launch authority. The JSON fields are:
+
+| Fields | Approved values |
+| --- | --- |
+| `kind` | `orch_fixed_rules_batch_authority_v1` |
+| `archive`, `batch` | Absolute existing archive path and registered batch digest |
+| `release`, `record`, `registry`, `runtime_contract` | Exact installed revision, RECORD digest, frozen Registry hash, and `codex-0.177.4-linux-musl-v1` |
+| `account_binding`, `provider_authorities` | Derived subscription binding digest and sorted, unique approved hostnames |
+| `not_before`, `expires_at` | Integer Unix times bounding the authority and approved policy lifetime |
+| `max_starts`, `max_admission_mills`, `reviewer_reserve_mills` | Whole-batch ceilings, including any already completed cells and their Reviewer reserves |
+| `retries`, `fallbacks`, `exploration` | All zero |
+| `cases` | Object keyed by frozen cell ID. Each entry has `preflight` and `execution` objects with `directory`, `request`, and `policy`. Use absolute case directories and exact review-file SHA-256 values. |
+
+The frozen manifest binds task and role identities, order, and executable scope. For a previously started batch, use `--resume` and include exact approvals for all remaining cells. The runner accounts for completed verification and role starts first. It refuses unknown launch counts, gaps, and consumed incomplete cells. The prospective limits cover the whole batch. A documented functional rejection published after final approval is a completed cell.
+
+```bash
+export CODEX_HOME=/home/tianyizh/.codex
+export ORCH_CODEX_BIN=/home/tianyizh/.codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/bin/codex
+export ORCH_CLAUDE_BIN=/home/tianyizh/.local/share/claude/versions/2.1.319
+"$PYTHON" -uIB -m orch.batch_runner "$AUTHORITY_JSON" \
+    --approve-authority "$APPROVED_AUTHORITY_SHA256" --resume
+```
+
+Omit `--resume` for an untouched batch. The runner admits one case at a time. It checks the exact account and provider binding before preflight and before each genuine launch, reserves each launch durably before execution, and retains admission reservations for attempts with uncertain starts. Mandatory Planner scope validation still runs before the operator reviews `plan.json`. In interactive mode, the first proposal and final sealed packet require operator-written `approve-plan.sha256` and `approve-review.sha256` as in the ordinary routine. The runner does not write them. The final label is published only after evidence reconciliation and approval.
+
+An owner-created `STOP` beside the authorization file blocks further admissions and stops approval waits. Use native foreground Ctrl-C for immediate interruption. After an orderly pause between cells, the operator may clear STOP and use `--resume` under a still valid authority. A stopped or uncertain claim blocks later cells. If a call-free case was consumed before a claim, prepare fresh case paths and obtain exact approval of a replacement authority before continuing. Keep prior authorizations and artifacts. The runner prints the stop reason, elapsed time, confirmed and conservatively reserved starts, remaining admission and the existing paired report. Use `orch.benchmark_manifest report` independently for sealed readback.
+
+### Selecting the unattended contract
+
+Use protocol `hardened-fixed-rules-unattended-v2` and set `unattended_contract` to the approved SOP SHA-256 `43b44d3397a08478ff1b3bd316ea9ae701df1dbf775c7480a76d445d3f851d83`. Each family adds a `planner_descriptor` with exactly `id` (t1), `title`, `prompt` (the exact frozen goal), `files` (one source path), and `depends_on` (empty list). Prepare the cases using the existing inert preparer. Use `orch_fixed_rules_batch_authority_v2` with the same `unattended_contract` in the exact authority JSON. Preserve all of the v1 limit and per-case digest fields. A new batch must bind the verified installation before it is registered or reviewed for execution.
+
+From a native WSL shell with the pinned launcher and explicit subscription environment, run:
+
+```bash
+"$PYTHON" -uIB -m orch.batch_runner "$AUTHORITY_JSON" \
+    --approve-authority "$APPROVED_AUTHORITY_SHA256" --unattended
+```
+
+Add `--resume` for a completed prefix after a pause. The mode flag, authority kind and frozen manifest protocol must agree. If a reviewed policy falls below the 67-minute margin before a new verification, stop. To continue a completed prefix, prepare fresh cases and policies for the unstarted cells, obtain prospective approval of the new exact authority while keeping the whole-batch ceilings, and resume. A claimed but incomplete assignment remains consumed. Separate preregistration with a new batch identity is required for a subsequent matched experiment.
+
+The Planner and final decision packets, actual approval metadata, and acceptance label are available in the case archive and sealed result. The paired report includes the unattended approval method and installed release identity.

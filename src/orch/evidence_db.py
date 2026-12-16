@@ -56,7 +56,7 @@ def archive_records(archive):
         if not doc["checkpoint"] and name in pending_labels:
             pending_labels.remove(name)
             label = archive.read(name)
-            requested.require(label.get("observation") == doc["id"] and label.get("kind") == collection.LABEL,
+            requested.require(label.get("observation") == doc["id"] and label.get("kind") in collection.LABEL_KINDS,
                               "incorrect archive acceptance binding")
             yield label, archive.manifest["sha256"]
     if pending_labels:
@@ -72,7 +72,7 @@ def records(path):
     kind = doc.get("kind")
     if kind == collection.KIND:
         yield collection.validate(doc), None
-    elif kind == collection.LABEL:
+    elif kind in collection.LABEL_KINDS:
         yield doc, None
     elif kind == requested.KIND:
         for row in requested.validate_artifact(doc)["rows"]:

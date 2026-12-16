@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from threading import Event
 from base64 import urlsafe_b64encode
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
@@ -47,6 +48,10 @@ REQUEST_FIELDS = frozenset(("class", "goal", "workspace", "base", "source", "bas
                             "test", "test_sha256", "revision", "record_sha256", "policy_sha256", "bundle_sha256",
                             "observer_sha256", "resources"))
 OPTIONAL_REQUEST_FIELDS = frozenset(("runtime_contract", "checkout_max_bytes", "assignment"))
+
+
+class OperatorStopped(RuntimeError):
+    """An explicit operator stop before another admission."""
 
 
 def require(ok, reason):
@@ -127,7 +132,7 @@ def complete_checkout(project, base, inventory):
     return True
 
 
-def approval(root, name, value):
+def approval(root, name, value, *, check=None):
     path = root / f"{name}.json"
     approval_path = root / f"approve-{name}.sha256"
     require(not os.path.lexists(approval_path), "stale operator approval")
@@ -135,8 +140,13 @@ def approval(root, name, value):
     print(f"Review {path} and approve SHA-256 {expected}", flush=True)
     deadline = time.monotonic() + 600
     while not approval_path.exists():
+        if check is not None:
+            check()
         require(not (root / "STOP").exists() and time.monotonic() < deadline, "approval stopped")
         time.sleep(0.25)
+    if check is not None:
+        check()
+    require(not (root / "STOP").exists() and time.monotonic() < deadline, "approval stopped")
     require(approval_path.is_file() and not approval_path.is_symlink()
             and approval_path.read_text().strip() == expected and digest(path.read_bytes()) == expected,
             "operator approval mismatch")
@@ -175,6 +185,8 @@ class RoutineBackend(Backend):
         with super().launcher(command, cwd, read_only=read_only) as (argv, fds):
             run.check_current()
             if self.role == "planner":
+                if run.batch_guard is not None:
+                    run.batch_guard.admit(run, self.role, self.invocation, run.profiles[self.role])
                 yield argv, fds
                 return
             require(self.validation.binding() == run.runtime, "validation runtime changed")
@@ -182,6 +194,8 @@ class RoutineBackend(Backend):
                     argv, cwd, observer=run.observer, artifact=run.source, log=run.root / f"{self.role}.log",
                     approved_source=run.delivery or run.initial, fixture_sha256=run.request["test_sha256"],
                     inspection=run.inspection(self.role), baseline=self.role == "worker" and run.baseline) as traced:
+                if run.batch_guard is not None:
+                    run.batch_guard.admit(run, self.role, self.invocation, run.profiles[self.role])
                 yield traced, fds
 
     def handle(self, obj, state, result):
@@ -252,6 +266,11 @@ class RoutineSupervisor(Supervisor):
         self.roles.append(role)
         if role == "worker":
             require(task and task.planned.files == [run.name] and not task.planned.depends_on, "wrong task")
+            if run.unattended_descriptor is not None:
+                descriptor = run.unattended_descriptor
+                require(run.deterministic_approval is not None and task.planned.key == descriptor["id"]
+                        and task.planned.title == descriptor["title"] and task.planned.prompt == descriptor["prompt"],
+                        "deterministic Planner scope changed")
         self.current_backend = None
         self.current_attempt_id = None
         result = await super()._attempt(role, slot, prompt + "\n\n" + run.instructions(role), task, **kwargs)
@@ -264,12 +283,24 @@ class RoutineSupervisor(Supervisor):
             run.logs[f"{role}.log"] = self.current_backend.validation_events.log_sha256
         run.check_attempt(self.store, row, role, task.id if task else None)
         run.attempts[row["id"]] = row["result_json"]
+        if run.unattended_descriptor is not None:
+            run.attempt_snapshots[row["id"]] = dict(row)
         run.check_workspace()
         if role == "planner":
-            await asyncio.to_thread(approval, run.root, "plan", owned_plan(result.text, run.name))
+            plan = owned_plan(result.text, run.name)
+            if run.unattended_descriptor is None:
+                await run.approve_plan(plan)
+            else:
+                run.admit_plan(plan, result.text)
         elif role == "reviewer":
-            answer, _, rework = split_review(result.text)
+            answer, scores, rework = split_review(result.text)
             require(not rework and answer.strip().splitlines()[-1] == "APPROVE", "review declined")
+            if run.unattended_descriptor is not None:
+                require(scores.keys() <= self.tasks.keys(), "review scores exceed the frozen task scope")
+                for key, score in scores.items():
+                    # Supervisor persists exactly this score on the accepted Worker row.
+                    worker = run.attempt_snapshots[self.tasks[key].ok_attempt_id]
+                    worker.update(reviewer_score=score, reviewer_attempt_id=row["id"])
         run.check_current()
         return result
 
@@ -288,11 +319,27 @@ class RoutineSupervisor(Supervisor):
             else:
                 require(final == before, "worker attempt changed")
             self.routine.attempts[row["id"]] = final
+            if self.routine.unattended_descriptor is not None:
+                _, tag, payload = result.text.rpartition("RESULT:")
+                require(tag and task.result, "missing structured Worker RESULT")
+                handoff = read_json(payload.strip().removesuffix("```").strip())
+                require(isinstance(handoff, dict) and handoff.keys() == {"summary", "interface", "open_issues"}
+                        and isinstance(handoff["summary"], str) and handoff["summary"].strip()
+                        and isinstance(handoff["interface"], str) and isinstance(handoff["open_issues"], list)
+                        and all(isinstance(issue, str) for issue in handoff["open_issues"])
+                        and canonical(handoff) == canonical(task.result), "invalid structured Worker RESULT")
+                persisted = dict(row)
+                original = self.routine.attempt_snapshots[row["id"]]
+                handoff = {"result_json", "execution_finished_at", "execution_span_ms"}
+                require(all(persisted[key] == value for key, value in original.items() if key not in handoff),
+                        "worker attempt changed outside handoff")
+                self.routine.attempt_snapshots[row["id"]] = persisted
         return result
 
 
 class Routine:
-    def __init__(self, request, approved):
+    def __init__(self, request, approved, *, batch_guard=None):
+        self.batch_guard = batch_guard
         self.case = request.parent
         require(request == request.resolve(strict=True) and request.name == "request.json"
                 and self.case.stat().st_mode & 0o077 == 0 and Path.home() == self.case / "home",
@@ -320,6 +367,11 @@ class Routine:
         self.stop_digest = None
         self.logs = {}
         self.attempts = {}
+        self.attempt_snapshots = {}
+        self.unattended_descriptor = None
+        self.deterministic_approval = None
+        self.admissions = []
+        self.batch_account = None
         self.delivery = None
         require(self.project == self.project.resolve(strict=True) and self.project.is_relative_to("/tmp")
                 and not self.case.is_relative_to(self.project) and not self.project.is_relative_to(self.case)
@@ -355,7 +407,52 @@ class Routine:
                 and artifact(self.source) == (self.delivery or self.initial),
                 "workspace or delivery drift")
 
+    def approve(self, name, packet, *, cancelled=None):
+        if self.batch_guard is None and cancelled is None:
+            return approval(self.root, name, packet)
+
+        def check():
+            if cancelled is not None and cancelled.is_set():
+                raise OperatorStopped("operator interrupted the approval wait")
+            if self.batch_guard is not None:
+                self.batch_guard.check()
+
+        return approval(self.root, name, packet, check=check)
+
+    async def approve_plan(self, packet):
+        cancelled = Event()
+        try:
+            return await asyncio.to_thread(self.approve, "plan", packet, cancelled=cancelled)
+        finally:
+            cancelled.set()
+
+    def admit_plan(self, plan, observed):
+        self.check_current()
+        # No alternate key, string coercion, or parser recovery expands this authority.
+        require(canonical(plan) == canonical({"tasks": [self.unattended_descriptor]}),
+                "Planner proposal differs from frozen descriptor")
+        require(not os.path.lexists(self.root / "approve-plan.sha256")
+                and not os.path.lexists(self.root / "approve-review.sha256"), "manual approval in unattended case")
+        raw = observed.encode()
+        require(len(raw) <= LIMIT, "oversized Planner proposal")
+        with (self.root / "plan.json").open("xb") as stream:
+            stream.write(raw)
+        self.logs["plan.json"] = digest(raw)
+        decision = sealed({"method": benchmark_manifest.DETERMINISTIC,
+                           "contract": benchmark_manifest.UNATTENDED_CONTRACT,
+                           "authority": self.batch_guard.approved, "batch": self.assignment["batch"],
+                           "cell": self.assignment["cell"], "proposal": self.logs["plan.json"],
+                           "descriptor": document_digest(self.unattended_descriptor)})
+        self.logs["plan-decision.json"] = save(self.root / "plan-decision.json", decision)
+        self.deterministic_approval = {k: decision[k] for k in ("method", "contract", "authority", "batch", "cell")}
+        self.deterministic_approval["planner"] = decision["sha256"]
+        print(f"Deterministic Planner admission {decision['sha256']}", flush=True)
+
     def check_current(self):
+        if self.batch_guard is not None:
+            self.batch_guard.check()
+        if self.unattended_descriptor is not None and self.batch_account is not None:
+            require(self.batch_account.current(Config(cwd=self.project)), "unattended account changed")
         require(not os.path.lexists(self.root / "STOP") and self.expires > time.time(), "dispatch stopped")
         require(all(digest((self.root / name).read_bytes()) == expected for name, expected in self.logs.items()),
                 "routine evidence changed")
@@ -378,6 +475,9 @@ class Routine:
 
     def instructions(self, role):
         if role == "planner":
+            if self.unattended_descriptor is not None:
+                return ("Return exactly this frozen task descriptor as JSON. No tools or other text.\n"
+                        + json.dumps({"tasks": [self.unattended_descriptor]}))
             return f"Return exactly one dependency-free task owning only {self.name}. JSON only. No tools."
         prompt = f"First inspect with exactly {self.inspection(role)}. "
         validate = f"Run exactly {public_validation.COMMAND}. "
@@ -442,6 +542,14 @@ class Routine:
             plan, cell = benchmark_manifest.routine_assignment(archive, self.assignment["batch"], self.assignment["cell"])
             require(archive.manifest["mode"] == PROVENANCE, "benchmark archive provenance mismatch")
         scope = plan["scope"]
+        unattended = scope["protocol"] == benchmark_manifest.UNATTENDED
+        require(unattended == bool(self.batch_guard and self.batch_guard.unattended),
+                "unattended mode requires matching batch authority")
+        if unattended:
+            self.unattended_descriptor = cell["planner_descriptor"]
+            require(self.unattended_descriptor["files"] == [self.name]
+                    and self.unattended_descriptor["prompt"] == self.request["goal"],
+                    "frozen descriptor is outside the request scope")
         require(scope.get("record") == self.request["record_sha256"]
                 and scope.get("observer") == self.request["observer_sha256"], "benchmark release binding mismatch")
         require(scope["implementation"] == self.request["revision"] and scope["registry"] == REGISTRY
@@ -550,8 +658,15 @@ class Routine:
 
     def routing(self, operation, output, options, profiles):
         with (self.root / output).open("x") as stream, redirect_stdout(stream), self.capture_verification(operation, output, profiles):
-            rc = cli.main(["routing", operation, *self.common, "--auth", "subscription",
-                           *[item for profile in profiles for item in ("--agent", profile)], *options])
+            args = ["routing", operation, *self.common, "--auth", "subscription",
+                    *[item for profile in profiles for item in ("--agent", profile)], *options]
+            if self.batch_guard is not None and operation == "verify":
+                rc = cli.main(args, verification_admit=lambda invocation, profile: self.batch_guard.admit(
+                    self, "verification", invocation, profile.spec))
+            elif self.batch_guard is not None and operation == "capabilities":
+                rc = cli.main(args, account_check=partial(self.batch_guard.check_invocation, self))
+            else:
+                rc = cli.main(args)
         require(rc == 0, f"{operation} refused")
         return read_json((self.root / output).read_bytes())
 
@@ -587,11 +702,16 @@ class Routine:
             if self.assignment:
                 self.logs[name] = digest((self.root / name).read_bytes())
             self.expires = min(self.expires, receipt["expires_at"])
-        caps = self.capabilities("after")
-        require(all(profile["status"] == "attestation_request_verified"
-                    and profile["receipt"] == self.verifications[spec] for spec, profile in caps.items())
-                and self.expires - time.time() >= MIN_DISPATCH, "fresh receipt required")
+        self.check_receipts("after")
+        require(self.expires - time.time() >= MIN_DISPATCH, "fresh receipt required")
         self.verified = True
+
+    def check_receipts(self, stage):
+        caps = self.capabilities(stage)
+        require(caps.keys() == self.verifications.keys()
+                and all(profile["status"] == "attestation_request_verified"
+                        and profile["receipt"] == self.verifications[spec] for spec, profile in caps.items()),
+                "fresh receipt required")
 
     def dispatch(self, root, provenance):
         with Archive(root / "archive", initialize=provenance):
@@ -631,6 +751,34 @@ class Routine:
                      "resources": self.request["resources"], "output": digest(actual), "passed": passed}))
         return passed, proof
 
+    def deterministic_evidence(self, usage, attempts, observation, verdict, proof):
+        require(self.deterministic_approval is not None, "missing Planner admission")
+        require(not os.path.lexists(self.root / "approve-plan.sha256")
+                and not os.path.lexists(self.root / "approve-review.sha256"), "manual approval in unattended case")
+        self.check_receipts("publication")
+        self.logs["publication.json"] = digest((self.root / "publication.json").read_bytes())
+        require(self.verification_diagnostics.keys() == self.verifications.keys()
+                and all(v.get("process_started") is True and v.get("cli_exit_code") == 0
+                        and v.get("launcher_termination") == "exit" and v.get("result") == "verified"
+                        and v.get("observations", {}).get("usage_status") == "complete"
+                        and type(v.get("api_equivalent_usd")) in (float, int)
+                        and 0 <= v["api_equivalent_usd"] <= QUOTE
+                        for v in self.verification_diagnostics.values()), "incomplete verification accounting")
+        expected = [("verification", spec) for spec in self.verifications]
+        expected.extend((role, self.profiles[role]) for role in ROLES)
+        require([(entry["role"], entry["profile"]) for entry in self.admissions] == expected
+                and [entry["sequence"] for entry in self.admissions] ==
+                    list(range(self.batch_guard.starts - len(expected) + 1, self.batch_guard.starts + 1))
+                and [row["role"] for row in usage["attempts"]] == list(ROLES),
+                "unreconciled unattended launch accounting")
+        self.check_current()
+        final = sealed({**self.deterministic_approval, "attempts": attempts, "observation": observation["sha256"],
+                        "artifact": self.delivery[0], "oracle": proof, "verdict": verdict,
+                        "usage": digest((self.root / "usage.json").read_bytes()),
+                        "admissions": [entry["sha256"] for entry in self.admissions]})
+        self.logs["final-decision.json"] = save(self.root / "final-decision.json", final)
+        self.deterministic_approval["final"] = final["sha256"]
+
     def reconcile(self, provenance):
         self.check_current()
         evidence = self.root / "evidence.db"
@@ -641,6 +789,8 @@ class Routine:
             rows = store.attempts(1)
             require({row["id"]: row["result_json"] for row in rows} == self.attempts, "attempts changed")
             attempts = [raw_attempt(row) for row in rows]
+            if self.unattended_descriptor is not None:
+                require({row["id"]: dict(row) for row in rows} == self.attempt_snapshots, "attempts changed")
             task, = store.tasks(1)
             require(store.run(1)["status"] == "done" and task["status"] == "done", "incomplete run")
             for role, row in zip(ROLES, rows, strict=True):
@@ -660,8 +810,11 @@ class Routine:
         now = time.time()
         attribution = (verdict, self.delivery[0],
                        digest(json.dumps(self.request["resources"], sort_keys=True).encode()), proof, now, now)
+        if self.unattended_descriptor is not None:
+            self.deterministic_evidence(usage, attempts, observation, verdict, proof)
         if self.assignment:
-            label = evidence_collection.prepare_label(observation, *attribution, integrity_confirmed=passed)
+            label = evidence_collection.prepare_label(observation, *attribution, integrity_confirmed=passed,
+                                                      approval=self.deterministic_approval)
         else:
             with Archive(self.root / "archive") as archive:
                 label = evidence_collection.attach(archive, observation["id"], *attribution, integrity_confirmed=passed)
@@ -672,7 +825,10 @@ class Routine:
         summary = sealed({"verdict": verdict, "attempts": attempts, "files": files, "observation": observation["sha256"],
                           "label": label["sha256"], "delivery": self.delivery})
         self.check_current()
-        approved_packet = approval(self.root, "review", summary)
+        if self.unattended_descriptor is not None:
+            approved_packet = save(self.root / "review.json", summary)
+        else:
+            approved_packet = self.approve("review", summary)
         self.check_current()
         packet = (self.root / "review.json").read_bytes()
         require(digest(packet) == approved_packet, "reviewed packet changed")
@@ -691,10 +847,18 @@ class Routine:
                     and evidence_collection.accepted_label(archive, observation) == previous_label,
                     "reviewed archive changed")
             if self.assignment:
+                if self.unattended_descriptor is not None:
+                    require(gitutil.orch_commit() == self.request["revision"]
+                            and installed_record() == self.request["record_sha256"],
+                            "installed release changed before acceptance")
+                self.check_current()
                 archive.publish(f"label-{observation['id']}.json", label)
                 require(ingest(archive, observation["id"], evidence)["status"] == "imported", "label ingestion failed")
         with closing(Store(evidence, read_only=True)) as reader:
             require(list(validated_records(reader.conn)) == [(observation, [label])], "label readback mismatch")
+        if self.unattended_descriptor is not None:
+            self.deterministic_approval["label"] = label["sha256"]
+            print(f"Deterministic final evidence {self.deterministic_approval['final']}", flush=True)
         self.functional = verdict
         self.final_packet = approved_packet
         if not self.assignment:
@@ -712,7 +876,7 @@ class Routine:
         failure = None
         if error is not None:
             failure = "unknown"
-            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            if isinstance(error, (KeyboardInterrupt, SystemExit, OperatorStopped)):
                 failure = "interrupted"
             elif isinstance(error, (OSError, TimeoutError, sqlite3.DatabaseError)):
                 failure = "infrastructure"
@@ -723,12 +887,15 @@ class Routine:
                            else "orchestration")
             elif str(error) in ("attempts changed", "reviewed records changed", "reviewed evidence changed",
                                 "reviewed archive changed", "reviewed packet changed", "observation mismatch", "workspace or delivery drift",
-                                "validation evidence mismatch", "attempt identity changed", "fresh receipt required"):
+                                "validation evidence mismatch", "attempt identity changed", "fresh receipt required",
+                                "installed release changed before acceptance", "installed RECORD mismatch"):
                 failure = "evidence_integrity"
         outcome = ("passed" if functional == "pass" else "failed") if stage == "completed" else (
             "interrupted" if failure == "interrupted" else "invalid")
         evidence = {"packet": self.final_packet, "stop": self.stop_digest,
                     "receipts": {profile: receipt["attestation"] for profile, receipt in self.verifications.items()}}
+        if self.unattended_descriptor is not None:
+            evidence["approval"] = self.deterministic_approval if stage == "completed" else None
         with Archive(Path(self.assignment["archive"])) as archive:
             benchmark_manifest.finish(archive, self.assignment["batch"], self.assignment["cell"], outcome,
                                       launches, self.delivery[0] if self.delivery else None,
@@ -737,19 +904,13 @@ class Routine:
                                                    "evidence": evidence})
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("request", type=Path)
-    parser.add_argument("--approve-request", required=True)
-    parser.add_argument("--confirm-model-call", action="store_true",
-                        help="authorise a verification and at most one launch per Supervisor role")
-    args = parser.parse_args(argv)
-    run = Routine(args.request, args.approve_request)
+def execute(run, *, confirm):
+    """Use the same claim, receipt, dispatch and reconciliation path for all callers."""
     stage = "admission"
     claimed = False
     try:
         run.preflight()
-        if not args.confirm_model_call:
+        if not confirm:
             print("Preflight passed. Prepare a fresh case before authorised execution.")
             return 0
         if run.assignment:
@@ -758,7 +919,12 @@ def main(argv=None):
         stage = "verification"
         run.verify()
         stage = "dispatch"
-        require(run.dispatch(run.root, PROVENANCE) == 0, "Supervisor stopped")
+        dispatched = run.dispatch(run.root, PROVENANCE)
+        if dispatched == 130:
+            raise KeyboardInterrupt
+        if dispatched != 0 and run.batch_guard is not None and run.batch_guard.stopped():
+            raise OperatorStopped("batch operator stop")
+        require(dispatched == 0, "Supervisor stopped")
         stage = "reconciliation"
         run.reconcile(PROVENANCE)
     except BaseException as exc:
@@ -780,6 +946,16 @@ def main(argv=None):
         run.finish_assignment("completed")
         return int(run.functional != "functional_pass")
     return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("--approve-request", required=True)
+    parser.add_argument("--confirm-model-call", action="store_true",
+                        help="authorise a verification and at most one launch per Supervisor role")
+    args = parser.parse_args(argv)
+    return execute(Routine(args.request, args.approve_request), confirm=args.confirm_model_call)
 
 
 if __name__ == "__main__":

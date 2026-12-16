@@ -11,6 +11,18 @@ KIND = "orch_benchmark_assignments_v1"
 ROLES = ("planner", "worker", "reviewer", "solo")
 FAMILY_FIELDS = ("family", "window", "seed_commit", "goal", "evaluator")
 ROUTINE = "hardened-fixed-rules-v1"
+UNATTENDED = "hardened-fixed-rules-unattended-v2"
+ROUTINE_PROTOCOLS = (ROUTINE, UNATTENDED)
+UNATTENDED_CONTRACT = "43b44d3397a08478ff1b3bd316ea9ae701df1dbf775c7480a76d445d3f851d83"
+DETERMINISTIC = "prospective_deterministic"
+
+
+def decision_identity(value):
+    fields(value, "method contract authority batch cell planner", "invalid deterministic decision")
+    require(value["method"] == DETERMINISTIC and value["contract"] == UNATTENDED_CONTRACT
+            and all(is_hash(value[k]) for k in ("authority", "batch", "cell", "planner")),
+            "invalid deterministic decision identity")
+
 
 
 def verification_count(config):
@@ -36,23 +48,31 @@ def rotate(items, offset):
 
 
 def freeze(spec):
-    routine = spec.get("protocol") == ROUTINE
+    unattended = spec.get("protocol") == UNATTENDED
+    routine = spec.get("protocol") in ROUTINE_PROTOCOLS
     release_fields = ("record", "observer") if routine and {"record", "observer"} & spec.keys() else ()
     fields(spec, "seed implementation registry runtime families max_invocations" +
-           (" protocol max_admission_mills" if routine else "") + "".join(f" {key}" for key in release_fields),
+           (" protocol max_admission_mills" if routine else "") + "".join(f" {key}" for key in release_fields)
+           + (" unattended_contract" if unattended else ""),
            "invalid benchmark specification")
     require(all(is_hash(spec[key]) for key in release_fields), "invalid benchmark release binding")
     if routine:
         require(count(spec["max_admission_mills"]) and spec["max_admission_mills"] > 0,
                 "invalid benchmark admission cap")
     family_fields = (*FAMILY_FIELDS, "fixture") if routine else FAMILY_FIELDS
+    if unattended:
+        require(spec["unattended_contract"] == UNATTENDED_CONTRACT and len(release_fields) == 2,
+                "unapproved unattended contract or missing release binding")
+        family_fields += ("planner_descriptor",)
     require(type(spec["seed"]) is int and is_hash(spec["implementation"], COMMIT) and is_hash(spec["registry"])
             and is_hash(spec["runtime"]) and isinstance(spec["families"], list)
             and 0 < len(spec["families"]) <= 100 and count(spec["max_invocations"]), "invalid benchmark scope")
     cells, seen, cases = [], set(), set()
     content = {k: spec[k] for k in ("seed", "implementation", "registry", "runtime", "max_invocations")}
     if routine:
-        content.update(protocol=ROUTINE, max_admission_mills=spec["max_admission_mills"])
+        content.update(protocol=spec["protocol"], max_admission_mills=spec["max_admission_mills"])
+        if unattended:
+            content["unattended_contract"] = UNATTENDED_CONTRACT
         content.update({key: spec[key] for key in release_fields})
     family_counter = {"training": 0, "holdout": 0}
     for family in spec["families"]:
@@ -61,6 +81,15 @@ def freeze(spec):
         require(is_hash(family["family"]) and family["window"] in family_counter, "invalid case identity")
     families = sorted(spec["families"], key=lambda f: (f["window"] == "holdout", f["family"]))
     for family in families:
+        if unattended:
+            descriptor = family["planner_descriptor"]
+            fields(descriptor, "id title prompt files depends_on", "invalid frozen Planner descriptor")
+            require(descriptor["id"] == "t1" and isinstance(descriptor["title"], str)
+                    and 0 < len(descriptor["title"].strip()) <= 120 and len(descriptor["title"]) <= 120
+                    and isinstance(descriptor["prompt"], str) and descriptor["prompt"].strip()
+                    and digest(descriptor["prompt"]) == family["goal"] and descriptor["depends_on"] == []
+                    and isinstance(descriptor["files"], list) and len(descriptor["files"]) == 1
+                    and isinstance(descriptor["files"][0], str), "invalid frozen Planner task")
         key, window = family["family"], family["window"]
         require(is_hash(key) and key not in seen and window in family_counter
                 and is_hash(family["seed_commit"], COMMIT) and is_hash(family["goal"])
@@ -127,7 +156,10 @@ def _load(archive, batch):
     verify(plan)
     families = {}
     for cell in plan["cells"]:
-        keys = (*FAMILY_FIELDS, "fixture") if plan["scope"].get("protocol") == ROUTINE else FAMILY_FIELDS
+        protocol = plan["scope"].get("protocol")
+        keys = (*FAMILY_FIELDS, "fixture") if protocol in ROUTINE_PROTOCOLS else FAMILY_FIELDS
+        if protocol == UNATTENDED:
+            keys += ("planner_descriptor",)
         template = {k: cell[k] for k in keys}
         family = families.setdefault(cell["family"], {**template, "arms": []})
         require(all(family[k] == v for k, v in template.items()), "conflicting family metadata")
@@ -145,7 +177,7 @@ def _cell(plan, id_):
 
 def routine_assignment(archive, batch, id_):
     plan = _load(archive, batch)
-    require(plan["scope"].get("protocol") == ROUTINE, "not a hardened routine batch")
+    require(plan["scope"].get("protocol") in ROUTINE_PROTOCOLS, "not a hardened routine batch")
     return plan, _cell(plan, id_)
 
 
@@ -174,7 +206,9 @@ def _result(batch, cell, outcome, launches, artifact, measurement=None):
               "outcome": outcome, "launches": launches, "artifact": artifact}
     if "fixture" in cell:
         fields(measurement, "stage failure functional usage verifications evidence", "invalid routine measurement")
-        fields(measurement["evidence"], "packet stop receipts", "invalid routine evidence references")
+        unattended = "planner_descriptor" in cell
+        fields(measurement["evidence"], "packet stop receipts" + (" approval" if unattended else ""),
+               "invalid routine evidence references")
         refs = measurement["evidence"]
         require(all(value is None or is_hash(value) for value in (refs["packet"], refs["stop"]))
                 and isinstance(refs["receipts"], dict)
@@ -187,6 +221,15 @@ def _result(batch, cell, outcome, launches, artifact, measurement=None):
                 and isinstance(measurement["verifications"], dict)
                 and measurement["verifications"].keys() <= {cell["config"][r] for r in ("planner", "worker", "reviewer")},
                 "invalid routine measurement")
+        if unattended:
+            approval = refs["approval"]
+            if measurement["stage"] == "completed":
+                fields(approval, "method contract authority batch cell planner final label", "missing unattended approval")
+                decision_identity({k: v for k, v in approval.items() if k not in ("final", "label")})
+                require(approval["batch"] == batch and approval["cell"] == cell["id"]
+                        and all(is_hash(approval[k]) for k in ("final", "label")), "unbound unattended acceptance")
+            else:
+                require(approval is None, "unexpected unattended acceptance")
         if measurement["stage"] == "completed":
             require(refs["packet"] is not None and refs["stop"] is None and measurement["failure"] is None
                     and launches == cell["expected"]

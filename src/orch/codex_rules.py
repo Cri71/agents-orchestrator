@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -131,12 +131,13 @@ def _filesystem(root, account, executable, *, read_only=False, validation=False)
 class Backend(CodexBackend):
     bounded_cleanup = strict_json = True
 
-    def __init__(self, cfg, invocation, root, cwd, *, before_launch=None, role=None):
+    def __init__(self, cfg, invocation, root, cwd, *, before_launch=None, role=None, before_spawn=None):
         super().__init__(cfg)
         self.invocation = invocation
         self.root = root
         self.cwd = cwd
         self.before_launch = before_launch
+        self.before_spawn = before_spawn
         self.validation = (invocation.parent.validation
                            if invocation.parent and role in ("worker", "reviewer") else None)
         self.validation_events = public_validation.CommandEvents() if self.validation else None
@@ -182,12 +183,18 @@ class Backend(CodexBackend):
             project_check(self.cwd)
         return command
 
+    @contextmanager
     def launcher(self, command, cwd, *, read_only):
         if self.invocation.parent:
-            return self.invocation.parent.command(
+            boundary = self.invocation.parent.command(
                 command, cwd, self.root, self.invocation.account, read_only=read_only,
                 **({"validation": True} if self.validation else {}))
-        return super().launcher(command, cwd, read_only=read_only)
+        else:
+            boundary = super().launcher(command, cwd, read_only=read_only)
+        with boundary as launch:
+            if self.before_spawn is not None:
+                self.before_spawn()
+            yield launch
 
     def _reject(self, category, result, obj):
         self.bad_stream = True
@@ -352,7 +359,7 @@ def verification_diagnostics() -> dict:
     }
 
 
-async def witness(cfg, invocation, profile, *, diagnostics=None):
+async def witness(cfg, invocation, profile, *, diagnostics=None, before_spawn=None):
     report = verification_diagnostics() if diagnostics is None else diagnostics
     checks, reasons = report["checks"], report["reasons"]
     report["cli_version"] = invocation.version
@@ -374,7 +381,7 @@ async def witness(cfg, invocation, profile, *, diagnostics=None):
             reasons.append("codex_verification_proof_preexisting")
             raise RoutingUnavailable(reasons[0])
         challenge = "ORCH_VERIFY_" + secrets.token_hex(16)
-        backend = Backend(cfg, invocation, home, cwd)
+        backend = Backend(cfg, invocation, home, cwd, before_spawn=before_spawn)
         prompt = (f"Create the file {PROOF_NAME} in the current directory with exactly "
                   f"{challenge} followed by a newline. Then reply with exactly {challenge}.")
         try:

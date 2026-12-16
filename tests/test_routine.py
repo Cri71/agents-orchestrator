@@ -1,5 +1,6 @@
 """Installed Rules path with disposable Stores, approvals and transport."""
 
+import asyncio
 import json
 import shutil
 import socket
@@ -9,6 +10,8 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Timer
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -36,13 +39,26 @@ from orch.store import Store
 
 def prepare_fake(binary, mode, monkeypatch, version="0.174.0"):
     source = binary.read_text()
+    if mode.startswith("unattended"):
+        source = source.replace('elif "fixture plan request" in prompt and "Task 1" not in prompt:',
+                                'elif "No tools or other text." in prompt:')
     start = source.index('elif role == "planner":\n')
     end = source.index('\nif mode in ("unknown-event"', start)
     source = source[:start] + '''
 elif role == "planner":
-    name = "bad.py" if FAULT == "owner" else "candidate.py"
-    answer = json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
-                                    "files": [name], "depends_on": []}]})
+    if FAULT.startswith("unattended"):
+        answer = prompt.split("No tools or other text.\\n", 1)[1]
+        if FAULT in ("unattended-invalid", "unattended-extra"):
+            proposal = json.loads(answer)
+            if FAULT == "unattended-invalid":
+                proposal["tasks"][0]["prompt"] = "Change the experiment"
+            else:
+                proposal["tasks"][0]["files"].append("test_public.py")
+            answer = json.dumps(proposal)
+    else:
+        name = "bad.py" if FAULT == "owner" else "candidate.py"
+        answer = json.dumps({"tasks": [{"id": "t1", "title": "Task 1", "prompt": "Synthetic",
+                                        "files": [name], "depends_on": []}]})
 else:
     import subprocess
     import shlex
@@ -527,3 +543,42 @@ def test_stale_approval(tmp_path):
     (tmp_path / "approve-plan.sha256").touch()
     with pytest.raises(ValueError, match="stale operator approval"):
         routine.approval(tmp_path, "plan", {})
+
+
+
+def test_planner_approval_cancellation_releases_executor(tmp_path):
+    run = object.__new__(routine.Routine)
+    run.root = tmp_path
+    run.batch_guard = None
+
+    async def cancel():
+        task = asyncio.create_task(run.approve_plan({"tasks": []}))
+        while not (tmp_path / "plan.json").is_file():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    # Bound the test even when approval is stuck in an uncancellable worker thread.
+    rescue = Timer(5, lambda: (tmp_path / "STOP").touch())
+    rescue.start()
+    try:
+        asyncio.run(cancel())
+        assert not (tmp_path / "STOP").exists()
+        assert not (tmp_path / "approve-plan.sha256").exists()
+    finally:
+        rescue.cancel()
+        rescue.join()
+
+
+def test_late_approval_cannot_pass_the_deadline(tmp_path, monkeypatch):
+    clock = [0]
+
+    def sleep(_):
+        clock[0] = 600
+        packet = tmp_path / "plan.json"
+        (tmp_path / "approve-plan.sha256").write_text(routine.digest(packet.read_bytes()))
+
+    monkeypatch.setattr(routine, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    with pytest.raises(ValueError, match="approval stopped"):
+        routine.approval(tmp_path, "plan", {"tasks": []})

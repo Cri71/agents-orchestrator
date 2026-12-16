@@ -21,6 +21,8 @@ from .store import EXECUTION_SCHEMA_VERSIONS
 RECORD_SCHEMA = 4
 KIND = "orch_execution_observation_v1"
 LABEL = "orch_execution_acceptance_v1"
+UNATTENDED_LABEL = "orch_execution_acceptance_v2"
+LABEL_KINDS = (LABEL, UNATTENDED_LABEL)
 FORMAL = requested.VERDICTS
 MANUAL = {"manual_pass", "manual_failure"}
 TERMINAL = {"done", "partial", "failed", "cancelled"}
@@ -534,7 +536,7 @@ def attach(archive, id_, verdict, artifact, evaluator, proof, observed_at, avail
 
 
 def prepare_label(doc, verdict, artifact, evaluator, proof, observed_at, available_at, *,
-                  imported=None, integrity_confirmed=False):
+                  imported=None, integrity_confirmed=False, approval=None):
     requested.require(verdict in FORMAL | MANUAL and all(requested.is_hash(v) for v in (artifact, evaluator, proof)),
                       "invalid acceptance attribution")
     row = doc["requested"]
@@ -550,21 +552,34 @@ def prepare_label(doc, verdict, artifact, evaluator, proof, observed_at, availab
               "integrity": False if verdict == "integrity_failure" else True if integrity_confirmed else None}
     if imported is not None:
         result = {k: v for k, v in imported.items() if k != "observation"}
-    return label_document(doc, result)
+    return label_document(doc, result, approval=approval)
 
 
-def label_document(doc, result):
-    label = sealed({"kind": LABEL, "observation": doc["id"], "original": doc["sha256"], "result": result,
-                    "provenance": "manual_operator" if result["verdict"] in MANUAL else "independent_attestation"})
-    return validate_label(doc, label)
+def label_document(doc, result, *, approval=None):
+    label = {"kind": LABEL, "observation": doc["id"], "original": doc["sha256"], "result": result,
+             "provenance": "manual_operator" if result["verdict"] in MANUAL else "independent_attestation"}
+    if approval is not None:
+        label.update(kind=UNATTENDED_LABEL, approval=approval)
+    return validate_label(doc, sealed(label))
 
 
 def validate_label(doc, label):
     verify(label)
-    if label.get("kind") != LABEL:
+    kind = label.get("kind")
+    if kind not in LABEL_KINDS:
         raise UnsupportedArchiveEvidence("unsupported acceptance kind")
-    requested.fields(label, "kind observation original result provenance sha256", "invalid acceptance record")
+    unattended = kind == UNATTENDED_LABEL
+    requested.fields(label, "kind observation original result provenance sha256" + (" approval" if unattended else ""),
+                     "invalid acceptance record")
     r = label["result"]
+    if unattended:
+        from .benchmark_manifest import decision_identity
+
+        approval = label["approval"]
+        requested.fields(approval, "method contract authority batch cell planner final", "invalid acceptance approval")
+        decision_identity({k: v for k, v in approval.items() if k != "final"})
+        requested.require(requested.is_hash(approval["final"]) and r["verdict"] in ("functional_pass", "functional_failure")
+                          and doc["provenance"] in ("synthetic", "observational"), "invalid unattended acceptance")
     requested.fields(r, "verdict artifact protocol evidence observed_at available_at functional_tests integrity",
                      "invalid acceptance facts")
     base = doc["record"] or doc["requested"]

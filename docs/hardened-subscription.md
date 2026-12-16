@@ -59,6 +59,8 @@ execution. An ordinary receipt has no hardened scope.
    returning success, so an upstream dial that finishes after expiry is refused.
 
 
+For an explicitly bounded unattended benchmark under the comparative SOP, a single prospectively approved batch authorization may approve the exact per-case policy and request digests and their genuine launch ceilings. This is a digest-specific approval of reviewed policy bytes. A new provider, pin change, policy renewal, receipt without genuine scoped verification, or broader sandbox privilege requires separate authority. The first hardened qualification and ordinary maintenance approvals remain separately governed.
+
 ## Boundary and recording
 
 The trusted host owns the installed Orch, Registry, SQLite databases, archive, receipts and independent evaluator. Launch it from an operator-controlled environment with no candidate imports, shell startup or PATH entries. The candidate must have a private, disposable checkout with operator-controlled Git metadata. Keep credentials, evidence, control files and evaluation outside it. The launcher checks that its trust paths are outside the workspace and rejects unexpected workspace mounts, hardlinks and special files.
