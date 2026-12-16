@@ -245,6 +245,13 @@ class RoutineSupervisor(Supervisor):
         self.current_backend = None
         self.current_attempt_id = None
 
+    def log(self, msg):
+        guard = self.routine.batch_guard
+        if guard is not None:
+            phase = "genuine dispatch" if self.routine.verified else "call-free admission probe"
+            msg = f"{guard.context}{phase} · {msg}"
+        super().log(msg)
+
     def _attempt_row(self, attempt_id):
         row, = (row for row in self.store.attempts(self.run_id) if row["id"] == attempt_id)
         return row
@@ -273,6 +280,7 @@ class RoutineSupervisor(Supervisor):
                         "deterministic Planner scope changed")
         self.current_backend = None
         self.current_attempt_id = None
+        run.progress(f"Local Run #{self.run_id} · {role} started")
         result = await super()._attempt(role, slot, prompt + "\n\n" + run.instructions(role), task, **kwargs)
         require(result.ok and self.current_backend and self.current_backend.active is None
                 and self.current_backend.actions == run.sequence(role),
@@ -302,6 +310,7 @@ class RoutineSupervisor(Supervisor):
                     worker = run.attempt_snapshots[self.tasks[key].ok_attempt_id]
                     worker.update(reviewer_score=score, reviewer_attempt_id=row["id"])
         run.check_current()
+        run.progress(f"Local Run #{self.run_id} · {role} {row['status']} · native exit {row['exit_code']}")
         return result
 
     async def _work(self, task, slot):
@@ -447,6 +456,10 @@ class Routine:
         self.deterministic_approval = {k: decision[k] for k in ("method", "contract", "authority", "batch", "cell")}
         self.deterministic_approval["planner"] = decision["sha256"]
         print(f"Deterministic Planner admission {decision['sha256']}", flush=True)
+
+    def progress(self, message):
+        if self.batch_guard is not None:
+            self.batch_guard.progress(message)
 
     def check_current(self):
         if self.batch_guard is not None:
@@ -623,6 +636,7 @@ class Routine:
             require(set(candidate["reasons"]) == {"attestation_missing", "capability_unknown",
                     "candidate_cost_unknown", "review_cost_unknown", "prediction_unavailable"},
                     "preflight gate failed")
+        self.progress("Call-free admission refusal confirmed as expected · no model attempts")
 
     @contextmanager
     def capture_verification(self, operation, output, profiles):
@@ -687,11 +701,13 @@ class Routine:
         return {profile["profile"]: profile for profile in caps["profiles"]}
 
     def verify(self):
-        for index, spec in enumerate(dict.fromkeys(self.profiles.values())):
+        profiles = tuple(dict.fromkeys(self.profiles.values()))
+        for index, spec in enumerate(profiles):
             self.check_current()
             self.check_workspace()
             started = time.time()
             require(self.expires - started >= MIN_VERIFICATION, "verification margin")
+            self.progress(f"Verification {index + 1}/{len(profiles)} · {spec}")
             name = "receipt.json" if index == 0 else f"receipt-{index}.json"
             receipt = self.routing("verify", name, ["--scope", "shared-edit", "--qualify-runtime",
                                    self.runtime_contract, "--estimate-usd", str(QUOTE), "--confirm-model-call"], (spec,))
@@ -702,6 +718,7 @@ class Routine:
             if self.assignment:
                 self.logs[name] = digest((self.root / name).read_bytes())
             self.expires = min(self.expires, receipt["expires_at"])
+            self.progress(f"Verification {index + 1}/{len(profiles)} · verified")
         self.check_receipts("after")
         require(self.expires - time.time() >= MIN_DISPATCH, "fresh receipt required")
         self.verified = True
@@ -926,6 +943,7 @@ def execute(run, *, confirm):
             raise OperatorStopped("batch operator stop")
         require(dispatched == 0, "Supervisor stopped")
         stage = "reconciliation"
+        run.progress("Independent oracle and evidence reconciliation")
         run.reconcile(PROVENANCE)
     except BaseException as exc:
         run.stop_digest = save(run.root / "stop.json", sealed({"reason": str(exc), "when": time.time()}))
