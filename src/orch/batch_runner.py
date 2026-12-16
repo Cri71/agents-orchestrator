@@ -304,6 +304,7 @@ def run(authority, *, resume):
             except (OSError, ValueError, KeyError, TypeError):
                 reserved = None  # A damaged journal cannot establish spare launch authority.
             summary = {"batch": batch, "confirmed_starts": confirmed, "authorised_starts": data["max_starts"],
+                              "confirmed_starts_basis": "sealed_batch_results",
                               "conservatively_reserved_starts": reserved,
                               "authorised_admission_mills": data["max_admission_mills"],
                               "protected_reviewer_mills": data["reviewer_reserve_mills"],
@@ -320,7 +321,7 @@ def run(authority, *, resume):
             fails = sum(row["outcomes"].get("failed", 0) for row in paired["profiles"])
             cost_text = f"USD {sum(costs):.8f} measured subtotal" if costs else "unknown"
             authority.progress(f"Batch final · {passes} functional pass, {fails} functional fail · "
-                               f"{confirmed}/{data['max_starts']} confirmed starts · {reserved} reserved · "
+                               f"{confirmed}/{data['max_starts']} confirmed starts in sealed results · {reserved} reserved · "
                                f"Registry admission {summary['reserved_admission_mills']}/{data['max_admission_mills']} mills · "
                                f"API-equivalent usage {cost_text} · {summary['elapsed_seconds']:.1f}s")
             try:

@@ -205,7 +205,8 @@ def write(authority, archive, plan, summary, events):
                                "assignments": assignments,
                                "outcomes": dict(Counter(a["status"] for a in assignments))},
         "paired-report.json": summary["paired"],
-        "usage-summary.json": {"batch": batch, "total": totals(rows),
+        "usage-summary.json": {"batch": batch, "confirmed_starts_basis": "sealed_batch_results_and_partial_native_readback",
+                               "total": totals(rows),
                                "roles": {role: totals([row for row in rows if row.get("role") == role])
                                          for role in ("verification", "planner", "worker", "reviewer")}},
         "verification-usage.json": {"batch": batch, "records": [row for row in rows if row.get("role") == "verification"]},
