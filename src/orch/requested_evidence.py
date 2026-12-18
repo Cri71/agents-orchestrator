@@ -206,9 +206,8 @@ def validate_artifact(doc):
     fields(doc, "kind rows sha256", "invalid requested-profile artifact")
     require(doc["kind"] == KIND and isinstance(doc["rows"], list) and artifact(doc["rows"]) == doc,
             "requested-profile artifact digest or rows are invalid")
-    from .evidence_scope import legacy_benchmark
-    require(all(not legacy_benchmark(row["source"], uid=row["original_id"].rsplit("/", 1)[-1],
-                                     observation=row["id"]) for row in doc["rows"]),
+    from .evidence_scope import decision_row
+    require(all(decision_row(row) for row in doc["rows"]),
             "legacy benchmark evidence cannot enter a requested-profile artifact")
     return doc
 

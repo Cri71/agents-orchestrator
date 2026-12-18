@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from orch import benchmark_catalog as catalog, evidence_collection as collection
-from orch import evidence_db, evidence_ingestion, evidence_scope, materialised, requested_evidence
+from orch import evidence_db, evidence_ingestion, evidence_scope, materialised, requested_calibration, requested_evidence
 from orch.calibration import digest
 from orch.evidence_archive import Archive, sealed
 from orch.store import Store
@@ -89,6 +89,8 @@ def test_ingestion_and_selection_boundaries(tmp_path):
         pass
     legacy_source = next(source for source, row in evidence_scope.legacy_sources().items()
                          if row["window"] == "holdout")
+    with pytest.raises(ValueError, match="benchmark evidence"):
+        requested_calibration.split({"rows": [{"source": legacy_source}]}, 4, None, 1)
     old_path, old_doc, old_origin = make_observation(tmp_path, "legacy", legacy_source=legacy_source)
     for input_path in (path, old_path):
         assert evidence_db.import_evidence(production, input_path)["status"] == "rolled_back"

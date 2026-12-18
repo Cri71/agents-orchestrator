@@ -52,6 +52,13 @@ def purpose(doc, labels=()):
     return "production"
 
 
+def decision_row(row):
+    """Check a legacy requested-profile row before fitting or replaying it."""
+    original = row.get("original_id")
+    return not legacy_benchmark(row.get("source"), uid=original.rsplit("/", 1)[-1] if original else row.get("unit"),
+                                observation=row.get("id"))
+
+
 def decision_input(doc, labels=()):
     return purpose(doc, labels) == "production"
 
@@ -68,6 +75,9 @@ def from_closeout(report, split, catalog):
     requested.require(split in SPLITS and plan["schema"] == 2 and plan["mode"] == "read_only",
                       "expected a catalog-backed closeout plan")
     section = plan["splits"][split]
+    other = plan["splits"]["holdout" if split == "training" else "training"]
+    requested.require({row["observation"] for row in section["records"]}.isdisjoint(
+        row["observation"] for row in other["records"]), "closeout contains cross-split observations")
     assignments = {(a["batch"], a["cell"]): a for a in report["assignments"]}
     requested.require(not plan["findings"] and not section.get("finding"), "closeout has integrity findings")
     entries = []

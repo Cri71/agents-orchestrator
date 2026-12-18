@@ -292,6 +292,9 @@ def _fixed_pairs(training, held, train_families, held_families, cutoff, until, f
 
 
 def split(artifact, cutoff, until, freshness_seconds):
+    from .evidence_scope import decision_row
+    require(all(decision_row(row) for row in artifact["rows"]),
+            "benchmark evidence cannot enter requested-profile training or selection")
     require(number(cutoff), "invalid historical cutoff")
     if until is not None:
         require(number(until) and cutoff < until, "holdout end must follow the cutoff")
