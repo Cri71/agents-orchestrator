@@ -6,9 +6,10 @@ import argparse
 import json
 from collections import Counter
 from datetime import date, datetime
-from decimal import ROUND_CEILING, Decimal
+from decimal import Decimal
+from fractions import Fraction
+from math import ceil
 from pathlib import Path
-from types import SimpleNamespace
 
 from . import benchmark_catalog, benchmark_manifest, codex_capability, codex_rules, registry
 from .admission import estimate_token_cost
@@ -181,15 +182,17 @@ def _launch_estimate(snapshot, q, counts, role):
     if complete and profile["backend"] == "codex":
         configured = AgentProfile(profile["backend"], profile["model_id"], profile["effort"])
         rates = codex_rules.rates(snapshot, configured)
-        # These Rules rates are keyed by unambiguous CLI model. Cross-check
-        # the selected Registry revision and all potentially used cache tiers.
-        if rates and all(row[key] is not None or counts[key] == 0
+        # Use the Rules rate tiers and its maximum inclusive input rate.
+        # Round exact fractions upward so precision cannot reduce the ceiling.
+        if rates and all(row[key] is not None or (key.startswith("cache_") and counts[key] == 0)
                          for row in rates for key in TOKENS):
-            quote = codex_rules.quote(snapshot, SimpleNamespace(codex_input_tokens=total_input,
-                                                               codex_output_tokens=output), configured)
-            if quote.usd is not None:
-                admission = int((Decimal(str(quote.usd)) * 1000).to_integral_value(rounding=ROUND_CEILING))
-                admission_basis = {"source": quote.source, "rates_sha256": digest(rates)}
+            quotes = []
+            for row in rates:
+                input_rate = max(Fraction(row[key]) for key in ("input", "cache_read", "cache_write")
+                                 if row[key] is not None)
+                quotes.append((total_input * input_rate + output * Fraction(row["output"])) / row["unit_tokens"])
+            admission = ceil(max(quotes) * 1000)
+            admission_basis = {"source": "codex_rules_registry_token_envelope", "rates_sha256": digest(rates)}
     if admission is None:
         reasons.append("registry_admission_quote_unknown")
     return {"profile_id": q["id"], "role": role, "token_buckets": counts,
@@ -267,6 +270,7 @@ def compile_plan(spec, snapshot, catalog):
     config = {"protocol": suite["protocol"], "unattended_contract": benchmark_manifest.UNATTENDED_CONTRACT,
               "classification": spec["classification"], "registry_sha256": snapshot.content_hash,
               "suite_sha256": suite["sha256"], "planner": planner, "reviewer": reviewer, "token_budgets": tokens,
+              "strategy": "rules", "slots": 1, "tasks": 1, "attempt_limits": dict.fromkeys(ROLES, 1),
               "verification_policy": "fresh_once_per_distinct_profile_per_assignment", "retries": 0,
               "fallbacks": 0, "substitutions": 0}
     comparison = digest(config)

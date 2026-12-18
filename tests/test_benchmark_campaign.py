@@ -215,3 +215,16 @@ def test_known_budget_two_efforts_and_shared_verifications(inputs):
     assert shared["budget"]["max_model_starts"] == 140
     assert shared["budget"]["registry_admission_ceiling_mills"] == 2500
     assert len({a["id"] for a in shared["assignments"]}) == 30
+
+
+def test_registry_admission_rounds_up_with_exact_rates(inputs):
+    snapshot, catalog, spec = inputs
+    facts = snapshot.as_dict()
+    facts["models"][0]["pricing"][0]["input"] = "1.000000000000000000001"
+    snapshot = registry.parse(facts)
+    plan = campaign.compile_plan({
+        **spec, "registry_sha256": snapshot.content_hash,
+        "token_budgets": {role: {"input": 1000, "output": 0, "cache_read": 0, "cache_write": 0}
+                          for role in campaign.LAUNCH_ROLES},
+    }, snapshot, catalog)
+    assert plan["budget"]["protected_reviewer_reserve_mills"] == 60
