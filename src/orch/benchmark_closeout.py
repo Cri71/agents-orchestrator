@@ -104,6 +104,14 @@ def check_export(path, batch, rows):
             "elapsed_seconds": summary.get("elapsed_seconds"), "stop": summary.get("stop")}
 
 
+def measured_rows(measurement, cell):
+    rows = list(export.measurement_rows(measurement, cell))
+    for row in rows:
+        require(all(type(row.get(key)) in (int, float) and isfinite(row[key]) and row[key] >= 0
+                    for key in METRICS if row.get(key) is not None), "invalid usage metric")
+    return rows
+
+
 def read_admissions(root, row, refs):
     matches = defaultdict(list)
     journals = []
@@ -120,8 +128,6 @@ def read_admissions(root, row, refs):
     for entry in sorted(journals, key=lambda item: item["sequence"]):
         matches[entry["role"], entry["profile"]].append(entry)
     for usage in row["usage"]:
-        require(all(type(usage.get(key)) in (int, float) and isfinite(usage[key]) and usage[key] >= 0
-                    for key in METRICS if usage.get(key) is not None), "invalid usage metric")
         key = usage["role"], usage.get("requested_profile")
         if matches[key]:
             usage["admission_sequence"] = matches[key].pop(0)["sequence"]
@@ -155,7 +161,7 @@ def read_case(root, row, measurement, diagnostics):
             with snapshot(execution) as (native, _):
                 run, = native.conn.execute("SELECT id FROM runs")
                 partial = routing_usage.report(native, run["id"])
-            row["usage"] = list(export.measurement_rows({"usage": partial}, row))
+            row["usage"] = measured_rows({"usage": partial}, row)
             row["usage_basis"] = "partial_native_readback"
         return None
     for path in diagnostics:
@@ -199,14 +205,15 @@ def read_case(root, row, measurement, diagnostics):
                     and (not refs.get("approval") or refs["approval"]["label"] == label["sha256"])
                     and label["result"]["verdict"] == {"pass": "functional_pass", "fail": "functional_failure"}.get(row["functional"]),
                     "acceptance packet mismatch")
-            row["acceptance_verified"] = True
         else:
             require(label is None, "label on unfinished assignment")
         receipts = [read_json(scoped(root, p.name)) for p in sorted(root.glob("receipt*.json"))]
         for profile, digest in refs.get("receipts", {}).items():
             require(any(item["profile"] == profile and item["attestation"] == digest for item in receipts),
                     "verification receipt missing or mismatched")
-        return evidence_ingestion._group(archive, doc["id"])
+        group = evidence_ingestion._group(archive, doc["id"])
+        row["acceptance_verified"] = bool(group and row["stage"] == "completed")
+        return group
 
 
 def read_batch(root, item):
@@ -231,7 +238,7 @@ def read_batch(root, item):
                    "outcome": result.get("outcome", state["status"]), "stage": m.get("stage"),
                    "functional": m.get("functional"), "failure": m.get("failure"),
                    "sealed_launch_counts": result.get("launches"),
-                   "usage": list(export.measurement_rows(m, cell)), "usage_basis": "sealed_result" if m else None, "admissions": [], "diagnostics": [],
+                   "usage": measured_rows(m, cell), "usage_basis": "sealed_result" if m else None, "admissions": [], "diagnostics": [],
                    "native_workflow_wall_ms": None, "acceptance_verified": False, "findings": []}
             cells[cid] = row
             if cid in cases and claim:
@@ -322,6 +329,9 @@ def summarize(rows):
     for row in rows:
         pairs[row["batch"], row["family"]].append(row)
     admission = [j for row in rows for j in row["admissions"]]
+    sealed_counts = Counter()
+    for row in rows:
+        sealed_counts.update(row["sealed_launch_counts"] or {})
     return {
         "families": len({row["family"] for row in rows}),
         "assignments": len(rows),
@@ -333,9 +343,7 @@ def summarize(rows):
         "complete_matched_pairs": sum(a["acceptance_verified"] and b["acceptance_verified"]
                                       and a["config"]["worker"] != b["config"]["worker"]
                                       for group in pairs.values() for a, b in combinations(group, 2)),
-        "sealed_role_launch_counts": dict(Counter(
-            role for row in rows for role, count in (row["sealed_launch_counts"] or {}).items()
-            for _ in range(count))),
+        "sealed_role_launch_counts": dict(sealed_counts),
         "confirmed_starts": sum(event["process_started"] is True for event in usage),
         "unknown_start_records": sum(event["process_started"] is None for event in usage),
         "admission_mills": sum(j["admission_mills"] for j in admission) if admission else None,
@@ -346,6 +354,10 @@ def summarize(rows):
                   for role in sorted({event["role"] for event in usage})},
         "workflow": resources(rows, ("native_workflow_wall_ms",), start_only=False),
     }
+
+
+def without_locations(rows):
+    return [{key: value for key, value in row.items() if key != "source_archive"} for row in rows]
 
 
 def reconcile(root, inventory):
@@ -371,7 +383,8 @@ def reconcile(root, inventory):
             findings.append({"batch": batch, "finding": "unverifiable batch registration or ledger"})
             blocked.add(batch)
             continue
-        if batch in batches and (batches[batch] != rows or groups[batch] != case_groups):
+        if batch in batches and (without_locations(batches[batch]) != without_locations(rows)
+                                 or groups[batch] != case_groups):
             findings.append({"batch": batch, "finding": "conflicting copies of batch"})
             blocked.add(batch)
         elif batch not in batches:
