@@ -369,6 +369,7 @@ class Routine:
         self.verified = False
         self.profiles = dict.fromkeys(ROLES, PROFILE)
         self.assignment = self.request.get("assignment")
+        self.benchmark_binding = None
         self.verifications = {}
         self.verification_diagnostics = {}
         self.functional = None
@@ -571,6 +572,8 @@ class Routine:
                 and cell["fixture"] == benchmark_manifest.fixture(self.request)
                 and cell["evaluator"] == benchmark_manifest.evaluator(self.request["resources"]),
                 "benchmark task binding mismatch")
+        self.benchmark_binding = {"batch": plan["sha256"], "cell": cell["id"],
+                                  "family": cell["family"], "window": cell["window"]}
         self.profiles = {role: cell["config"][role] for role in ROLES}
         require(self.profiles["planner"] == self.profiles["reviewer"] == PROFILE, "wrong fixed benchmark roles")
         baseline, = parse_spec(PROFILE)
@@ -731,9 +734,12 @@ class Routine:
                 "fresh receipt required")
 
     def dispatch(self, root, provenance):
-        with Archive(root / "archive", initialize=provenance):
-            pass
-        Store(root / "evidence.db").close()
+        from .evidence_scope import case_scope, install
+
+        with (Archive(root / "archive", initialize=provenance, benchmark=self.benchmark_binding) as archive,
+              closing(Store(root / "evidence.db")) as evidence):
+            if self.benchmark_binding is not None:
+                install(evidence.conn, case_scope(archive))
         args = ["--db", str(root / "execution.db"), "run", *self.common, "--router", "rules",
                 "--codex-auth", "subscription", "--workspace", "shared", "--topology", "fanout",
                 "--backend", "codex", "--agent", self.profiles["worker"], "--planner", self.profiles["planner"],

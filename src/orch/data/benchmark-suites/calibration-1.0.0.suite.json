@@ -1,0 +1,140 @@
+{
+  "families": [
+    {
+      "category": "intervals",
+      "descriptor": "6408da704103d9f4b50194d9895f8d08b87ed8b582088fe5d61b77cb0ab32cc8",
+      "difficulty": "medium",
+      "evaluator": "da00a11c4786084475e0edc5f9b6d98568c93bce7a8e3e913fe3cde0b0213c94",
+      "family": "00d547fb018e799fa9aaec0d534f851832059844f6ee22fe0762468f04f24891",
+      "fixture": "47b19c0f6d633e6b0be34e1cc7092224a246071acdc8d487c48222d0525ecaa9",
+      "goal": "c080505dda95eeed65e98284e69f01f0a0fa2779b456e429e9f900f636f0a358",
+      "name": "Merge Intervals",
+      "oracle": {
+        "digest": "da00a11c4786084475e0edc5f9b6d98568c93bce7a8e3e913fe3cde0b0213c94",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "17a63e93d4ae4589d2f8903c06888efdf6925ab7",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "68213d65f5eb8d3f22bd18ea0bf8fce93c07c2e3e68fcc09e5ca9bd47e492ed6"
+      }
+    },
+    {
+      "category": "ranking",
+      "descriptor": "d1b5115a10950e92ab04e67bcb207b1f09ae87149ec10a795f80685e304008f6",
+      "difficulty": "easy",
+      "evaluator": "32158d7519a944424a2612848c042bc630a64df0c37cbef1d824f8852c62094a",
+      "family": "06bf6c7069adf456dad15f35c20246d371765ba6d8099ac9aee4fb54a38c1109",
+      "fixture": "6d8398b87dc4d8c86d75af87c27218999b483b2326726c50b12ea8c92dd076f4",
+      "goal": "7326710b9e7b2e6b99a7cb0c5583f0adeb1744e0d0fb64938c268ed3d65cd97f",
+      "name": "Rank Scores",
+      "oracle": {
+        "digest": "32158d7519a944424a2612848c042bc630a64df0c37cbef1d824f8852c62094a",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "9a7007a621be721456f979c8f8d3eac3e5a5b65a",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "e4f17a315f9df54c03334af853c6d7390d49eb1ba2f88eddd750a4c0ca30238d"
+      }
+    },
+    {
+      "category": "deduplication",
+      "descriptor": "aafcd8bd8ca3aecfdb72224f52d73f0c71436b85e551ceb80dbfef4df1422bf6",
+      "difficulty": "easy",
+      "evaluator": "41a68867f62cc548a6f26c96556cc1d0407327dece6c6a0d6a77ab6eac060045",
+      "family": "894d03e0e5b3150d31f5640f9121fc581acdc89338a088e124e524a7f02d9ed2",
+      "fixture": "c5cb76c2b8f5aee872bbacb177fceac42f8c022582805292ad66f0df23b80428",
+      "goal": "5e5a2b728533c3cfe0d8b98433b9767a11f21d214703fe272d50c3edee0b57be",
+      "name": "Stable Unique",
+      "oracle": {
+        "digest": "41a68867f62cc548a6f26c96556cc1d0407327dece6c6a0d6a77ab6eac060045",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "dd747a818f2c1cfe3dfae37fcf9101616dadf9f4",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "666f95d6e28664e93d0c0be0f57cd38cdeb894017fdf08f32aef4a3efe8af406"
+      }
+    },
+    {
+      "category": "redaction",
+      "descriptor": "dc98dff56a156b395b592f5681991a887c4e5e459dbb5e8cdcd47dbebce7b627",
+      "difficulty": "medium",
+      "evaluator": "807216d3b4d2ec43deaf2dd4f0de313f9a9b856ba762e0742480f32b52563e33",
+      "family": "b15f5836e4ba7bbf88c3a2ac8acb64ef8de09c5722c2f8b3b2233ae527b3dfb8",
+      "fixture": "594766a73bb09aa45f2f547c25d4f808db456b7de13e3a49479a5096453eb1e0",
+      "goal": "7dd240ec60e04f80590e53219f6759187ae62b0d508fa960cde0ec0807ab94ad",
+      "name": "Masked Fields",
+      "oracle": {
+        "digest": "807216d3b4d2ec43deaf2dd4f0de313f9a9b856ba762e0742480f32b52563e33",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "6311c095bbe720319731d1f89b340f2fc3130408",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "519e105b05c0e8e6c9ecfc1a459ad4b29e3837f228c19f35110e9fcc4ec1a605"
+      }
+    },
+    {
+      "category": "graph-traversal",
+      "descriptor": "83f447a050a623ab6a6605631ed47189a66b618e6fff7a78fa1867f07d702bd9",
+      "difficulty": "hard",
+      "evaluator": "f433fbaec9e170c476fdf84e87c90db8f164aff72598a5630067912afaa58391",
+      "family": "daf50bffc06ad5e0c6ff0cafd802abe3dbddd953aca3f9eaa3ea8a8e8c5af4c9",
+      "fixture": "23cb6c9cc49ecf17829ca29bfe044ccc7d281826d97c4de1d8c6ee76f7ffe688",
+      "goal": "39b6d4e0c01c8647ac6abad057e649c30dbd1b704fdb1c8397805e4e87c3dbaf",
+      "name": "Route Hop Count",
+      "oracle": {
+        "digest": "f433fbaec9e170c476fdf84e87c90db8f164aff72598a5630067912afaa58391",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "6e87958171db83b896f49d62e1e05f4142435080",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "c73fbe09cf321f520dd3e61b1d6e3714569550bab76111797bd1cbe1dc6ea06b"
+      }
+    }
+  ],
+  "kind": "orch_benchmark_suite_v1",
+  "name": "calibration",
+  "protocol": "hardened-fixed-rules-unattended-v2",
+  "sha256": "021475c08704b00350d7c317a5045ca8dc69c306a2ddb16aab3730e36a796ab6",
+  "version": "1.0.0",
+  "window": "training"
+}

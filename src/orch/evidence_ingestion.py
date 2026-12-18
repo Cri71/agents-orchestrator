@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import evidence_collection as collection
 from . import evidence_db as db
+from . import evidence_scope
 from . import requested_evidence as requested
 from .calibration import canonical, digest
 from .store import Store, StorePathChanged, file_identity, require_store_identity
@@ -97,15 +98,22 @@ def _inventory(archive):
     return groups
 
 
-def _inspect(store, identity, group):
+def _inspect(store, identity, group, *, enforce_scope=True):
     if not group:
         return {"id": identity, "status": "provisional"}
     doc = group[0][0]
     conn = store.conn
+    scope = evidence_scope.store_scope(conn) if enforce_scope else None
+    if scope is not None:
+        origin = group[0][1]
+        label, label_origin = group[1] if len(group) == 2 else (None, None)
+        scope.check(doc, origin, label, label_origin=label_origin)
     # Keep the receipt, native binding and label lookup on one read snapshot.
     with conn:
         conn.execute("BEGIN")
         obs = db.existing_observation(conn, doc, canonical(doc).decode())
+        if obs is not None and scope is not None and scope.doc is not None:
+            requested.require(obs["origin_sha256"] == origin, "observation origin changed")
         if (obs is not None and obs["local_run_id"] is not None
                 and db.native_link(store, doc) != obs["local_run_id"]):
             raise db.ImportProblem("conflicting", "stored native execution binding no longer matches", identity)

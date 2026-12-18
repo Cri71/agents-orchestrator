@@ -1,0 +1,140 @@
+{
+  "families": [
+    {
+      "category": "sequence",
+      "descriptor": "bc925f54f6b4d5676762f3cf915f32d468a2f0e36cd575e7db59d8a00b37cd07",
+      "difficulty": "hard",
+      "evaluator": "04d9c54c8f07076f2ae0c42358f539821cdf2e819a9d14be647b797b55fb21c7",
+      "family": "1a096cefc1a4f681ebd85f512904ee145c21cf03d268ea56be27bf2d63e382b3",
+      "fixture": "3190ff99fdbe6205b80e5c34db4594ccfc3fca5239c297930efd0ba4d12f1380",
+      "goal": "881886a7b2dea75252f15a9b58f4bba0964d1a4a6f3f8a99576bc277057fe437",
+      "name": "Bounded Run Expansion",
+      "oracle": {
+        "digest": "04d9c54c8f07076f2ae0c42358f539821cdf2e819a9d14be647b797b55fb21c7",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "c11589278089847db181a2b218fb5213f8352702",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "c8c795df19e489cc94408dd880f95720fc378b3d4378d7c4f2756837a259a77f"
+      }
+    },
+    {
+      "category": "matrix",
+      "descriptor": "d3f3106dce8e6a9a64e8f03cc759e149c4b188e64247fdba44bcb54c387b767e",
+      "difficulty": "easy",
+      "evaluator": "770007ce0ab81cd9e34e0c1be5d5b86881f723e308126570b80b1b21ec7bfc32",
+      "family": "36969ea084557dd307433f26c7a842a5f1cd7ad6f29aece34616835ffcebdeee",
+      "fixture": "da53de2333e517f632e40603fd040af30c8cc52764d84ab5612391ee2068fc35",
+      "goal": "1fb9e0f90f33a6307484b7bd27c20efe3bb1ccf757c1715b9e27d103ba57366e",
+      "name": "Rotate Rectangular Grid",
+      "oracle": {
+        "digest": "770007ce0ab81cd9e34e0c1be5d5b86881f723e308126570b80b1b21ec7bfc32",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "82d999864b2f2f946aa69d7bb54d1c06dc75cd4f",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "d8ae50935ca37a8b35e1f462a9e1433cf274429ecd694c4b79e4f9c1717bc19f"
+      }
+    },
+    {
+      "category": "selection",
+      "descriptor": "eef2b9f21718f8d6b88fec68636b4b955508cc2efe8643ebc00b1bd38bde2f14",
+      "difficulty": "medium",
+      "evaluator": "2fe23f699204da34ead405cc081074ba52190849a553f3154f436085308ea94c",
+      "family": "a3b19c9daaf16bf9912ba08536bcbce76b9e014ac04cc2f774b515ddb4a99186",
+      "fixture": "a00cb7bf80b4d8428be39350fda1c6133d2f4073d0b906282a02f70f90506ea6",
+      "goal": "51c84c4362996205475daab6a418dd1d0c48ec9cd15fbba42d89161688934f90",
+      "name": "Latest Reading",
+      "oracle": {
+        "digest": "2fe23f699204da34ead405cc081074ba52190849a553f3154f436085308ea94c",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "89473fd134a422bbbdb87d1e4462abf9e6d72761",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "60cd9292f1c1c49e6a0bb130e9420f6660f0b2967e18a87e6e580a9879ffd763"
+      }
+    },
+    {
+      "category": "arithmetic",
+      "descriptor": "2ab6f59599d0ebd1acf25433c0b2c9360d0427d4e89ef84dbf21112726b88a90",
+      "difficulty": "medium",
+      "evaluator": "de14c819d00fb3f232ce89ad05e082ab433f177a490791da65d0ed0d520d8652",
+      "family": "dfbdfe55dcf0e491b53cc8320d0bbc5663eb826c9ea7230e1160798c65d950f1",
+      "fixture": "98b85bc99fbcaf4f3a9fe8dd326c776db27377591edb7e1d2f16d0f510e7e25c",
+      "goal": "42735893643fc3e1c8102c6fa9a3cef0c7faa4dfed0c4a26947beb0ddc3fed1c",
+      "name": "Discount Integer Cents",
+      "oracle": {
+        "digest": "de14c819d00fb3f232ce89ad05e082ab433f177a490791da65d0ed0d520d8652",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "13d68b93e5552a4d7da5db4fa1a5d1c035026b18",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "1a9c8054da5d5b686914693634c0d67856b95612a9fbbc39491dd08d6dceb3b9"
+      }
+    },
+    {
+      "category": "calendar",
+      "descriptor": "7d15f2f8b8552cb53444a0f21fc36473543031fbad3bb93d7119deb8ec393c3b",
+      "difficulty": "medium",
+      "evaluator": "e6d067c6fa5f79946fed6cee74fc7cdee1e0bb7b6bc0a14727aa761287cd597a",
+      "family": "fb96f5ad33b5cd55f1fac325475d0c126fabf064c774d67371ff407717725044",
+      "fixture": "a104e4cff802d47d2c704202d1e78db5dc5b22534b854bf235cbd0d92e38ed30",
+      "goal": "bd4cd475e5e1ff85755206304a29787cc55846081d36853841116768c98345c5",
+      "name": "Weekday Coverage",
+      "oracle": {
+        "digest": "e6d067c6fa5f79946fed6cee74fc7cdee1e0bb7b6bc0a14727aa761287cd597a",
+        "scheme": "routine-evaluator-v1"
+      },
+      "parent": null,
+      "seed_commit": "0f2aca7dbb2759ae3ff17aba98d4104247d7afa8",
+      "validator": {
+        "baseline_failure": true,
+        "baseline_sha256": "822d042724c470d597173f43419a4305aca09892a1ef5741d5ea507613834e31",
+        "bundle_sha256": "f8134be73d878ea093b9ce5a19c4983eaa40924767aa6103fd9bc4c2d266cc8a",
+        "checkout_max_bytes": null,
+        "class": "maintenance",
+        "source": "solution.py",
+        "test": "test_public.py",
+        "test_sha256": "5f5f507d521b95901239f0d7734c55cca2f8377037529a3166874e604bd01512"
+      }
+    }
+  ],
+  "kind": "orch_benchmark_suite_v1",
+  "name": "evaluation",
+  "protocol": "hardened-fixed-rules-unattended-v2",
+  "sha256": "5b3edc0ec0776b13c770ff5706d37a2141cc866a449cd1bc81e44cc5eb813664",
+  "version": "1.0.0",
+  "window": "holdout"
+}

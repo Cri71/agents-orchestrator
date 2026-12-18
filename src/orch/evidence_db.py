@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import evidence_collection as collection
-from . import registry
+from . import evidence_scope, registry
 from . import requested_evidence as requested
 from .calibration import canonical, digest
 from .evidence_archive import Archive
@@ -28,7 +28,7 @@ FILTERS = ("id", "source", "local_run_id", "provenance", "backend", "model", "ef
            "topology", "outcome")
 
 VALIDATED_RECORDS_SQL = """SELECT o.*, a.payload_json AS label_json, a.sha256 AS label_sha256,
-        a.verdict, a.available_at AS label_available_at
+        a.verdict, a.available_at AS label_available_at, a.origin_sha256 AS label_origin_sha256
         FROM evidence_observations o LEFT JOIN evidence_acceptance a ON a.observation_id=o.id
         ORDER BY o.id, a.available_at, a.sha256"""
 
@@ -278,6 +278,7 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
                 if result["schema_version"] != SCHEMA_VERSION:
                     raise ImportProblem("unsupported", f"target must use Schema v{SCHEMA_VERSION}")
                 validate_evidence_schema(conn)
+                scope = evidence_scope.store_scope(conn)
                 if link_native:
                     reader.conn.execute("BEGIN")
                 try:
@@ -288,15 +289,23 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
                             if doc["checkpoint"] or (doc["record"] or doc["requested"])["finished_at"] is None:
                                 result["provisional"] += 1
                                 continue
+                            scope.check(doc, origin)
+                            if scope.doc is not None:
+                                previous = conn.execute("SELECT origin_sha256 FROM evidence_observations WHERE id=?",
+                                                        (id_,)).fetchone()
+                                requested.require(previous is None or previous[0] == origin, "observation origin changed")
                             native = native_link(reader, doc) if link_native else None
                             new = _insert_observation(conn, doc, origin, received, native,
                                                       check_native=link_native)
                             group = "observations"
                         else:
+                            target = conn.execute("SELECT * FROM evidence_observations WHERE id=?",
+                                                  (doc["observation"],)).fetchone()
+                            if target is None:
+                                raise ImportProblem("missing_observation", "label references an unavailable finalized observation", id_)
+                            scope.check(_load_observation(target), target["origin_sha256"], doc, label_origin=origin)
                             new = _insert_label(conn, doc, origin, received)
-                            namespace = conn.execute("SELECT source FROM evidence_observations WHERE id=?",
-                                                     (doc["observation"],)).fetchone()[0]
-                            namespaces.add(namespace)
+                            namespaces.add(target["source"])
                             group = "labels"
                         result[group]["new" if new else "duplicate"] += 1
                     if destination_identity is not None:
@@ -377,9 +386,9 @@ def _labels(conn, doc):
            ORDER BY available_at, sha256""", (doc["id"],))]
 
 
-def pairs(conn, *, as_of=None):
-    """Revalidate payloads before using them as report inputs."""
-    for doc, evaluations in validated_records(conn):
+def pairs(conn, *, as_of=None, purpose="production"):
+    """Read evidence for the requested purpose. Audit callers may request all records."""
+    for doc, evaluations in validated_records(conn, purpose=purpose):
         yield doc, preferred_label(evaluations, as_of)
 
 
@@ -389,24 +398,33 @@ def preferred_label(evaluations, as_of=None):
                                           label["result"]["available_at"], label["sha256"]), default=None)
 
 
-def validated_records(conn):
+def validated_records(conn, *, purpose=None):
     """Read observations and all compatible evaluations from the caller's read transaction."""
     require_schema(conn)
+    scope = evidence_scope.store_scope(conn)
+    requested.require(purpose in (None, "production", *evidence_scope.SPLITS), "unknown evidence purpose")
+    if purpose is not None and scope.purpose != purpose:
+        return
     rows = conn.execute(VALIDATED_RECORDS_SQL)
     for _, group in groupby(rows, lambda r: r["id"]):
         first = next(group)
         doc = _load_observation(first)
+        if scope.doc is not None:
+            scope.check(doc, first["origin_sha256"])
         evaluations, by_provenance = [], {}
         for row in chain((first,), group):
             if row["label_json"] is None:
                 continue
             label = _load_label({"payload_json": row["label_json"], "sha256": row["label_sha256"],
                                  "verdict": row["verdict"], "available_at": row["label_available_at"]}, doc)
+            if scope.doc is not None:
+                scope.check(doc, first["origin_sha256"], label, label_origin=row["label_origin_sha256"])
             for previous in by_provenance.values():
                 requested.require(_compatible_label(previous, label), "stored acceptance evaluations conflict")
             by_provenance.setdefault(label["provenance"], label)
             evaluations.append(label)
-        yield doc, evaluations
+        if purpose != "production" or evidence_scope.decision_input(doc, evaluations):
+            yield doc, evaluations
 
 
 def parity(conn, archive, *, cutoff, until):
@@ -415,7 +433,7 @@ def parity(conn, archive, *, cutoff, until):
 
     archived = {doc["id"]: (doc, collection.accepted_label(archive, doc))
                 for doc in collection.observations(archive) if not doc["checkpoint"]}
-    stored = {doc["id"]: (doc, label) for doc, label in pairs(conn)}
+    stored = {doc["id"]: (doc, label) for doc, label in pairs(conn, purpose=None)}
     left, right = collection.prepared(archive), collection.prepare_pairs(stored.values())
     quality_left = collection.quality(archive, cutoff)
     quality_right = collection.quality_pairs(stored.values(), cutoff)

@@ -130,7 +130,7 @@ def _genuine(connection):
     result = {}
     if connection is None:
         return result
-    for doc, _ in validated_records(connection):
+    for doc, _ in validated_records(connection, purpose="production"):
         if doc["provenance"] != "observational":
             continue
         for attempt in doc["record"]["attempts"]:
@@ -316,7 +316,7 @@ def live_report(store, *, run_id=None, requested=(), evidence=None):
 
     genuine = {}
     if evidence is not None:
-        for doc, labels in validated_records(evidence):
+        for doc, labels in validated_records(evidence, purpose="production"):
             if doc["provenance"] != "observational":
                 continue
             independent = [label["result"] for label in labels if label["provenance"] == "independent_attestation"]

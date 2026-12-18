@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import evidence_collection as collection
-from . import evidence_db, registry
+from . import evidence_db, evidence_scope, registry
 from . import requested_calibration as calibration
 from .calibration import Policy, canonical, digest
 from .cold_start import HistoricalProjection, IndexedEvidenceLookup
@@ -115,7 +115,7 @@ def prepare(database, as_of):
         conn.execute("BEGIN")
         records = [
             [doc, [label for label in labels if label["result"]["available_at"] < as_of]]
-            for doc, labels in evidence_db.validated_records(conn) if doc["available_at"] < as_of
+            for doc, labels in evidence_db.validated_records(conn, purpose="production") if doc["available_at"] < as_of
         ]
         require(conn.execute("PRAGMA foreign_key_check(evidence_acceptance)").fetchone() is None,
                 "orphaned acceptance evaluation")
@@ -132,6 +132,7 @@ def _pairs(frozen):
     source_units = set()
     for doc, evaluations in frozen["records"]:
         collection.validate(doc)
+        require(evidence_scope.decision_input(doc, evaluations), "benchmark evidence cannot enter a performance input")
         require(not doc["checkpoint"] and (doc["record"] or doc["requested"])["finished_at"] is not None
                 and doc["available_at"] < as_of and doc["id"] > last,
                 "provisional, duplicate, unordered or future observation")

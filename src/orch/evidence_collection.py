@@ -141,7 +141,8 @@ RECORD = {
 
 
 def marker(archive):
-    return {"source": archive.manifest["source"], "mode": archive.manifest["mode"], "uid": digest(uuid4().hex)}
+    return {"source": archive.manifest["source"], "mode": archive.manifest["mode"], "uid": digest(uuid4().hex),
+            **({"benchmark": archive.manifest["benchmark"]} if "benchmark" in archive.manifest else {})}
 
 
 def _record_projection(record):
@@ -185,7 +186,8 @@ def validate(doc):
     verify(doc)
     if doc.get("kind") != KIND:
         raise UnsupportedArchiveEvidence("unsupported observation kind")
-    requested.fields(doc, "kind source uid id provenance available_at checkpoint record requested sha256",
+    requested.fields(doc, "kind source uid id provenance available_at checkpoint record requested sha256"
+                     + (" benchmark" if "benchmark" in doc else ""),
                      "invalid observation fields")
     requested.require(doc["provenance"] in ("observational", "controlled", "synthetic")
                       and all(requested.is_hash(doc[k]) for k in ("source", "id"))
@@ -194,6 +196,11 @@ def validate(doc):
                       and doc["id"] == digest([doc["provenance"], doc["source"], doc["uid"]])
                       and requested.number(doc["available_at"]) and type(doc["checkpoint"]) is bool,
                       "invalid observation identity")
+    if "benchmark" in doc:
+        from .evidence_scope import benchmark_binding
+        benchmark_binding(doc["benchmark"])
+        requested.require(doc["provenance"] != "controlled" and doc["requested"] is None,
+                          "benchmark evidence requires the native benchmark projection")
     if doc["record"] is not None:
         record = doc["record"]
         requested.require(doc["provenance"] != "controlled" and _record_projection(record) == record
@@ -428,19 +435,20 @@ def project_run(store, run_id, source_id, mode, now, *, checkpoints=False):
                     "passed": bool(c["passed"]) if c["passed"] is not None else None} for c in store.checks(run_id)],
     })
     converted = None
-    if (not checkpoint and mode == "observational" and record["implementation"]
+    if (not checkpoint and "benchmark" not in source and mode == "observational" and record["implementation"]
             and record["router"] == "rules" and record["auth"] and record["registry"]
             and all(a["requested"]["backend"] == "codex" for a in record["attempts"])):
         try:
             row, = requested.capture(store, run_id, source_id, record["implementation"], record["runtime"],
-                                     available)["rows"]
+                                     available, _legacy_projection=True)["rows"]
             normalized = {**row, "unit": uid, "original_id": _source_run(record, uid)}
             converted = {**normalized, "id": requested.identity(normalized)}
             # A portable row with unsupported or sensitive attribution stays out of calibration.
             validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
         except (ValueError, KeyError, TypeError, OverflowError):
             converted = None
-    return validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted))
+    return validate(_document(mode, source_id, uid, id_, available, checkpoint, record, converted,
+                              benchmark=source.get("benchmark")))
 
 
 def capture(store, run_id, archive, *, now=None, checkpoints=False):
@@ -452,6 +460,7 @@ def capture(store, run_id, archive, *, now=None, checkpoints=False):
         store.conn.rollback()
     if doc is None:
         return "pending", None
+    requested.require(doc.get("benchmark") == archive.manifest.get("benchmark"), "archive benchmark binding mismatch")
     checkpoint, id_, record = (doc[k] for k in ("checkpoint", "id", "record"))
     if checkpoint:
         name = f"checkpoint-{id_}-{digest(record)}.json"
@@ -462,10 +471,10 @@ def capture(store, run_id, archive, *, now=None, checkpoints=False):
     return status, id_
 
 
-def _document(mode, source, uid, id_, available, checkpoint, record, requested_row):
+def _document(mode, source, uid, id_, available, checkpoint, record, requested_row, *, benchmark=None):
     return sealed({"kind": KIND, "source": source, "uid": uid, "id": id_, "provenance": mode,
                    "available_at": available, "checkpoint": checkpoint, "record": record,
-                   "requested": requested_row})
+                   "requested": requested_row, **({"benchmark": benchmark} if benchmark is not None else {})})
 
 
 def controlled_document(row):
@@ -504,6 +513,7 @@ def observation(archive, id_):
         requested.require(doc["id"] == id_ and not doc["checkpoint"]
                           and ((doc["provenance"] == "controlled") == (prefix == "controlled"))
                           and (doc["provenance"] == "controlled" or doc["source"] == archive.manifest["source"])
+                          and doc.get("benchmark") == archive.manifest.get("benchmark")
                           and (doc["provenance"] == "synthetic") == (archive.manifest["mode"] == "synthetic"),
                           "incorrect archive observation binding")
         requested.require(found is None, "conflicting archive observation objects")
@@ -623,7 +633,8 @@ def observations(archive, *, names=None):
             else:
                 prefix = "controlled" if doc["provenance"] == "controlled" else "run"
                 expected = f"{prefix}-{doc['id']}.json"
-            requested.require(name == expected and (doc["provenance"] == "synthetic")
+            requested.require(name == expected and doc.get("benchmark") == archive.manifest.get("benchmark")
+                              and (doc["provenance"] == "synthetic")
                               == (archive.manifest["mode"] == "synthetic"), "archive identity mismatch")
             requested.require(doc["provenance"] == "controlled" or doc["source"] == archive.manifest["source"],
                               "observation belongs to a different archive")
@@ -641,8 +652,10 @@ def prepared(archive):
 
 
 def prepare_pairs(pairs):
+    from .evidence_scope import decision_input
     return requested.artifact(_row_with_label(doc, label) for doc, label in pairs
-                              if doc["provenance"] != "synthetic" and doc["requested"] and not doc["checkpoint"])
+                              if doc["provenance"] != "synthetic" and doc["requested"] and not doc["checkpoint"]
+                              and decision_input(doc, [label] if label else []))
 
 
 def quality(archive, as_of):
