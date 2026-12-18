@@ -119,3 +119,80 @@ Batch and paired totals count confirmed starts in sealed results. The usage expo
 The persistence report validates the available case archive and local evidence Store. It does not assert that observations reached a central Store. A resume authority may omit completed case directories, in which case the sealed results still supply measurements and the earlier export supplies the case paths. Each invocation creates a fresh report of the same batch, so join across reports by batch, cell and attempt or verification profile before aggregating. Never add counts from repeat exports of the same batch.
 
 To inspect central ingestion, target a case's own archive and an explicit existing Schema v5 destination with `orch models archive --archive "$CASE_ARCHIVE" ingestion-status --evidence-db "$DESTINATION" --observation "$OBSERVATION"`. Use `ingest` with the same scope only after authorizing a write to the selected destination. Native runs and attempts stay in the case execution Store. The central evidence Store can ingest the portable observation and acceptance without creating native rows. Preserve the frozen training and holdout split through separate reviewed selections. The generic observational projection does not carry the Fixed Rules family split.
+
+## Offline closeout across batches
+
+Point the closeout command at a private, quiescent directory containing the
+archives and case run directories. A snapshot copy of the evidence works as
+well as the original directory. Historical absolute request paths are ignored.
+
+```sh
+python -m orch.benchmark_closeout --root ./private-snapshot --inventory ./inventory.json --format text
+python -m orch.benchmark_closeout --root ./private-snapshot --inventory ./inventory.json --format json > closeout.json
+```
+
+Use a JSON inventory with schema `1`. Each batch requires the full registered
+digest in `batch` and the relative archive directory in `archive`. Optional
+`suite` is a versioned suite identifier supplied by the operator. The sealed
+batch remains the authority for family identity, split, profiles and release.
+Use the following structure, replacing the placeholders with full digests.
+
+```json
+{
+  "schema": 1,
+  "batches": [
+    {
+      "batch": "<batch SHA-256>",
+      "archive": "batch-a/archive",
+      "suite": "calibration@1.0.0",
+      "cases": {"<cell SHA-256>": "batch-a/cases/worker-a/run"},
+      "exports": ["batch-a/results-original", "batch-a/results-reexport"],
+      "diagnostics": {"<cell SHA-256>": ["batch-a/offline-diagnostic.json"]}
+    }
+  ],
+  "destinations": {
+    "training": {"id": "calibration-v1", "snapshot": "stores/training.db"},
+    "holdout": {"id": "evaluation-v1", "snapshot": "stores/holdout.db"}
+  }
+}
+```
+
+Paths inside the inventory are relative to `--root` and must be canonical
+and free of symlinks. Use stable SQLite backups or quiescent DB and WAL
+copies. The command verifies the input bytes and gives SQLite disposable
+copies. Neither the source DB nor its SQLite sidecars are opened by SQLite.
+Case mappings identify the actual execution directories, including refreshed
+or relocated cases. Diagnostic JSON must be sealed and bind the batch,
+result and execution UID. An optional observation ID and delivery digest
+must agree with the underlying evidence.
+
+Reports contain the consumed claims, sealed results and verified evidence
+inventory, with matching profiles compared within a batch and family.
+Functional coverage counts independently verified labels. Native attempt
+timings and optional batch elapsed times are reported separately. Batch
+elapsed time comes from the export and is available only when the complete,
+non-stopped exports agree. Missing telemetry stays null, and measured
+cost is an API-equivalent subtotal. Legacy batches can be inventoried
+even when they lack the routine measurement and acceptance bindings.
+Copies of exports referencing the same sealed results do not add starts
+or assignments.
+
+The sealed JSON `ingestion` object lists evidence digests, origin, source
+locations and split membership. A destination snapshot binds the supplied
+destination ID, schema and DB/WAL digests. Omitting a destination classifies
+otherwise eligible records as unchecked. Existing populated destinations
+must contain only observations reconciled for that split by this inventory.
+This conservative check prevents using mixed or production snapshots as
+benchmark destinations. Production observations are outside this command's
+scope. Conflicting destination records block the split allowlist. An invalid
+execution can carry an eligible finalized observation with a null label.
+Claims lacking a verifiable result and evidence are quarantined.
+
+The CLI has no apply mode. A future ingestion operator must revalidate
+the destination identity and exact split allowlist, then verify pending
+inserts and identical replay. The generic importer does not infer split
+membership. Keep holdout databases and reports away from routing-training
+inputs. Exit status 0 indicates that reconciliation completed without
+findings requiring review. Exit status 1 emits the report with
+quarantines, conflicts or integrity findings. Exit status 2 indicates
+an invalid command or inventory.
