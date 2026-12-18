@@ -15,6 +15,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import median
 
+from . import benchmark_catalog, evidence_scope
 from . import benchmark_export as export, benchmark_manifest as manifest
 from . import evidence_collection as collection, evidence_db, evidence_ingestion, registry, routing_usage
 from .evidence_archive import Archive, sealed, verify
@@ -183,6 +184,12 @@ def read_case(root, row, measurement, diagnostics):
             return None
         doc, = records
         label = collection.accepted_label(archive, doc)
+        binding = doc.get("benchmark")
+        legacy = evidence_scope.legacy_benchmark(doc["source"], uid=doc["uid"], observation=doc["id"])
+        require(not binding or all(binding[k] == row[k] for k in evidence_scope.BINDING),
+                "native observation belongs to a different assignment")
+        require(not legacy or all(legacy[k] == row[k] for k in ("window", "batch", "cell")),
+                "legacy observation belongs to a different assignment")
         row.update(observation=doc["id"], observation_sha256=doc["sha256"], execution_uid=doc["uid"],
                    label_sha256=label["sha256"] if label else None, origin_sha256=archive.manifest["sha256"])
         require(all(item.get("record", {}).get("observation", doc["id"]) == doc["id"]
@@ -220,23 +227,29 @@ def read_case(root, row, measurement, diagnostics):
         return group
 
 
-def read_batch(root, item):
+def read_batch(root, item, catalog):
     batch = item["batch"]
     with Archive(scoped(root, item["archive"])) as archive:
         plan = manifest._load(archive, batch)
         states = manifest.status(archive, batch)
         cells = {}
         groups = {}
+        suites = item.get("suites", {})
+        require(suites.keys() <= {cell["window"] for cell in plan["cells"]}
+                and all(is_hash(value) for value in suites.values()), "invalid suite bindings")
         cases = item.get("cases", {})
         diagnostics = item.get("diagnostics", {})
         require(cases.keys() | diagnostics.keys() <= {cell["id"] for cell in plan["cells"]},
                 "case mapping outside batch")
         for cell, state in zip(plan["cells"], states, strict=True):
             cid = cell["id"]
+            suite_digest = suites.get(cell["window"])
+            catalog.check_cell(cell, suite_digest, plan["scope"].get("protocol"))
             claim = archive.read(f"claim-{batch}-{cid}.json") if state["status"] != "unstarted" else {}
             result = archive.read(f"result-{batch}-{cid}.json") if state["status"] == "recorded" else {}
             m = result.get("measurement", {})
             row = {**cell, "cell": cid, "batch": batch, "suite": item.get("suite"),
+                   "suite_sha256": suite_digest,
                    "claim_sha256": claim.get("sha256"), "result_sha256": result.get("sha256"),
                    "artifact_sha256": result.get("artifact"),
                    "outcome": result.get("outcome", state["status"]), "stage": m.get("stage"),
@@ -275,7 +288,7 @@ def read_batch(root, item):
     return plan["scope"], list(cells.values()), groups, exports, findings
 
 
-def destination_plan(root, descriptor, entries, groups):
+def destination_plan(root, descriptor, entries, groups, split, *, catalog_bound):
     result = {"destination": None, "before": None, "after": None}
     if descriptor is None:
         for entry in entries:
@@ -287,6 +300,11 @@ def destination_plan(root, descriptor, entries, groups):
             conn = store.conn
             result["destination"] = {"id": descriptor["id"], **identity,
                                      "schema": evidence_db.require_schema(conn)}
+            scope = evidence_scope.store_scope(conn)
+            result["destination"]["purpose"] = scope.purpose
+            result["destination"]["scope_sha256"] = scope.doc["sha256"] if scope.doc else None
+            require(scope.purpose == split or (not catalog_bound and scope.doc is None),
+                    "destination is not bound to this split")
             known = {entry["observation"] for entry in entries}
             existing = {doc["id"]: (doc, labels) for doc, labels in evidence_db.validated_records(conn)}
             result["before"] = {"observations": len(existing), "labels": sum(len(x[1]) for x in existing.values())}
@@ -296,7 +314,7 @@ def destination_plan(root, descriptor, entries, groups):
                 group = groups[oid]
                 doc = group[0][0]
                 try:
-                    status = evidence_ingestion._inspect(store, oid, group)
+                    status = evidence_ingestion._inspect(store, oid, group, enforce_scope=scope.doc is not None)
                     if oid in existing:
                         obs = conn.execute("SELECT origin_sha256, local_run_id FROM evidence_observations WHERE id=?",
                                            (oid,)).fetchone()
@@ -367,6 +385,8 @@ def without_locations(rows):
 def reconcile(root, inventory):
     """Return a deterministic report and a plan. The plan grants no write authority."""
     require(inventory["schema"] == 1, "unsupported closeout inventory schema")
+    catalog = benchmark_catalog.load(scoped(root, inventory["catalog"]) if "catalog" in inventory else None)
+    catalog_bound = any(item.get("suites") for item in inventory["batches"])
     dest = inventory.get("destinations", {})
     require(dest.keys() <= set(SPLITS), "production destinations are outside benchmark closeout")
     require(len({v["id"] for v in dest.values()}) == len(dest)
@@ -382,7 +402,7 @@ def reconcile(root, inventory):
         require(is_hash(batch), "invalid batch identifier")
         require(item.get("suite") is None or isinstance(item["suite"], str), "suite must be a versioned identifier")
         try:
-            scope, rows, case_groups, copies, issues = read_batch(root, item)
+            scope, rows, case_groups, copies, issues = read_batch(root, item, catalog)
         except READ_ERRORS:
             findings.append({"batch": batch, "finding": "unverifiable batch registration or ledger"})
             blocked.add(batch)
@@ -431,7 +451,7 @@ def reconcile(root, inventory):
         group = groups[row["batch"]].get(row["id"])
         if group and not row["findings"]:
             entry = {key: row.get(key) for key in ("batch", "id", "observation", "observation_sha256",
-                                                  "origin_sha256", "label_sha256", "execution_uid", "window", "source_archive")}
+                                                  "origin_sha256", "label_sha256", "execution_uid", "window", "source_archive", "suite_sha256")}
             entry["provenance"] = group[0][0]["provenance"]
             allowlists[row["window"]].append(entry)
             by_id[entry["observation"]] = group
@@ -441,19 +461,20 @@ def reconcile(root, inventory):
     plans = {}
     for split in SPLITS:
         entries = sorted(allowlists[split], key=lambda x: x["observation"])
-        state = destination_plan(root, dest.get(split), entries, by_id)
-        ready = not blocked and not state.get("finding") and all(
+        state = destination_plan(root, dest.get(split), entries, by_id, split, catalog_bound=catalog_bound)
+        ready = not blocked and not state.get("finding") and (
+            not catalog_bound or all(x["suite_sha256"] for x in entries)) and all(
             x["status"] in ("pending", "identical") for x in entries)
         plans[split] = {**state, "records": entries, "ready": ready and state["destination"] is not None,
                         "allowlist": [x["observation"] for x in entries] if ready else []}
-    ingestion = sealed({"schema": 1, "mode": "read_only", "production": "excluded",
+    ingestion = sealed({"schema": 2 if catalog_bound else 1, "mode": "read_only", "production": "excluded",
                         "idempotency": "Reverify split, destination and source digests. Insert pending records only. "
                                        "Exact identity, origin and label replay must return identical.",
                         "splits": plans, "quarantined": rejected, "findings": findings})
 
     profile_groups = defaultdict(list)
     for row in rows:
-        profile_groups[row["suite"], row["window"], row["config"]["worker"]].append(row)
+        profile_groups[row["suite_sha256"], row["suite"], row["window"], row["config"]["worker"]].append(row)
     export_report = {}
     for batch, copies in sorted(exports.items()):
         seen = set()
@@ -469,8 +490,9 @@ def reconcile(root, inventory):
                                 "batch_elapsed_seconds": next(iter(clean)) if len(clean) == 1 else None}
     return sealed({"schema": 1, "batches": scopes, "assignments": rows, "summary": summarize(rows),
                    "splits": {split: summarize([row for row in rows if row["window"] == split]) for split in SPLITS},
-                   "profiles": [{"suite": suite, "window": split, "profile": profile, **summarize(group)}
-                                for (suite, split, profile), group in sorted(profile_groups.items(),
+                   "profiles": [{"suite_sha256": suite_digest, "suite": suite, "window": split, "profile": profile,
+                                 **summarize(group)}
+                                for (suite_digest, suite, split, profile), group in sorted(profile_groups.items(),
                                                                             key=lambda x: str(x[0]))],
                    "exports": export_report, "ingestion": ingestion})
 
@@ -495,7 +517,9 @@ def human(report):
                  f"({len(elapsed)} of {len(report['batches'])} batches measured)")
     for profile in report["profiles"]:
         wall = profile["roles"].get("worker", {}).get("wall_ms", {})
-        lines.append(f"{profile['window']} {profile['profile']} | Assigned {profile['assignments']} | "
+        suite = profile["suite_sha256"] or profile["suite"]
+        scope = f" | Suite {suite}" if suite else ""
+        lines.append(f"{profile['window']} {profile['profile']}{scope} | Assigned {profile['assignments']} | "
                      f"Labels {profile['labels']} | Worker median ms {wall.get('median')}")
     for split, plan in report["ingestion"]["splits"].items():
         lines.append(f"{split} ingestion " + json.dumps(dict(Counter(x["status"] for x in plan["records"])), sort_keys=True))

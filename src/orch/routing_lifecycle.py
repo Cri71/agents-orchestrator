@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import evidence_db
+from . import evidence_db, evidence_scope
 from .evidence_archive import MAX_BYTES
 from .materialised import _directory, _read_bytes
 from .registry import _constant, _object
@@ -219,6 +219,9 @@ def _link_delivery(base, item):
         if doc.get("record") is not None and linked_run != item["run_id"]:
             raise ValueError("sealed observation native link mismatch")
         labels = evidence_db._labels(evidence.conn, doc)
+        if (evidence_scope.store_scope(evidence.conn).purpose != "production"
+                or not evidence_scope.decision_input(doc, labels)):
+            raise ValueError("benchmark evidence is outside the production lifecycle")
         if any(not evidence_db._compatible_label(a, b) for i, a in enumerate(labels) for b in labels[i + 1:]):
             raise ValueError("conflicting sealed labels")
         independent = [label for label in labels if label["provenance"] == "independent_attestation"]

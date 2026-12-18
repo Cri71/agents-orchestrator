@@ -17,7 +17,9 @@ from test_batch_runner import (  # noqa: F401
 )
 from test_benchmark_manifest import specification
 
-from orch import benchmark_closeout as closeout, benchmark_manifest as manifest, evidence_ingestion
+from orch import benchmark_catalog, benchmark_closeout as closeout, benchmark_manifest as manifest
+from orch import evidence_ingestion, evidence_scope
+from orch.calibration import digest
 from orch.evidence_archive import Archive, sealed, verify
 from orch.execution_facts import KEY, ExecutionFacts
 from orch.store import Store
@@ -160,14 +162,36 @@ def test_closeout_native_evidence_exports_and_destinations(batch, tmp_path, monk
              for key, entry in authority["cases"].items()}
     item = {"batch": plan["sha256"], "archive": relative(Path(authority["archive"])),
             "exports": [relative(original), relative(duplicate)], "cases": cases, "suite": "suite-1"}
+    catalog_dir = root / "catalog"
+    catalog_dir.mkdir()
+    item["suites"] = {}
+    for split in closeout.SPLITS:
+        cell = next(c for c in plan["cells"] if c["window"] == split)
+        request = closeout.read_json((root / cases[cell["id"]]).parent / "request.review.json")
+        definition = {key: cell[key] for key in benchmark_catalog.IDENTITY_FIELDS}
+        definition.update(name="Fixture", parent=None, category="maintenance", difficulty="easy",
+                          descriptor=digest(cell["planner_descriptor"]),
+                          validator={key: request.get(key) for key in (
+                              "class", "source", "baseline_sha256", "baseline_failure", "test",
+                              "test_sha256", "bundle_sha256", "checkout_max_bytes")},
+                          oracle={"scheme": "routine-evaluator-v1", "digest": cell["evaluator"]})
+        suite = sealed({"kind": benchmark_catalog.KIND, "name": "fixture-" + split,
+                        "version": "1.0.0", "window": split, "protocol": manifest.UNATTENDED,
+                        "families": [definition]})
+        benchmark_catalog.publish(catalog_dir, suite)
+        item["suites"][split] = suite["sha256"]
+    inventory = {"schema": 1, "batches": [item], "catalog": "catalog"}
+    unbound = closeout.reconcile(root, inventory)
+    catalog = benchmark_catalog.load(catalog_dir)
     destinations = {split: {"id": split, "snapshot": split + ".db"} for split in closeout.SPLITS}
-    for d in destinations.values():
-        with closing(Store(root / d["snapshot"])):
-            pass
-    inventory = {"schema": 1, "batches": [item], "destinations": destinations}
+    for split, target in destinations.items():
+        scope = evidence_scope.from_closeout(unbound, split, catalog)
+        evidence_scope.initialize(root / target["snapshot"], scope)
+    inventory["destinations"] = destinations
 
     report = closeout.reconcile(root, inventory)
     assert report["ingestion"]["quarantined"] == []
+    assert {profile["suite_sha256"] for profile in report["profiles"]} == set(item["suites"].values())
     assert report["summary"]["verified_functional"] == {"fail": 2, "pass": 2}
     assert report["summary"]["confirmed_starts"] == 18
     assert report["summary"]["resources"]["wall_ms"]["missing"] == 6
@@ -179,6 +203,7 @@ def test_closeout_native_evidence_exports_and_destinations(batch, tmp_path, monk
     entry = next(x for x in splits["training"]["records"] if x["observation"] == oid)
     target = root / "training.db"
     with Archive(root / entry["source_archive"]) as source:
+        assert evidence_ingestion.ingest(source, oid, root / "holdout.db")["status"] == "rejected"
         assert evidence_ingestion.ingest(source, oid, target)["status"] == "imported"
 
     with monkeypatch.context() as offline:
@@ -211,7 +236,7 @@ def test_closeout_native_evidence_exports_and_destinations(batch, tmp_path, monk
         paths = list(root.glob("training.db*"))
         before = {p: p.read_bytes() for p in paths}
         train = closeout.reconcile(root, inventory)["ingestion"]["splits"]["training"]
-        assert any(x["status"] == "conflicting" for x in train["records"])
+        assert train["finding"] and not train["allowlist"]
         assert train["after"] is None
         assert before == {p: p.read_bytes() for p in paths}
 

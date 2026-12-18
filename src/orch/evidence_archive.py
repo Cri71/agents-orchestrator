@@ -30,13 +30,14 @@ def verify(document):
 
 
 class Archive:
-    def __init__(self, path: Path, *, initialize: str | None = None):
+    def __init__(self, path: Path, *, initialize: str | None = None, benchmark=None):
         require(hasattr(os, "O_DIRECTORY") and hasattr(os, "getuid"), "archive requires a POSIX filesystem")
         path = Path(path).absolute()
         require(path == path.resolve(), "archive requires a canonical, link-free path")
         self.path = path
         if initialize is not None:
             require(initialize in ("observational", "synthetic"), "unsupported archive mode")
+        require(benchmark is None or initialize is not None, "benchmark requires initialization")
         directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         parent = os.open("/", directory)
         try:
@@ -55,7 +56,8 @@ class Archive:
                 require(info.st_uid == os.getuid() and not info.st_mode & 0o077, "archive must be private")
                 if initialize is not None:
                     self.publish("archive.json", sealed({"kind": MANIFEST, "source": digest(uuid4().hex),
-                                                         "mode": initialize}), existing=True)
+                                                         "mode": initialize, **({"benchmark": benchmark}
+                                                          if benchmark is not None else {})}), existing=True)
                     os.fsync(parent)
             except BaseException:
                 os.close(self.fd)
@@ -64,7 +66,13 @@ class Archive:
             os.close(parent)
         try:
             self.manifest = self.read("archive.json")
-            fields(self.manifest, "kind source mode sha256", "invalid archive manifest")
+            fields(self.manifest, "kind source mode sha256" + (" benchmark" if "benchmark" in self.manifest else ""),
+                   "invalid archive manifest")
+            if "benchmark" in self.manifest:
+                from .evidence_scope import benchmark_binding
+                benchmark_binding(self.manifest["benchmark"])
+            if initialize is not None:
+                require(self.manifest.get("benchmark") == benchmark, "archive benchmark binding mismatch")
             require(self.manifest["kind"] == MANIFEST and is_hash(self.manifest["source"])
                     and self.manifest["mode"] in ("observational", "synthetic")
                     and (initialize is None or initialize == self.manifest["mode"]), "archive mode or version mismatch")
