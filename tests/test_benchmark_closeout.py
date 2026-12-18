@@ -18,7 +18,8 @@ from test_batch_runner import (  # noqa: F401
 from test_benchmark_manifest import specification
 
 from orch import benchmark_closeout as closeout, benchmark_manifest as manifest, evidence_ingestion
-from orch.evidence_archive import Archive, verify
+from orch.evidence_archive import Archive, sealed, verify
+from orch.execution_facts import KEY, ExecutionFacts
 from orch.store import Store
 
 
@@ -68,6 +69,65 @@ def test_multiple_batches_incomplete_invalid_and_conflicting(tmp_path, monkeypat
     filename = tmp_path / "left" / f"batch-{left['batch']}.json"
     filename.write_bytes(filename.read_bytes().replace(b'"seed":1', b'"seed":9'))
     assert closeout.reconcile(tmp_path, inventory)["ingestion"]["findings"][0]["finding"].startswith("unverifiable")
+
+
+def test_interrupted_closeout_reconciles_admissions_with_wal_readback(tmp_path, monkeypatch):
+    item, plan = register(tmp_path, "batch")
+    cell = next(cell for cell in plan["cells"] if cell["config"]["strategy"] == "rules")
+    cell_id = cell["id"]
+    with Archive(tmp_path / "batch") as archive:
+        manifest.claim(archive, item["batch"], cell_id)
+
+    case = tmp_path / "case"
+    case.mkdir()
+    for sequence, role in enumerate(("verification", "planner", "worker", "reviewer"), 1):
+        profile = cell["config"]["planner" if role == "verification" else role]
+        journal = sealed({"batch": item["batch"], "cell": cell_id, "role": role,
+                          "profile": profile, "sequence": sequence, "admission_mills": 65})
+        (case / f"batch-admission-{role}.json").write_text(json.dumps(journal))
+
+    # Keep the WAL open so the incomplete execution is visible only via the DB and its sidecars.
+    with closing(Store(case / "execution.db")) as store:
+        assert store.conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        store.conn.execute("PRAGMA wal_autocheckpoint=0")
+        run = store.create_run("fixture", ".", {})
+        attempts = {}
+        for role in ("planner", "worker"):
+            backend, model, effort = cell["config"][role].split(":")
+            attempts[role] = store.start_attempt(run, None, role, role, backend, model, effort)
+        facts = ExecutionFacts(process_started=True, process_status="ok")
+        store.update_attempt(attempts["planner"], result_json=json.dumps({
+            KEY: facts.record("codex", read_only=False, cli_version="fixture", custom_config=False),
+        }))
+
+        monkeypatch.setattr(subprocess, "Popen", forbid)
+        monkeypatch.setattr(socket, "socket", forbid)
+        monkeypatch.setattr(evidence_ingestion, "_apply", forbid)
+        inventory = {"schema": 1, "batches": [{**item, "cases": {cell_id: "case"}}]}
+        before = {p.name: p.read_bytes() for p in case.iterdir()}
+        assert before["execution.db-wal"]
+        report = closeout.reconcile(tmp_path, inventory)
+        assert report == closeout.reconcile(tmp_path, inventory)
+        assert before == {p.name: p.read_bytes() for p in case.iterdir()}
+
+    row = next(row for row in report["assignments"] if row["cell"] == cell_id)
+    assert row["outcome"] == "claimed_do_not_rerun"
+    assert row["result_sha256"] is None
+    assert row["usage_basis"] == "partial_native_readback"
+    assert [journal["sequence"] for journal in row["admissions"]] == [1, 2, 3, 4]
+    assert sorted((entry["admission_sequence"], entry["role"], entry.get("attempt_id"), entry["process_started"])
+                  for entry in row["usage"]) == [
+        (1, "verification", None, None),
+        (2, "planner", attempts["planner"], True),
+        (3, "worker", attempts["worker"], None),
+        (4, "reviewer", None, None),
+    ]
+    assert report["summary"]["admission_mills"] == 260
+    assert report["summary"]["confirmed_starts"] == 1
+    assert report["summary"]["unknown_start_records"] == 3
+    for metric in ("wall_ms", "input_tokens", "api_equivalent_usd"):
+        assert report["summary"]["resources"][metric]["subtotal"] is None
+        assert report["summary"]["resources"][metric]["missing"] == 1
 
 
 def test_split_overlap_and_snapshot_path_alias(tmp_path):

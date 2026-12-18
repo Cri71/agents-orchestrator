@@ -149,21 +149,25 @@ def read_case(root, row, measurement, diagnostics):
     refs = measurement.get("evidence", {})
     usage = measurement.get("usage") or {}
     run_id = usage.get("run_id")
+    if not measurement:
+        try:
+            execution = scoped(root, "execution.db")
+            if execution.exists():
+                with snapshot(execution) as (native, _):
+                    run, = native.conn.execute("SELECT id FROM runs")
+                    partial = routing_usage.report(native, run["id"])
+                row["usage"] = measured_rows({"usage": partial}, row)
+                row["usage_basis"] = "partial_native_readback"
+        finally:
+            # Preserve reservations even when partial native readback fails.
+            read_admissions(root, row, refs)
+        return None
     read_admissions(root, row, refs)
     if refs.get("stop"):
         stop = scoped(root, "stop.json")
         verify(read_json(stop))
         require(fingerprint(stop) == refs["stop"], "stop packet digest mismatch")
         row["diagnostics"].append({"kind": "sealed_stop", "sha256": refs["stop"]})
-    if not measurement:
-        execution = scoped(root, "execution.db")
-        if execution.exists():
-            with snapshot(execution) as (native, _):
-                run, = native.conn.execute("SELECT id FROM runs")
-                partial = routing_usage.report(native, run["id"])
-            row["usage"] = measured_rows({"usage": partial}, row)
-            row["usage_basis"] = "partial_native_readback"
-        return None
     for path in diagnostics:
         x = read_json(path)
         verify(x)
