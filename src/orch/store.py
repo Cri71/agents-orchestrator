@@ -530,7 +530,10 @@ class Store:
     def _check_version(self) -> int:
         version = self.schema_version()
         if version == SCOPED_EVIDENCE_VERSION:
-            raise SchemaTooNew("scoped evidence Stores require the evidence ingestion API for writes")
+            from .evidence_scope import TABLE
+
+            if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (TABLE,)).fetchone():
+                raise SchemaTooNew(f"scoped evidence Store schema version {version} requires the evidence ingestion API for writes")
         if version > SCHEMA_VERSION:
             raise SchemaTooNew(f"database has schema version {version}; this orch knows up to "
                                f"{SCHEMA_VERSION}. Upgrade orch to write to it.")
