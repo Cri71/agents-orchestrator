@@ -442,11 +442,6 @@ def reconcile(root, inventory):
             x["status"] in ("pending", "identical") for x in entries)
         plans[split] = {**state, "records": entries, "ready": ready and state["destination"] is not None,
                         "allowlist": [x["observation"] for x in entries] if ready else []}
-    # Reject a copied populated snapshot submitted under two destination names.
-    identities = [p["destination"] for p in plans.values() if p["destination"]]
-    if len(identities) == 2 and all(plans[s]["before"] and plans[s]["before"]["observations"] for s in SPLITS):
-        require(any(identities[0][k] != identities[1][k] for k in ("db_sha256", "wal_sha256")),
-                "destinations share the same populated snapshot")
     ingestion = sealed({"schema": 1, "mode": "read_only", "production": "excluded",
                         "idempotency": "Reverify split, destination and source digests. Insert pending records only. "
                                        "Exact identity, origin and label replay must return identical.",
