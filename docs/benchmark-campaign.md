@@ -1,0 +1,115 @@
+# Offline benchmark campaign planning
+
+The campaign compiler reads the Model Registry and the benchmark catalog.
+It produces a sealed planning artifact. It does not register a benchmark
+batch, request an account receipt, open a database or authorize execution.
+Use a reviewed Registry snapshot and the exact suite version and hash.
+
+```sh
+python -m orch.benchmark_catalog list
+python -m orch.benchmark_campaign --registry ./snapshot.json qualify openai/example-candidate --backend codex --effort medium --version revision-1
+python -m orch.benchmark_campaign --registry ./snapshot.json generate ./request.json --output ./campaign.json
+python -m orch.benchmark_campaign --registry ./snapshot.json preview ./campaign.json
+python -m orch.benchmark_campaign --registry ./snapshot.json validate ./campaign.json
+python -m orch.benchmark_campaign --registry ./snapshot.json estimate ./campaign.json
+```
+
+Use `--catalog ./suite-releases` before the subcommand for additional
+published versions. The example names are synthetic. Substitute identities
+from the selected local snapshot. The `qualify` command reports Registry
+facts and required verification separately for Planner, Worker and Reviewer.
+It accepts exact model IDs and compatible CLI effort syntax. Codex uses the
+published Codex effort list. Claude uses the Registry provider effort list
+as metadata and still requires a qualified runtime adapter. Null values,
+retirement, unsupported capabilities, and ambiguous model versions remain
+visible. An offline qualification never supplies a receipt or establishes
+account entitlement.
+
+## Campaign request format
+
+The example uses the shipped Calibration Benchmark Suite v1.0.0 digest.
+Replace the Registry digest with the content hash of the reviewed snapshot.
+
+```json
+{
+  "schema": 1,
+  "registry_sha256": "<snapshot content SHA-256>",
+  "suite": {"name": "calibration", "version": "1.0.0", "sha256": "021475c08704b00350d7c317a5045ca8dc69c306a2ddb16aab3730e36a796ab6"},
+  "classification": "training",
+  "planner": {"provider": "openai", "model_id": "example-control", "version": "revision-1", "backend": "codex", "effort": "high"},
+  "reviewer": {"provider": "openai", "model_id": "example-control", "version": "revision-1", "backend": "codex", "effort": "high"},
+  "candidates": [
+    {"provider": "openai", "model_id": "example-candidate", "version": "revision-1", "backend": "codex", "effort": "medium"},
+    {"provider": "anthropic", "model_id": "example-unpriced", "version": "revision-1", "backend": "claude", "effort": "max"}
+  ],
+  "controls": [
+    {"provider": "openai", "model_id": "example-control", "version": "revision-1", "backend": "codex", "effort": "low"}
+  ],
+  "repetitions": 2,
+  "seed": 7,
+  "as_of": "2026-12-19",
+  "token_budgets": {
+    "planner": {"input": 10000, "output": 1000, "cache_read": 0, "cache_write": 0},
+    "worker": {"input": 10000, "output": 1000, "cache_read": 0, "cache_write": 0},
+    "reviewer": {"input": 10000, "output": 1000, "cache_read": 0, "cache_write": 0},
+    "verification": {"input": 10000, "output": 1000, "cache_read": 0, "cache_write": 0}
+  }
+}
+```
+
+Use an empty `controls` array for an unmatched campaign. Supply a null
+`version` only when the provider/model has one Registry record. Two
+versions using the same CLI profile cannot enter one campaign. A null
+`seed` uses canonical order. A null `as_of` uses the Registry snapshot
+date, without consulting the host clock. Unsupported role requirements
+block generation. Incomplete metadata remains in the plan as a blocker
+for future qualification. A campaign may choose distinct Planner and
+Reviewer profiles, which remain fixed across all Worker arms. A different
+role configuration requires a separate campaign.
+
+Each calibration family and repetition has one matched group. Candidate
+assignments reference the group through `replicate_id`. Matched controls run
+once per group. Reordering candidates or changing the seed does not give
+an assignment a new identity. Increasing repetitions adds new ordinals.
+Changing the suite, Registry, fixed roles, or token envelope changes the
+configuration identity. The compiler rejects duplicate and overlapping
+Worker arms. A future supervisor must use assignment IDs as claim keys.
+The compiler does not implement a global execution ledger.
+
+Only training suites using the published unattended benchmark definition
+are accepted for onboarding. Evaluation suites cannot enter this command.
+The plan pins each family's revision digest and includes the catalog
+definitions for subsequent closeout binding. It cannot be passed to the
+current batch runner as an authority or execution manifest.
+
+## Resource accounting
+
+The planned envelope includes one Planner, Worker and Reviewer launch per
+assignment, plus one fresh verification per distinct assigned profile.
+There are no retries, fallbacks or substitutions in the plan. Cross-provider
+verification remains a planning requirement until every adapter contract
+has been qualified. A later runtime whose verification policy requires
+additional launches needs a new approved envelope.
+
+The example has five families, two repetitions, two candidates and one
+shared control. That gives 30 assignments, with 20 candidate runs and 10
+control runs. All three Worker profiles differ from the shared Planner and
+Reviewer profile. The plan therefore counts 60 verifications, 90 role
+launches and 150 starts. Thirty Reviewer launches are protected within that
+total.
+
+Use disjoint input, cached-read, cached-write and output token counts.
+Omitted counts and null counts remain unknown. An explicit zero indicates
+the operator's assumption of zero tokens in that bucket. The Registry
+supplies dated, unambiguous USD list schedules for API-equivalent
+estimates. Tiered or ambiguous prices can remain unpriced. Existing Codex
+quote rules supply projected admission mills when applicable, rounded up
+per launch. Other adapters lack an admission quote, even when a list
+price is available. Admission quotes and API-equivalent costs are
+planning estimates. They do not cap provider billing.
+
+In the synthetic example, 130 starts have estimates and 20 starts are
+unpriced. The known subtotals are 2,150 admission mills and USD 2.150
+API-equivalent. The total ceiling and total API estimate are null. The
+Reviewer reserve is fully estimated at 450 mills and is included in the
+known admission subtotal.
