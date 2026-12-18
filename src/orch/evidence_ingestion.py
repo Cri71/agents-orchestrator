@@ -24,7 +24,7 @@ def enabled_options(parser):
     """The destination itself is the opt-in, following the archive setting."""
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--evidence-db", type=Path, default=os.environ.get("ORCH_EVIDENCE_DB") or None,
-                         help="automatically ingest into this existing Schema v5 Store")
+                         help="automatically ingest into this existing evidence Store")
     options.add_argument("--no-evidence-ingestion", dest="evidence_db", action="store_const", const=None,
                          help="disable automatic database ingestion for this invocation")
 

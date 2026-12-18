@@ -52,7 +52,8 @@ python -m orch.benchmark_catalog init-store ./evaluation.db --closeout ./closeou
 
 Use the same `--catalog` directory for provisioning when the report
 references additional versions. Use these Stores' quiescent snapshots
-in closeout destinations to preview counts. The scope is append-only
+in closeout destinations to preview counts. Scoped case and benchmark Stores advertise schema 6 so older v5 evidence
+readers fail closed. Ordinary Stores stay on schema 5. The scope is append-only
 with respect to evidence. A new receipt inventory requires a new
 Store. Closeout continues to read earlier inventories and supports
 historical comparison snapshots for them. A historical preview does

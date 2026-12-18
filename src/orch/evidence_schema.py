@@ -1,5 +1,8 @@
 """Additive Store schema for validated portable evidence."""
 
+# Scoped evidence is provisioned explicitly. Ordinary Stores still migrate to v5.
+SCOPED_EVIDENCE_VERSION = 6
+
 V5 = (
     """CREATE TABLE evidence_observations (
         id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),

@@ -9,7 +9,7 @@ from orch import benchmark_catalog as catalog, evidence_collection as collection
 from orch import evidence_db, evidence_ingestion, evidence_scope, materialised, requested_calibration, requested_evidence
 from orch.calibration import digest
 from orch.evidence_archive import Archive, sealed
-from orch.store import Store
+from orch.store import SchemaTooNew, Store, inspect_database
 
 
 def reseal(document, **changes):
@@ -114,7 +114,10 @@ def test_ingestion_and_selection_boundaries(tmp_path):
         case = tmp_path / "case.db"
         evidence_scope.initialize(case, scope)
         assert evidence_ingestion.ingest(archive, doc["id"], case)["status"] == "imported"
+    with pytest.raises(SchemaTooNew):
+        Store(case)
     with closing(Store(case, read_only=True)) as store:
+        assert inspect_database(store.conn)["schema_version"] == 6
         assert list(evidence_db.validated_records(store.conn, purpose="production")) == []
         assert [d for d, _ in evidence_db.validated_records(store.conn)] == [doc]
     assert materialised.prepare(case, 5)["records"] == []

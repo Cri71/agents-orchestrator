@@ -15,6 +15,7 @@ from . import evidence_scope, registry
 from . import requested_evidence as requested
 from .calibration import canonical, digest
 from .evidence_archive import Archive
+from .evidence_schema import SCOPED_EVIDENCE_VERSION
 from .store import (
     SCHEMA_VERSION,
     Store,
@@ -42,7 +43,8 @@ class ImportProblem(ValueError):
 
 def require_schema(conn):
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    requested.require(version == SCHEMA_VERSION, f"persistent evidence requires Schema v{SCHEMA_VERSION}; found {version}")
+    requested.require(version in (SCHEMA_VERSION, SCOPED_EVIDENCE_VERSION),
+                      f"unsupported persistent evidence schema {version}")
     validate_evidence_schema(conn)
     return version
 
@@ -265,8 +267,8 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
             if dry_run:
                 reader.conn.execute("BEGIN")
                 result["schema_version"] = reader.schema_version()
-                if result["schema_version"] != SCHEMA_VERSION:
-                    raise ImportProblem("unsupported", f"target must use Schema v{SCHEMA_VERSION}")
+                if result["schema_version"] not in (SCHEMA_VERSION, SCOPED_EVIDENCE_VERSION):
+                    raise ImportProblem("unsupported", "target must use a supported evidence schema")
                 reader.conn.backup(conn)
                 reader.conn.rollback()
                 if link_native:
@@ -275,8 +277,8 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 result["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
-                if result["schema_version"] != SCHEMA_VERSION:
-                    raise ImportProblem("unsupported", f"target must use Schema v{SCHEMA_VERSION}")
+                if result["schema_version"] not in (SCHEMA_VERSION, SCOPED_EVIDENCE_VERSION):
+                    raise ImportProblem("unsupported", "target must use a supported evidence schema")
                 validate_evidence_schema(conn)
                 scope = evidence_scope.store_scope(conn)
                 if link_native:

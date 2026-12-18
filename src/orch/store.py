@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
-from .evidence_schema import V5
+from .evidence_schema import SCOPED_EVIDENCE_VERSION, V5
 
 if TYPE_CHECKING:
     from .registry import Registry
@@ -388,7 +388,7 @@ def validate_evidence_schema(conn: sqlite3.Connection) -> None:
 
 def inspect_database(conn: sqlite3.Connection) -> dict:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if not 0 <= version <= SCHEMA_VERSION:
+    if not 0 <= version <= SCOPED_EVIDENCE_VERSION:
         raise ValueError(f"unsupported Store schema version {version}")
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     required = set() if version == 0 else {
@@ -398,6 +398,8 @@ def inspect_database(conn: sqlite3.Connection) -> dict:
         required.update(("model_registry_snapshots", "routing_decisions"))
     if version >= 5:
         validate_evidence_schema(conn)
+        from .evidence_scope import store_scope
+        store_scope(conn)
     if version == 0 and not tables.intersection(("runs", "attempts")):
         raise ValueError("database is not an unversioned Orch Store")
     if required - tables:
@@ -527,6 +529,8 @@ class Store:
 
     def _check_version(self) -> int:
         version = self.schema_version()
+        if version == SCOPED_EVIDENCE_VERSION:
+            raise SchemaTooNew("scoped evidence Stores require the evidence ingestion API for writes")
         if version > SCHEMA_VERSION:
             raise SchemaTooNew(f"database has schema version {version}; this orch knows up to "
                                f"{SCHEMA_VERSION}. Upgrade orch to write to it.")

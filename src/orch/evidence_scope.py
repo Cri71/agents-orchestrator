@@ -11,6 +11,7 @@ from . import requested_evidence as requested
 from .benchmark_catalog import DATA, SPLITS
 from .calibration import canonical
 from .evidence_archive import sealed, verify
+from .evidence_schema import SCOPED_EVIDENCE_VERSION
 
 KIND = "orch_evidence_scope_v1"
 TABLE = "orch_evidence_scope"
@@ -155,7 +156,10 @@ class Scope:
 
 
 def store_scope(conn):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (TABLE,)).fetchone():
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (TABLE,)).fetchone()
+    requested.require(bool(table) == (version == SCOPED_EVIDENCE_VERSION), "Store scope and version disagree")
+    if table is None:
         return Scope()
     row, = conn.execute(f"SELECT payload FROM {TABLE} WHERE id=1")
     return Scope(json.loads(row[0]))
@@ -170,6 +174,7 @@ def install(conn, doc):
                           "Store already contains evidence")
         conn.execute(f"CREATE TABLE {TABLE} (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
         conn.execute(f"INSERT INTO {TABLE} VALUES (1, ?)", (canonical(doc).decode(),))
+        conn.execute(f"PRAGMA user_version={SCOPED_EVIDENCE_VERSION}")
 
 
 def initialize(path, doc):
