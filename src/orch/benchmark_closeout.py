@@ -474,7 +474,7 @@ def reconcile(root, inventory):
 
     profile_groups = defaultdict(list)
     for row in rows:
-        profile_groups[row["suite"], row["window"], row["config"]["worker"]].append(row)
+        profile_groups[row["suite_sha256"], row["suite"], row["window"], row["config"]["worker"]].append(row)
     export_report = {}
     for batch, copies in sorted(exports.items()):
         seen = set()
@@ -490,8 +490,9 @@ def reconcile(root, inventory):
                                 "batch_elapsed_seconds": next(iter(clean)) if len(clean) == 1 else None}
     return sealed({"schema": 1, "batches": scopes, "assignments": rows, "summary": summarize(rows),
                    "splits": {split: summarize([row for row in rows if row["window"] == split]) for split in SPLITS},
-                   "profiles": [{"suite": suite, "window": split, "profile": profile, **summarize(group)}
-                                for (suite, split, profile), group in sorted(profile_groups.items(),
+                   "profiles": [{"suite_sha256": suite_digest, "suite": suite, "window": split, "profile": profile,
+                                 **summarize(group)}
+                                for (suite_digest, suite, split, profile), group in sorted(profile_groups.items(),
                                                                             key=lambda x: str(x[0]))],
                    "exports": export_report, "ingestion": ingestion})
 
@@ -516,7 +517,9 @@ def human(report):
                  f"({len(elapsed)} of {len(report['batches'])} batches measured)")
     for profile in report["profiles"]:
         wall = profile["roles"].get("worker", {}).get("wall_ms", {})
-        lines.append(f"{profile['window']} {profile['profile']} | Assigned {profile['assignments']} | "
+        suite = profile["suite_sha256"] or profile["suite"]
+        scope = f" | Suite {suite}" if suite else ""
+        lines.append(f"{profile['window']} {profile['profile']}{scope} | Assigned {profile['assignments']} | "
                      f"Labels {profile['labels']} | Worker median ms {wall.get('median')}")
     for split, plan in report["ingestion"]["splits"].items():
         lines.append(f"{split} ingestion " + json.dumps(dict(Counter(x["status"] for x in plan["records"])), sort_keys=True))

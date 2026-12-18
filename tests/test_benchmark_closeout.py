@@ -191,6 +191,7 @@ def test_closeout_native_evidence_exports_and_destinations(batch, tmp_path, monk
 
     report = closeout.reconcile(root, inventory)
     assert report["ingestion"]["quarantined"] == []
+    assert {profile["suite_sha256"] for profile in report["profiles"]} == set(item["suites"].values())
     assert report["summary"]["verified_functional"] == {"fail": 2, "pass": 2}
     assert report["summary"]["confirmed_starts"] == 18
     assert report["summary"]["resources"]["wall_ms"]["missing"] == 6
