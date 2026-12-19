@@ -142,6 +142,7 @@ def alias_scope(plan, runtime, validity, children):
                 for profile in plan["profiles"]), "alias identity lacks provider provenance")
     return sealed({"kind": "orch_scoped_alias_qualification_v1", "campaign": plan["sha256"],
                    "registry_sha256": runtime["registry"], "runtime": runtime,
+                   "qualification_as_of": plan["request"]["as_of"],
                    "not_before": validity["not_before"], "expires_at": validity["expires_at"],
                    "account_binding": validity["account_binding"], "dataset": "training",
                    "provider_policy_sha256": sorted({child["policy_sha256"] for child in children}),

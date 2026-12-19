@@ -407,7 +407,7 @@ def test_routine_dispatch(case_files, fault, monkeypatch):
             (second_case / "home").mkdir(mode=0o700)
             for name in (*request["resources"], "observer", "bundle.zip", "registry.json", "policy.json"):
                 shutil.copy2(path.parent / name, second_case / name)
-            second_project = second_case.with_name("second-project")
+            second_project = cache.checkout()
             subprocess.run(["/usr/bin/git", "clone", "--no-local", "-q", request["workspace"], str(second_project)],
                            check=True)
             second_project.chmod(0o700)

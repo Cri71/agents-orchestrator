@@ -95,11 +95,14 @@ def qualify(snapshot, spec, on, *, identity_mode="immutable"):
     moving = (published.get("identity") == "moving_alias"
               or profile.backend == "claude" and published.get("claude_code_alias_target") is not None)
     binding = model["backends"].get(profile.backend)
-    advertised_pointer = "/published/codex_cli_listed" if profile.backend == "codex" else "/availability/cli"
     provider_sources = {source["id"]: source for source in snapshot.as_dict()["sources"] if source["kind"] == "provider"}
-    provenance = sorted({sid for path, ids in model["evidence"].items() if
-                         advertised_pointer == path or advertised_pointer.startswith(path + "/")
-                         for sid in ids if sid in provider_sources}) if alias else []
+
+    def sources_for(pointer):
+        return {sid for path, ids in model["evidence"].items() if pointer == path or pointer.startswith(path + "/")
+                for sid in ids if sid in provider_sources}
+
+    advertised = sources_for("/published/codex_cli_listed" if profile.backend == "codex" else "/availability/cli") if alias else set()
+    effort_sources = sources_for("/published/codex_cli_efforts") if alias and profile.backend == "codex" else set()
     roles = {}
     for role, required in ROLE_CAPABILITIES.items():
         unsupported = []
@@ -111,8 +114,10 @@ def qualify(snapshot, spec, on, *, identity_mode="immutable"):
         if alias:
             if model["version"] is not None or published.get("identity") == "exact":
                 unsupported.append("scoped_alias_requires_unversioned_identity")
-            if cli is not True or not provenance:
+            if cli is not True or not advertised:
                 unknown.append("provider_alias_advertisement_unverified")
+            if profile.backend == "codex" and not effort_sources:
+                unknown.append("provider_alias_effort_unverified")
         elif moving:
             unsupported.append("moving_alias")
         elif model["version"] is None and published.get("identity") != "exact":
@@ -144,11 +149,11 @@ def qualify(snapshot, spec, on, *, identity_mode="immutable"):
                                  "requirement": ("fresh_scoped_shared_edit" if profile.backend == "codex"
                                                  else "adapter_verification_contract_required")},
         **({"alias_identity": {"provider": identity["provider"], "requested_alias": identity["model_id"],
-                               "provider_advertised_model_id": model["model_id"] if provenance and cli is True else None,
+                               "provider_advertised_model_id": model["model_id"] if advertised and cli is True else None,
                                "requested_effort": identity["effort"], "observed_effort": None,
                                "locally_confirmed_model_id": None, "runtime_reported_model_id": None,
                                "provider_confirmed_model_id": None, "immutable_model_revision": None,
-                               "provider_evidence": [provider_sources[sid] for sid in provenance],
+                               "provider_evidence": [provider_sources[sid] for sid in sorted(advertised | effort_sources)],
                                "verification_status": "requires_campaign_approval_and_fresh_scoped_verification"}}
            if alias else {}),
         "metadata": {"availability": model["availability"], "backend_binding": binding,

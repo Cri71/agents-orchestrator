@@ -133,3 +133,39 @@ closeout; the benchmark pipeline handles training-only collection and
 profile revisions. See [campaign operation](benchmark-campaign-runner.md)
 and [evidence collection](benchmark-pipeline.md) for status, postprocessing
 recovery and compact report export.
+
+### Call-free campaign preparation
+
+Use the reviewed training collection specification and a fresh request seed.
+Rebuild the rollback rehearsal statement for the exact release being prepared.
+The prior rehearsal statement is tied to its prior release. The preparation
+request follows the runner's documented format with these additional fields.
+
+```json
+{
+  "allow_scoped_alias": true,
+  "collection": {
+    "database": "/absolute/private/training.db",
+    "ntfy_url_sha256": null
+  }
+}
+```
+
+Use an absolute campaign state directory separate from the cache and review the
+complete preparation JSON, including the current account binding and policy
+digest. Pin the same cache location in the operator's shell for prepare, run and
+resume.
+
+```sh
+"$orch_py" -m orch.benchmark_campaign --registry "$registry" generate "$request" --output "$plan"
+"$orch_py" -m orch.benchmark_campaign --registry "$registry" validate "$plan"
+"$orch_py" -m orch.campaign_runner prepare "$campaign_root" "$preparation_json"
+"$orch_py" -m orch.campaign_runner inspect "$approval_json"
+"$orch_py" -m orch.campaign_runner status "$approval_json"
+"$orch_py" -m orch.campaign_runner resume "$approval_json" --approve-campaign "$reviewed_campaign_sha256"
+"$orch_py" -m orch.campaign_runner export "$approval_json" "$report_json"
+```
+
+Preparation and inspection are call-free. Run and resume require the same
+explicit genuine-execution approval and a still-valid scope. A functional
+failure keeps its evidence. An ambiguous consumed claim requires review.

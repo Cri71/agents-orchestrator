@@ -98,3 +98,16 @@ def test_protected_and_unmanaged_paths(scratch, tmp_path, monkeypatch):
     assert (path / "evidence.db").read_bytes() == b"retain"
     assert (external / "original").read_bytes() == b"durable"
     assert (scratch / "unmanaged" / "ordinary").exists()
+
+
+
+def test_cleanup_does_not_traverse_same_device_mount(scratch, monkeypatch):
+    with cache.temporary() as workspace:
+        nested = workspace / "mount"
+        nested.mkdir()
+        (nested / "sentinel").write_text("protected")
+        current = list(cache.mounts())
+        monkeypatch.setattr(cache, "mounts", lambda: [*current, (nested, "ext4")])
+    row, = cache.inspect(clean=True)["artifacts"]
+    assert row["state"] == "recoverable"
+    assert (nested / "sentinel").read_text() == "protected"

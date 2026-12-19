@@ -33,15 +33,16 @@ def root():
     return Path(configured).expanduser() if configured else base / "orch"
 
 
-def filesystem(path):
-    path = path.resolve()
-    matches = []
+def mounts():
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         mount, details = line.split(" - ", 1)
         name = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), mount.split()[4])
-        parent = Path(name)
-        if path.is_relative_to(parent):
-            matches.append((len(parent.parts), details.split()[0]))
+        yield Path(name), details.split()[0]
+
+
+def filesystem(path):
+    resolved = path.resolve()
+    matches = [(len(parent.parts), kind) for parent, kind in mounts() if resolved.is_relative_to(parent)]
     if not matches:
         raise ValueError("cache filesystem could not be identified")
     return max(matches)[1]
@@ -207,18 +208,18 @@ def is_temporary(workspace):
 
 
 def inventory(path):
-    """Count allocated bytes and identify content that must remain untouched."""
+    """Count allocated bytes without following symlinks or nested mounts."""
     total = 0
     protected = None
     seen = set()
-    device = path.lstat().st_dev
-    pending = [path]
-    while pending:
-        current = pending.pop()
-        info = current.lstat()
-        if info.st_dev != device or (current != path and os.path.ismount(current)):
+    mount_points = {mount for mount, _ in mounts() if mount.is_relative_to(path)}
+    root_info = path.lstat()
+
+    def visit(parent_fd, current, info):
+        nonlocal total, protected
+        if current in mount_points or info.st_dev != root_info.st_dev:
             protected = "nested mount"
-            continue
+            return
         key = (info.st_dev, info.st_ino)
         if key not in seen:
             total += info.st_blocks * 512
@@ -226,11 +227,21 @@ def inventory(path):
         name = current.name.lower()
         if (stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid()
                 or name in {"auth.json", ".git", ".codex", "credentials", "config.toml", "archive", "rollback"}
-                or name.startswith(("claim-", "observation-", "receipt-", "rollback", "diagnostic", "label-"))
+                or name.startswith(("claim-", "observation", "receipt", "rollback", "diagnostic", "label"))
                 or name.endswith((".db", ".sqlite", ".sqlite3", "-wal", "-shm"))):
             protected = protected or "protected or untrusted contents"
-        if stat.S_ISDIR(info.st_mode):
-            pending.extend(current.iterdir())
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        fd = os.open(current if parent_fd is None else current.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError("cache directory changed during inspection")
+            for child in os.listdir(fd):
+                visit(fd, current / child, os.stat(child, dir_fd=fd, follow_symlinks=False))
+        finally:
+            os.close(fd)
+
+    visit(None, path, root_info)
     return total, protected
 
 
