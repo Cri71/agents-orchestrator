@@ -123,6 +123,7 @@ else:
 @pytest.fixture
 def fake_operator(request, tmp_path, rules, candidate_policy, saved_login, monkeypatch):  # noqa: F811
     cfg, snapshot, binary = rules
+    monkeypatch.setenv("ORCH_CACHE_DIR", str(tmp_path / "scratch"))
     project = cache.checkout()
     cfg.registry_path.unlink()
     case = tmp_path / "operator"
