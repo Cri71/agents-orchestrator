@@ -1,11 +1,13 @@
 """Exercise campaign control and sealed closeout with an in-process fake adapter."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 import json
 from pathlib import Path
 import socket
 import subprocess
+import threading
 import time
 from types import SimpleNamespace
 
@@ -19,6 +21,38 @@ from orch.evidence_archive import Archive, sealed, verify
 from orch.execution_facts import KEY, ExecutionFacts
 from orch.store import Store
 from test_benchmark_campaign import profile, synthetic_registry
+
+
+def test_heartbeat_stays_out_of_child_json_capture(monkeypatch, capsys):
+    redirected = threading.Event()
+    announced = threading.Event()
+    stopped = threading.Event()
+
+    class Tick:
+        ticked = False
+
+        def wait(self, timeout):
+            if not self.ticked:
+                assert redirected.wait(5)
+                self.ticked = True
+                return stopped.is_set()
+            announced.set()
+            return stopped.wait(5)
+
+        def set(self):
+            stopped.set()
+
+    monkeypatch.setattr(runner, "threading", SimpleNamespace(Event=Tick, Thread=threading.Thread))
+    output, diagnostics = StringIO(), StringIO()
+    with runner.heartbeat("assignment-id"):
+        with redirect_stdout(output), redirect_stderr(diagnostics):
+            redirected.set()
+            assert announced.wait(5)
+            print('{"account_binding":"available"}')
+
+    assert json.loads(output.getvalue()) == {"account_binding": "available"}
+    assert diagnostics.getvalue() == ""
+    assert "Campaign heartbeat · assignment-i active" in capsys.readouterr().out
 
 
 def forbid(*args, **kwargs):

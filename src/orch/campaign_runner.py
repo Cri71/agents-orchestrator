@@ -485,11 +485,13 @@ def classify(package, row, evidence, ledger):
 
 @contextmanager
 def heartbeat(ident):
+    # Child CLI calls temporarily redirect process-wide standard output.
+    progress = sys.stdout
     stop = threading.Event()
 
     def announce():
         while not stop.wait(15):
-            print(f"Campaign heartbeat · {ident[:12]} active", flush=True)
+            print(f"Campaign heartbeat · {ident[:12]} active", file=progress, flush=True)
 
     worker = threading.Thread(target=announce, daemon=True)
     worker.start()
