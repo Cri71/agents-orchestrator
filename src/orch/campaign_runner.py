@@ -27,6 +27,14 @@ ERRORS = (*closeout.READ_ERRORS, RuntimeError, AttributeError)
 COMPLETE = {"passed": "passed", "failed": "functional_failure"}
 
 
+class ApprovalExpired(ValueError):
+    pass
+
+
+class BudgetExhausted(ValueError):
+    pass
+
+
 @contextmanager
 def private_umask():
     previous = os.umask(0o077)
@@ -161,7 +169,8 @@ def policy_scope(path, runtime, validity):
 
 def prepare(root, spec):
     """Publish an inert approval package with exact registered child cases."""
-    fields(spec, "plan assets families policies catalog not_before expires_at account_binding", "invalid preparation request")
+    fields(spec, "plan assets families policies catalog not_before expires_at account_binding"
+           + (" collection" if "collection" in spec else ""), "invalid preparation request")
     private_dir(root)
     validity = {key: spec[key] for key in ("not_before", "expires_at", "account_binding")}
     require(type(spec["not_before"]) is type(spec["expires_at"]) is int
@@ -182,6 +191,11 @@ def prepare(root, spec):
     quote = round(routine.QUOTE * 1000)
     families_path = Path(spec["families"])
     sources = load(families_path)
+    collection_scope = {}
+    if "collection" in spec:
+        from .benchmark_pipeline import bind_collection
+
+        collection_scope["collection"] = bind_collection(spec["collection"], plan["request"]["classification"])
     profiles = cli_profiles(plan)
     tasks = {task["family"]: task for task in plan["families"]}
     policies = spec["policies"]
@@ -241,7 +255,7 @@ def prepare(root, spec):
         document = sealed({"kind": KIND, "root": str(root), "campaign": plan["sha256"],
                            "suite": plan["request"]["suite"], "profiles": profiles, "runtime": runtime,
                            "validity": validity, "quote_mills": quote, "limits": caps,
-                           "recovery": RECOVERY, "children": children})
+                           "recovery": RECOVERY, "children": children, **collection_scope})
         publish(package / "approval.json", document)
     return package / "approval.json", document
 
@@ -255,7 +269,8 @@ class Package:
         private_dir(self.folder)
         self.doc = d = load(path)
         verify(d)
-        fields(d, "kind root campaign suite profiles runtime validity quote_mills limits recovery children sha256",
+        fields(d, "kind root campaign suite profiles runtime validity quote_mills limits recovery children sha256"
+               + (" collection" if "collection" in d else ""),
                "invalid campaign approval package")
         require(path.name == "approval.json" and d["kind"] == KIND and d["root"] == str(self.root)
                 and d["campaign"] == self.folder.name and d["recovery"] == RECOVERY,
@@ -318,7 +333,10 @@ class Package:
     def check(self):
         valid = self.doc["validity"]
         require(not any(os.path.lexists(path / "STOP") for path in (self.root, self.folder)), "campaign operator stop")
-        require(valid["not_before"] <= time.time() < valid["expires_at"], "campaign authority outside validity")
+        now = time.time()
+        if now >= valid["expires_at"]:
+            raise ApprovalExpired("campaign authority outside validity")
+        require(valid["not_before"] <= now, "campaign authority outside validity")
         require(load(self.path) == self.doc, "campaign approval changed")
 
     def active(self, approved):
@@ -559,9 +577,9 @@ def run(package, approved, *, resume=False):
                     batch_runner.read_case(guard, cell, scope, purpose)
                 new_charge = charged + Counter(child["limits"])
                 reviewer_reserved -= child["limits"]["reviewer_reserve_mills"]
-                require(all(new_charge[k] <= cap for k, cap in package.doc["limits"].items())
-                        and new_charge["admission_mills"] + reviewer_reserved <= package.doc["limits"]["admission_mills"],
-                        "campaign budget or Reviewer reserve exhausted")
+                if (any(new_charge[k] > cap for k, cap in package.doc["limits"].items())
+                        or new_charge["admission_mills"] + reviewer_reserved > package.doc["limits"]["admission_mills"]):
+                    raise BudgetExhausted("campaign budget or Reviewer reserve exhausted")
                 package.check()
                 package.record(ident, "claim", limits=child["limits"])
                 charged = new_charge
@@ -629,7 +647,22 @@ def main(argv=None):
             elif args.command in ("run", "resume"):
                 require(all(Path(os.environ[key]).is_absolute() for key in ("HOME", "CODEX_HOME")),
                         "explicit host HOME and CODEX_HOME required")
-                run(package, args.approve_campaign, resume=args.command == "resume")
+                collection_failed = False
+                try:
+                    run(package, args.approve_campaign, resume=args.command == "resume")
+                finally:
+                    if package.doc.get("collection") and args.approve_campaign == package.doc["sha256"]:
+                        from .benchmark_pipeline import collect
+
+                        try:
+                            collection_result = collect(package, args.approve_campaign)
+                            print(f"Campaign evidence · {collection_result['ingestion']}", flush=True)
+                        except ERRORS as exc:
+                            collection_failed = True
+                            print(f"Campaign evidence collection requires attention ({type(exc).__name__})",
+                                  file=sys.stderr, flush=True)
+                if collection_failed:
+                    return 3
             else:
                 try:
                     with batch_runner.batch_lock(package.root, "campaign"):

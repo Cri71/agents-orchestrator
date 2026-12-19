@@ -281,6 +281,7 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
                     raise ImportProblem("unsupported", "target must use a supported evidence schema")
                 validate_evidence_schema(conn)
                 scope = evidence_scope.store_scope(conn)
+                requested.require(not scope.accumulating, "accumulating benchmark Stores require a pipeline receipt")
                 if link_native:
                     reader.conn.execute("BEGIN")
                 try:
