@@ -12,11 +12,13 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import batch_runner, benchmark_campaign as compiler, benchmark_catalog, benchmark_closeout as closeout
-from . import benchmark_manifest as manifest, evidence_collection, provider_policy, registry, routine
+from . import benchmark_manifest as manifest, codex_rules, evidence_collection, provider_policy, registry, routine
 from .calibration import canonical, digest
 from .evidence_archive import MAX_BYTES, Archive, sealed, verify
+from .profiles import parse_spec
 from .requested_evidence import fields, is_hash, require
 
 KIND = "orch_campaign_approval_v1"
@@ -108,6 +110,11 @@ def runtime_check(plan, snapshot, catalog, runtime, validity):
         routine.validate_benchmark_profiles({role: profiles[p] for role, p in zip(compiler.ROLES, selection, strict=True)})
     quote = round(routine.QUOTE * 1000)
     caps = check_budget(plan, quote)
+    cfg = SimpleNamespace(codex_input_tokens=routine.INPUT_TOKENS, codex_output_tokens=routine.OUTPUT_TOKENS)
+    for spec in profiles.values():
+        profile, = parse_spec(spec)
+        require(codex_rules.quote(snapshot, cfg, profile).usd == routine.QUOTE,
+                "profile does not match the exact native admission quote")
     # Once a dated schedule becomes applicable the compiler fails closed,
     # so the last valid UTC date also guards any pricing change in the window.
     end_date = date_at(validity["expires_at"] - 1)

@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import socket
 import subprocess
 import time
@@ -363,3 +364,27 @@ def test_child_cannot_spend_role_capacity_on_extra_verification(fake, monkeypatc
     row = runner.load(package.folder / "report.json")["assignments"][0]
     assert len(row["admissions"]) == 2
     assert row["state"] == "unknown_execution_state"
+
+
+@pytest.mark.parametrize(("input_rate", "dated", "reason"), [
+    ("0.241", False, "exact native admission quote"),
+    ("0.25", True, "unknown qualification or admission"),
+])
+def test_runtime_rejects_rounded_or_unknown_quotes(fake, monkeypatch, input_rate, dated, reason):
+    data = fake.snapshot.as_dict()
+    rates = data["models"][1]["pricing"]
+    if dated:
+        rates.append({**rates[0], "effective_from": fake.spec["as_of"]})
+    else:
+        rates[0].update(input=input_rate, cache_write=input_rate)
+    snapshot = registry.parse(data)
+    monkeypatch.setattr(routine, "REGISTRY", snapshot.content_hash)
+    revised = benchmark_campaign.compile_plan({**fake.spec, "registry_sha256": snapshot.content_hash},
+                                              snapshot, fake.catalog)
+    registry_path = Path(fake.prep["assets"]) / "registry.json"
+    runner.publish(registry_path, snapshot.as_dict(), replace=True)
+    request = fake.root.parent / "changed-plan.json"
+    runner.publish(request, revised)
+    with pytest.raises(ValueError, match=reason):
+        runner.prepare(fake.root, {**fake.prep, "plan": str(request)})
+    assert not (fake.root / revised["sha256"]).exists()
