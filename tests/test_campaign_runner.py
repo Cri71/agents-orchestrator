@@ -117,6 +117,101 @@ def packaged(fake):
     return runner.Package(path), authority["sha256"]
 
 
+def suite_revision(suite, name, version, parent):
+    task, = suite["families"]
+    return sealed({**{key: value for key, value in suite.items() if key != "sha256"},
+                   "name": name, "version": version,
+                   "families": [{**task, "parent": parent}]})
+
+
+@pytest.fixture
+def catalog_lineage(fake):
+    directory = Path(fake.prep["catalog"])
+    root = fake.catalog.versions["fixture", "1.0.0"]
+    parent = suite_revision(root, "fixture", "2.0.0", digest(root["families"][0]))
+    child = suite_revision(root, "fixture", "10.0.0", digest(parent["families"][0]))
+    leaf = suite_revision(root, "z-extension", "1.0.0", digest(child["families"][0]))
+    for suite in (parent, child, leaf):
+        runner.publish(directory / f"{suite['name']}-{suite['version']}.suite.json", suite)
+    fake.catalog = benchmark_catalog.load(directory)
+    spec = {**fake.spec, "suite": {key: child[key] for key in ("name", "version", "sha256")}}
+    fake.plan = benchmark_campaign.compile_plan(spec, fake.snapshot, fake.catalog)
+    runner.publish(Path(fake.prep["plan"]), fake.plan, replace=True)
+    return parent, child, leaf
+
+
+def test_prepare_copies_complete_catalog_with_multi_level_ancestry(fake, catalog_lineage):
+    first, _ = packaged(fake)
+    other_root = fake.root.parent / "other-campaigns"
+    other_root.mkdir(mode=0o700)
+    other_approval, _ = runner.prepare(other_root, fake.prep)
+    second = runner.Package(other_approval)
+
+    assert first.plan == second.plan == fake.plan
+    assert first.doc["children"]
+    assert [(row["assignment"], row["batch"]) for row in first.doc["children"]] == [
+        (row["assignment"], row["batch"]) for row in second.doc["children"]]
+    calibration = benchmark_catalog.load().versions["calibration", "1.0.0"]
+    for package in (first, second):
+        assert package.catalog.versions == fake.catalog.versions
+        assert package.catalog.digests == fake.catalog.digests
+        assert package.catalog.versions["calibration", "1.0.0"] == calibration
+    first_catalog = first.folder / "catalog"
+    second_catalog = second.folder / "catalog"
+    assert {p.name: p.read_bytes() for p in first_catalog.glob("*.suite.json")} == {
+        p.name: p.read_bytes() for p in second_catalog.glob("*.suite.json")}
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("missing", "unknown or unrelated family parent"),
+    ("unrelated", "unknown or unrelated family parent"),
+    ("conflict", "suite version is immutable"),
+])
+def test_prepare_rejects_invalid_catalog_ancestry_and_identity(fake, catalog_lineage, defect, message):
+    parent, child, _ = catalog_lineage
+    source = Path(fake.prep["catalog"])
+    if defect == "missing":
+        (source / "fixture-2.0.0.suite.json").unlink()
+    else:
+        unrelated = benchmark_catalog.load().versions["calibration", "1.0.0"]["families"][0]
+        if defect == "unrelated":
+            runner.publish(source / "fixture-10.0.0.suite.json",
+                           suite_revision(child, "fixture", "10.0.0", digest(unrelated)), replace=True)
+        else:
+            runner.publish(source / "duplicate.suite.json",
+                           suite_revision(parent, "fixture", "2.0.0", digest(unrelated)))
+    with pytest.raises(ValueError, match=message):
+        runner.prepare(fake.root, fake.prep)
+    assert not (fake.root / fake.plan["sha256"]).exists()
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("omitted", "campaign catalog copy differs"),
+    ("tampered", "digest"),
+])
+def test_invalid_destination_catalog_never_grants_authority(fake, catalog_lineage, monkeypatch, defect, message):
+    publish = runner.publish
+
+    def corrupt_copy(path, doc, **kwargs):
+        if path.name == "z-extension-1.0.0.suite.json":
+            if defect == "omitted":
+                return None
+            doc = {**doc, "window": "holdout"}
+        return publish(path, doc, **kwargs)
+
+    monkeypatch.setattr(runner, "publish", corrupt_copy)
+    monkeypatch.setattr(batch_runner, "prepare_cases", forbid)
+    with pytest.raises(ValueError, match=message):
+        runner.prepare(fake.root, fake.prep)
+    folder = fake.root / fake.plan["sha256"]
+    approval = folder / "approval.json"
+    assert not approval.exists()
+    assert not list(folder.rglob("authority.json"))
+    assert not list((fake.root / "claims").iterdir())
+    with pytest.raises(FileNotFoundError):
+        runner.Package(approval)
+
+
 def fake_stage(monkeypatch, *, interruption=None, fail_first=False):
     seen = []
 

@@ -212,9 +212,13 @@ def prepare(root, spec):
         publish(package / "plan.json", plan)
         publish(package / "registry.json", snapshot.as_dict())
         if catalog_dir is not None:
-            (package / "catalog").mkdir(mode=0o700)
-            for suite in catalog.versions.values():
-                benchmark_catalog.publish(package / "catalog", suite)
+            destination = package / "catalog"
+            destination.mkdir(mode=0o700)
+            # Validate the copied catalog as a set so every ancestor is available.
+            for (name, version), suite in catalog.versions.items():
+                publish(destination / f"{name}-{version}.suite.json", suite)
+            require(benchmark_catalog.load(destination).versions == catalog.versions,
+                    "campaign catalog copy differs from validated source")
         children = []
         for row, spec_child, policy, reviewed in bindings:
             folder = package / row["id"]
