@@ -315,7 +315,13 @@ def collect(package, approved):
     settings = package.doc.get("collection")
     require(settings is not None, "campaign approval does not include collection")
     with runner.batch_runner.batch_lock(package.root, "campaign"), runner.private_umask():
-        report = persisted_report(package)
+        try:
+            report = persisted_report(package)
+        except FileNotFoundError:
+            # SIGKILL can leave durable child ledgers without an exit report.
+            # Reconcile them while holding the same campaign lock.
+            report = runner.report(package)
+            runner.publish(package.folder / "report.json", report)
         folder = package.folder / "notifications"
         folder.mkdir(mode=0o700, exist_ok=True)
         runner.private_dir(folder)
@@ -332,6 +338,11 @@ def collect(package, approved):
         try:
             require(runner.load(package.path) == package.doc, "campaign approval changed")
             data = source(package.folder, package.inventory(), target["split"], package)
+            report_refs = {(row["assignment"], row["claim"], row["result"]) for row in report["assignments"]}
+            source_refs = {(row["assignment"], row["claim"], row["result"]) for row in data.samples}
+            if report_refs != source_refs:
+                report = runner.report(package)
+                runner.publish(package.folder / "report.json", report, replace=True)
             if report["stop"] in ("ApprovalExpired", "BudgetExhausted"):
                 kind = {"ApprovalExpired": "approval_expired", "BudgetExhausted": "budget_exhausted"}[report["stop"]]
                 event(kind, digest([report["approval"], kind, data.samples]))
@@ -352,14 +363,16 @@ def collect(package, approved):
                 event("ingestion_conflict", failure["sha256"])
             raise
         receipt = result["receipt"]
+        summary = {"kind": "orch_campaign_collection_v1", "campaign": report["campaign"],
+                   "report": report["sha256"], "receipt": receipt["sha256"],
+                   "ingestion": receipt["plan"]["sha256"], "counts": receipt["counts"]}
+        runner.publish(package.folder / "collection.json",
+                       sealed({**summary, "status": "profiles_pending"}), replace=True)
         event("ingestion_completed", digest([receipt["plan"]["entries"], receipt["plan"]["assignments"]]))
         profiles = package.folder / "profiles"
         profiles.mkdir(mode=0o700, exist_ok=True)
         revisions = performance_profiles.rebuild(path, target["split"], profiles, receipt["recorded_at"])
-        summary = sealed({"kind": "orch_campaign_collection_v1", "campaign": report["campaign"],
-                          "report": report["sha256"], "status": "committed", "receipt": receipt["sha256"],
-                          "ingestion": receipt["plan"]["sha256"], "counts": receipt["counts"],
-                          "profiles": [revision["sha256"] for revision in revisions]})
+        summary = sealed({**summary, "status": "committed", "profiles": [revision["sha256"] for revision in revisions]})
         runner.publish(package.folder / "collection.json", summary, replace=True)
         if revisions:
             event("profiles_updated", digest([(row["profile_id"], row["evidence"]) for row in revisions]))

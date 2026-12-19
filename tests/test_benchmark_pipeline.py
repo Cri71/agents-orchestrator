@@ -38,6 +38,7 @@ def apply(path, data, target):
 
 
 def test_campaign_cli_ingests_once_and_publishes_profiles(fake, monkeypatch):
+    monkeypatch.setattr(runner.routine, "PROVENANCE", "synthetic")
     destination, target = store(fake)
     endpoint = "https://ntfy.example.invalid/synthetic-topic"
     fake.prep["collection"] = {"database": str(destination), "ntfy_url_sha256": digest(endpoint)}
@@ -62,6 +63,7 @@ def test_campaign_cli_ingests_once_and_publishes_profiles(fake, monkeypatch):
     profile_dir = package.folder / "profiles"
     workers = [p for p in profiles.read(profile_dir, "training") if p["identity"]["role"] == "worker"]
     assert len(workers) == 2
+    assert {row["identity"]["provenance"] for row in workers} == {"synthetic"}
     assert {row["metrics"]["functional"]["pass"] for row in workers} == {0, 1}
     assert all(row["metrics"]["worker_latency"]["median"] == 10 for row in workers)
     assert all(row["metrics"]["role_resources"]["input_tokens"]["subtotal"] is None for row in workers)
@@ -255,6 +257,7 @@ def test_interruption_after_commit_recovers_profiles_without_duplicate_notificat
         with pytest.raises(KeyboardInterrupt):
             pipeline.collect(package, approved)
     assert open_counts(destination) == (0, 0, 0, 1)
+    assert runner.load(package.folder / "collection.json")["status"] == "profiles_pending"
     assert len(sends) == 2
     assert profiles.rebuild is original
     result = pipeline.collect(package, approved)
@@ -314,3 +317,45 @@ def test_accumulation_keeps_incompatible_suite_versions_separate(fake, monkeypat
                if p["identity"]["role"] == "worker"]
     assert {p["identity"]["suite"]["version"] for p in workers} == {"1.0.0", "2.0.0"}
     assert all(p["metrics"]["assignments"] == 1 for p in workers)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_collect_recovers_exit_report_from_native_evidence(fake, monkeypatch, stale):
+    destination, _ = store(fake)
+    fake.prep["collection"] = {"database": str(destination), "ntfy_url_sha256": None}
+    package, approved = packaged(fake)
+    seen = fake_stage(monkeypatch)
+    earlier = runner.report(package)
+    runner.run(package, approved)
+    report_path = package.folder / "report.json"
+    if stale:
+        runner.publish(report_path, earlier, replace=True)
+    else:
+        report_path.unlink()
+    assert pipeline.collect(package, approved)["status"] == "committed"
+    assert open_counts(destination) == (2, 2, 2, 1) and len(seen) == 2
+    assert pipeline.persisted_report(package)["progress"] == {"passed": 2}
+
+
+@pytest.mark.parametrize(("error", "event"), [(runner.ApprovalExpired, "approval_expired"),
+                                               (runner.BudgetExhausted, "budget_exhausted")])
+def test_notifications_follow_persisted_campaign_stop(fake, monkeypatch, error, event):
+    destination, _ = store(fake)
+    endpoint = "https://ntfy.example.invalid/stopped"
+    fake.prep["collection"] = {"database": str(destination), "ntfy_url_sha256": digest(endpoint)}
+    package, approved = packaged(fake)
+    monkeypatch.setenv("ORCH_CAMPAIGN_NTFY_URL", endpoint)
+    seen = fake_stage(monkeypatch)
+    sent = []
+    monkeypatch.setattr(notifications, "send", lambda url, message: sent.append(message))
+
+    def stop(*_args):
+        raise error("synthetic campaign stop")
+
+    monkeypatch.setattr(package, "active", stop)
+    with pytest.raises(error):
+        runner.run(package, approved)
+    pipeline.collect(package, approved)
+    pipeline.collect(package, approved)
+    assert not seen and sent.count(notifications.EVENTS[event]) == 1
+    assert any(row["kind"] == event for row in notifications.status(package.folder / "notifications"))

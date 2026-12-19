@@ -12,7 +12,8 @@ from .requested_evidence import is_hash, require
 from .store import connect_existing
 
 VERSION = "orch_performance_profile_v1"
-INCOMPLETE = {"unstarted", "pending", "blocked", "claimed", "consumed", "running", "interrupted", "unknown_execution_state"}
+INCOMPLETE = {"unstarted", "pending", "blocked", "claimed", "consumed", "running", "interrupted",
+              "unknown_execution_state", "abstained", "cancelled", "partial"}
 
 
 def verified_samples(conn, target, reference_time):
