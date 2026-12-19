@@ -6,6 +6,7 @@ import json
 import os
 from contextlib import closing
 from functools import lru_cache
+from secrets import token_hex
 
 from . import requested_evidence as requested
 from .benchmark_catalog import DATA, SPLITS
@@ -15,6 +16,10 @@ from .evidence_schema import SCOPED_EVIDENCE_VERSION
 
 KIND = "orch_evidence_scope_v1"
 TABLE = "orch_evidence_scope"
+ACCUMULATION = "orch_benchmark_accumulation_v1"
+ENTRIES = "orch_benchmark_entries"
+ASSIGNMENTS = "orch_benchmark_assignments"
+INGESTIONS = "orch_benchmark_ingestions"
 BINDING = ("batch", "cell", "family", "window")
 RECEIPT = ("observation", "observation_sha256", "origin_sha256", "label_sha256", "execution_uid",
            "provenance", "batch", "cell", "family", "suite_sha256", "window")
@@ -100,14 +105,36 @@ def from_closeout(report, split, catalog):
                    "entries": sorted(entries, key=lambda x: x["observation"])})
 
 
+def accumulation(split):
+    requested.require(split in SPLITS, "an accumulating Store requires a benchmark split")
+    return sealed({"kind": ACCUMULATION, "purpose": split, "store_id": token_hex(32)})
+
+
+def validate_entry(entry, purpose):
+    requested.fields(entry, " ".join(RECEIPT), "invalid evidence receipt")
+    requested.require(entry["window"] == purpose
+                      and entry["provenance"] in ("observational", "synthetic")
+                      and all(requested.is_hash(entry[key]) for key in RECEIPT
+                              if key not in ("window", "provenance", "label_sha256"))
+                      and (entry["label_sha256"] is None or requested.is_hash(entry["label_sha256"])),
+                      "invalid evidence receipt")
+
+
 class Scope:
-    def __init__(self, doc=None):
+    def __init__(self, doc=None, conn=None):
         self.doc = doc
         self.purpose = "production" if doc is None else doc["purpose"]
         self.entries = {}
+        self.conn = conn
+        self.accumulating = doc is not None and doc["kind"] == ACCUMULATION
         if doc is None:
             return
         verify(doc)
+        if self.accumulating:
+            requested.fields(doc, "kind purpose store_id sha256", "invalid accumulating Store scope")
+            requested.require(self.purpose in SPLITS and requested.is_hash(doc["store_id"]),
+                              "invalid accumulating Store identity")
+            return
         requested.require(doc["kind"] == KIND, "invalid Store scope")
         if self.purpose == "case":
             requested.fields(doc, "kind purpose origin_sha256 benchmark sha256", "invalid case Store scope")
@@ -118,14 +145,27 @@ class Scope:
             requested.require(self.purpose in SPLITS and requested.is_hash(doc["closeout_sha256"]),
                               "invalid benchmark Store purpose")
             for entry in doc["entries"]:
-                requested.fields(entry, " ".join(RECEIPT), "invalid evidence receipt")
-                requested.require(entry["window"] == self.purpose
-                                  and entry["provenance"] in ("observational", "synthetic")
-                                  and all(requested.is_hash(entry[key]) for key in RECEIPT
-                                          if key not in ("window", "provenance", "label_sha256"))
-                                  and (entry["label_sha256"] is None or requested.is_hash(entry["label_sha256"]))
-                                  and entry["observation"] not in self.entries, "invalid or duplicate evidence receipt")
+                validate_entry(entry, self.purpose)
+                requested.require(entry["observation"] not in self.entries, "duplicate evidence receipt")
                 self.entries[entry["observation"]] = entry
+
+    def entry_record(self, identity):
+        row = self.conn.execute(f"SELECT payload FROM {ENTRIES} WHERE observation=?", (identity,)).fetchone()
+        if row is None:
+            return None
+        document = json.loads(row[0])
+        verify(document)
+        requested.fields(document, "entry ingestion sha256", "invalid accumulated evidence receipt")
+        requested.require(document["entry"]["observation"] == identity and requested.is_hash(document["ingestion"]),
+                          "stored receipt identity mismatch")
+        validate_entry(document["entry"], self.purpose)
+        return document
+
+    def entry(self, identity):
+        if not self.accumulating:
+            return self.entries.get(identity)
+        record = self.entry_record(identity)
+        return record["entry"] if record else None
 
     def check(self, doc, origin, label=None, *, label_origin=None):
         binding = doc.get("benchmark")
@@ -137,7 +177,7 @@ class Scope:
             requested.require(binding == self.doc["benchmark"] and origin == self.doc["origin_sha256"],
                               "evidence does not match case scope")
         else:
-            entry = self.entries.get(doc["id"])
+            entry = self.entry(doc["id"])
             legacy = legacy_benchmark(doc["source"], uid=doc["uid"], observation=doc["id"])
             requested.require(entry and doc["sha256"] == entry["observation_sha256"]
                               and doc["uid"] == entry["execution_uid"] and doc["provenance"] == entry["provenance"]
@@ -162,18 +202,24 @@ def store_scope(conn):
     if table is None:
         return Scope()
     row, = conn.execute(f"SELECT payload FROM {TABLE} WHERE id=1")
-    return Scope(json.loads(row[0]))
+    return Scope(json.loads(row[0]), conn)
 
 
 def install(conn, doc):
     """Bind a fresh Store. Existing evidence cannot acquire a new purpose."""
-    Scope(doc)
+    scope = Scope(doc)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         requested.require(not conn.execute("SELECT 1 FROM evidence_observations LIMIT 1").fetchone(),
                           "Store already contains evidence")
         conn.execute(f"CREATE TABLE {TABLE} (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
         conn.execute(f"INSERT INTO {TABLE} VALUES (1, ?)", (canonical(doc).decode(),))
+        if scope.accumulating:
+            conn.execute(f"CREATE TABLE {ENTRIES} (observation TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            conn.execute(f"""CREATE TABLE {ASSIGNMENTS} (
+                         id TEXT PRIMARY KEY, batch TEXT NOT NULL, cell TEXT NOT NULL, payload TEXT NOT NULL,
+                         UNIQUE(batch, cell))""")
+            conn.execute(f"CREATE TABLE {INGESTIONS} (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         conn.execute(f"PRAGMA user_version={SCOPED_EVIDENCE_VERSION}")
 
 

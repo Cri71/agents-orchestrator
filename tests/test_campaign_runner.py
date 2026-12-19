@@ -212,7 +212,7 @@ def test_invalid_destination_catalog_never_grants_authority(fake, catalog_lineag
         runner.Package(approval)
 
 
-def fake_stage(monkeypatch, *, interruption=None, fail_first=False):
+def fake_stage(monkeypatch, *, interruption=None, fail_first=False, invalid_first=False):
     seen = []
 
     def stage(guard, case, request, policy, *, confirm):
@@ -280,6 +280,17 @@ def fake_stage(monkeypatch, *, interruption=None, fail_first=False):
                         "final": final["sha256"]}
             failed = fail_first and len(seen) == 1
             artifact = digest("synthetic artifact")
+            if invalid_first and len(seen) == 1:
+                evidence_scope.initialize(root / "evidence.db", evidence_scope.case_scope(ar))
+                assert evidence_ingestion.ingest(ar, oid, root / "evidence.db")["status"] == "imported"
+                stop = routine.save(root / "stop.json", sealed({"synthetic": "invalid"}))
+                with Archive(guard.archive) as assignment_archive:
+                    manifest.finish(assignment_archive, batch, cell_id, "invalid", cell["expected"], artifact,
+                                    measurement={"stage": "reconciliation", "functional": None, "failure": "evidence_integrity",
+                                                 "usage": usage, "verifications": verification,
+                                                 "evidence": {"packet": None, "receipts": receipts,
+                                                              "stop": stop, "approval": None}})
+                return 1
             label = collection.prepare_label(observation, "functional_failure" if failed else "functional_pass",
                                              artifact, cell["evaluator"], digest("fake proof"), 3, 3, approval=approval)
             ar.publish(f"label-{oid}.json", label)
