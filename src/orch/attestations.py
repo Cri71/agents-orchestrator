@@ -440,7 +440,7 @@ async def verify_shared(cfg, snapshot, profile, estimate, *, confirm, authentica
     projection = _projection(snapshot, profile)
     started = time.time()
     _check_date(projection, started)
-    codex_rules.project_check(cfg.cwd)
+    codex_rules.project_check(cfg.cwd, hardened=hardened)
     capability = codex.inspect(cfg)
     if diagnostics is not None:
         diagnostics["cli_version"] = capability.version

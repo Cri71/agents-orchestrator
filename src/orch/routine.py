@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from zipfile import ZipFile
 
+from . import cache
 from . import benchmark_manifest, cli, codex_hardened, evidence_collection, gitutil, provider_policy, public_validation, registry
 from .calibration import canonical, digest as document_digest
 from .codex_rules import Backend, accounted_usage
@@ -396,7 +397,7 @@ class Routine:
         self.admissions = []
         self.batch_account = None
         self.delivery = None
-        require(self.project == self.project.resolve(strict=True) and self.project.is_relative_to("/tmp")
+        require(self.project == self.project.resolve(strict=True) and (self.project.is_relative_to("/tmp") or cache.is_checkout(self.project))
                 and not self.case.is_relative_to(self.project) and not self.project.is_relative_to(self.case)
                 and self.project.stat().st_mode & 0o077 == 0, "unsafe workspace")
         require(allowed(self.name) and type(self.baseline) is bool
@@ -529,6 +530,12 @@ class Routine:
                 and request["requested"] == dict(model=row["model"], effort=row["effort"])
                 and request["api_equivalent_usd"] is not None and request["api_equivalent_usd"] <= QUOTE
                 and facts["process"]["termination"] == "exit", "incomplete execution evidence")
+        if getattr(self.batch_guard, "alias_qualification", None):
+            identity = facts["identity"]
+            require(not any(identity.get(f"{field}_conflict") for field in ("model", "version", "effort"))
+                    and identity.get("model") in (None, row["model"])
+                    and identity.get("effort") in (None, row["effort"]),
+                    "runtime-reported alias identity or effort disagrees with approval")
         reservation(store, row, role)
         if role == "planner":
             return

@@ -9,9 +9,9 @@ import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from . import cache
 from . import codex_capability as codex
 from .live_routing import (
     SANDBOX_TEMP_ROOTS,
@@ -84,7 +84,7 @@ def _subscription_source(cfg) -> tuple[Path, tuple, tuple]:
         if not home.is_absolute():
             raise ValueError
         path = home / "auth.json"
-        _safe_state_path(path, (cfg.cwd.resolve(strict=True), *SANDBOX_TEMP_ROOTS))
+        _safe_state_path(path, (cfg.cwd.resolve(strict=True), cache.root(), *SANDBOX_TEMP_ROOTS))
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
@@ -137,7 +137,7 @@ def resolve(cfg, capability: codex.Capability, mode: str, *, parent=None) -> Acc
         raise RoutingUnavailable("codex_explicit_authentication_required")
     source, stamp, launcher = _subscription_source(cfg)
     account = Account(mode, "", source=source, stamp=stamp, launcher=launcher)
-    with TemporaryDirectory(prefix="orch-codex-account-", dir="/tmp") as directory:
+    with cache.temporary() as directory:
         root = Path(directory)
         argv = [str(capability.path), "app-server", "--listen", "stdio://", *LOGIN]
         try:

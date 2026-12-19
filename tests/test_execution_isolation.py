@@ -619,13 +619,10 @@ Path('/tmp/development-canary').write_text('private')
     assert private.read_bytes() == b"protected"
 
 
-def test_isolation_cleans_private_directory_on_partial_initialisation(monkeypatch, tmp_path):
-    from tempfile import TemporaryDirectory
+def test_isolation_retains_failed_initialisation_diagnostics(monkeypatch, tmp_path):
+    from orch import cache
 
-    from orch import isolation
-
-    monkeypatch.setattr(isolation, "TemporaryDirectory",
-                        lambda **kwargs: TemporaryDirectory(dir=tmp_path, prefix=kwargs["prefix"]))
+    monkeypatch.setenv("ORCH_CACHE_DIR", str(tmp_path / "cache"))
     roots = []
 
     def fail_probe(instance):
@@ -636,7 +633,8 @@ def test_isolation_cleans_private_directory_on_partial_initialisation(monkeypatc
     monkeypatch.setattr(OfflineIsolation, "_probe", fail_probe)
     with pytest.raises(IsolationUnavailable, match="isolation_probe_failed"), OfflineIsolation.create(b""):
         pytest.fail("partially initialised launcher was yielded")
-    assert roots and not roots[0].exists()
+    assert roots and roots[0].is_dir()
+    assert cache.inspect()["artifacts"][0]["state"] == "retained"
 
 
 @pytest.mark.parametrize("stop", ["exit", "signal", "timeout", "stall", "cancel"])

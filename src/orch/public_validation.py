@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
+from . import cache
 from . import isolation, provider_policy, registry, validation_snapshot
 from .live_routing import SANDBOX_TEMP_ROOTS, RoutingUnavailable, _executable_identity
 
@@ -204,7 +205,8 @@ class Runtime:
         if any(workspace.is_relative_to(path) or path.is_relative_to(workspace) for path in (RUNTIME, SCRATCH)):
             raise RoutingUnavailable("public_validation_mount_overlaps_workspace")
         self.selection.check_tests(workspace)
-        with TemporaryDirectory(prefix="orch-public-runtime-", dir="/tmp") as directory, self.bundle() as archive:
+        with (cache.temporary() as scratch, TemporaryDirectory(dir=scratch) as directory,
+              self.bundle() as archive):
             mount = Path(directory)
             try:
                 archive.extractall(mount)
@@ -682,7 +684,7 @@ def preflight(cfg, selection):
     parent = codex_hardened.ClosedParent.inspect(capability.path, contract=capability.contract)
     if parent.executable_identity[1] != capability.binary_sha256:
         raise RoutingUnavailable("codex_hardened_executable_changed")
-    codex_rules.project_check(cfg.cwd)
+    codex_rules.project_check(cfg.cwd, hardened=True)
     script = (
         "import asyncio, os, sqlite3, subprocess, tempfile, shutil; "
         "from pathlib import Path; import pytest, pytest_asyncio, jsonschema, rich, textual; "
@@ -699,7 +701,7 @@ def preflight(cfg, selection):
     )
     measurements = {}
     for role in ("worker", "reviewer"):
-        with TemporaryDirectory(prefix="orch-public-preflight-", dir="/tmp") as tmp:
+        with cache.temporary() as tmp:
             root, project = Path(tmp) / "runtime", Path(tmp) / "project"
             root.mkdir(mode=0o700)
             project.mkdir(mode=0o700)

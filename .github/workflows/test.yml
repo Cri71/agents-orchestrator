@@ -15,5 +15,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Provision disk-backed temporary directories
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/orch-tmp" "$RUNNER_TEMP/orch-cache"
+          echo "TMPDIR=$RUNNER_TEMP/orch-tmp" >> "$GITHUB_ENV"
+          echo "ORCH_CACHE_DIR=$RUNNER_TEMP/orch-cache" >> "$GITHUB_ENV"
       - run: pip install -e '.[dev]'
       - run: python -m pytest -vv --durations=20 -o faulthandler_timeout=30

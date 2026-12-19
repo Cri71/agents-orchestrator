@@ -144,13 +144,28 @@ def source(root, inventory, split, package=None):
 
         role_profiles = ({role: profiles[key] for role, key in assignment["profiles"].items()} if assignment else
                          {role: profile_id(row["config"][role]) for role in benchmark_campaign.ROLES if row["config"].get(role)})
+        if package and package.alias_qualification:
+            alias = package.alias_qualification
+            runtime = {**package.doc["runtime"], "identity_mode": "scoped_alias",
+                       "alias_cohort": alias["sha256"], "immutable_model_revision": None,
+                       "identity_limitation": alias["limitations"]}
+            attempts = objects[ident][1]["record"]["attempts"] if entry else []
+            identity_evidence = [{
+                "role": item["role"], "requested": item["requested"],
+                "locally_confirmed": item["confirmed"], "runtime_reported": item["stream_reported"],
+                "provider_confirmed": item["provider_confirmed"], "level": item["identity_level"],
+            } for item in attempts]
+        else:
+            runtime = package.doc["runtime"] if package else {
+                k: config.get(k) for k in ("implementation", "record", "registry", "runtime")}
+            identity_evidence = None
         samples.append({
             "assignment": assignment["id"] if assignment else digest([row["batch"], row["cell"]]),
             "replicate": assignment["replicate_id"] if assignment else None,
             "batch": row["batch"], "cell": row["cell"], "family": row["family"],
             "family_revision": digest(task), "category": task["category"], "difficulty": task["difficulty"],
             "suite": {k: suite[k] for k in ("name", "version", "sha256")}, "profiles": role_profiles,
-            "runtime": package.doc["runtime"] if package else {k: config.get(k) for k in ("implementation", "record", "registry", "runtime")},
+            "runtime": runtime, **({"identity_evidence": identity_evidence} if identity_evidence is not None else {}),
             "configuration": digest(package.plan["configuration"] if package else
                                     {k: v for k, v in row["config"].items() if k not in ("worker", "arm", "name")}),
             "state": state, "claim": row["claim_sha256"], "result": row["result_sha256"],
