@@ -55,11 +55,15 @@ def resolve(snapshot, spec):
     return profile, model, {**spec, "version": model["version"]}
 
 
-def _price(model, on):
+def _applicable_prices(model, as_of):
     expected = f"{model['provider']}-api"
-    schedules = [row for row in model["pricing"] or ()
+    return tuple(row for row in model["pricing"] or ()
                  if row["platform"] == expected and row["currency"] == "USD"
-                 and (row["effective_from"] is None or row["effective_from"] <= on.isoformat())]
+                 and (row["effective_from"] is None or row["effective_from"] <= as_of))
+
+
+def _price(model, on):
+    schedules = _applicable_prices(model, on.isoformat())
     if not schedules or len({row["scope"] for row in schedules}) != 1:
         return None
     latest = max(row["effective_from"] or "" for row in schedules)
@@ -179,13 +183,22 @@ def _launch_estimate(snapshot, q, counts, role):
     admission = None
     admission_basis = None
     profile = q["profile"]
-    if complete and profile["backend"] == "codex":
+    if profile["backend"] == "codex":
         configured = AgentProfile(profile["backend"], profile["model_id"], profile["effort"])
+        model = snapshot.find(f"{profile['provider']}/{profile['model_id']}", profile["version"])
+        applicable = _applicable_prices(model, q["as_of"])
         rates = codex_rules.rates(snapshot, configured)
-        # Use the Rules rate tiers and its maximum inclusive input rate.
-        # Round exact fractions upward so precision cannot reduce the ceiling.
-        if rates and all(row[key] is not None or (key.startswith("cache_") and counts[key] == 0)
-                         for row in rates for key in TOKENS):
+        # The runtime quote only handles undated rates. A dated row in scope
+        # can supersede one or more of those rows, even when API pricing is ambiguous.
+        if any(row["effective_from"] is not None for row in applicable):
+            reasons.append("registry_admission_applicable_dated_rates")
+        elif not rates or rates != applicable:
+            reasons.append("registry_admission_schedule_unknown_or_ambiguous")
+        elif complete and any(row[key] is None and (not key.startswith("cache_") or counts[key] != 0)
+                              for row in rates for key in TOKENS):
+            reasons.append("registry_admission_rates_incomplete")
+        elif complete:
+            # Round the maximum Rules quote upward without losing precision.
             quotes = []
             for row in rates:
                 input_rate = max(Fraction(row[key]) for key in ("input", "cache_read", "cache_write")

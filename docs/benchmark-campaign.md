@@ -104,7 +104,11 @@ the operator's assumption of zero tokens in that bucket. The Registry
 supplies dated, unambiguous USD list schedules for API-equivalent
 estimates. Tiered or ambiguous prices can remain unpriced. Existing Codex
 quote rules supply projected admission mills when applicable, rounded up
-per launch. Other adapters lack an admission quote, even when a list
+per launch. A dated USD schedule that is effective on the campaign date
+makes the Codex admission estimate unknown because the runtime quote
+rules support only undated prices. A dated row in the future leaves the
+current undated quote usable. API-equivalent estimates use the applicable
+schedule independently. Other adapters lack an admission quote, even when a list
 price is available. Admission quotes and API-equivalent costs are
 planning estimates. They do not cap provider billing.
 

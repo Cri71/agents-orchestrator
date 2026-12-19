@@ -228,3 +228,85 @@ def test_registry_admission_rounds_up_with_exact_rates(inputs):
                           for role in campaign.LAUNCH_ROLES},
     }, snapshot, catalog)
     assert plan["budget"]["protected_reviewer_reserve_mills"] == 60
+
+
+@pytest.mark.parametrize(("updated_input", "api_total"), [("4", "4.100"), ("0.5", "1.300")])
+def test_effective_dated_rates_block_stale_admission(inputs, updated_input, api_total):
+    snapshot, catalog, spec = inputs
+    facts = snapshot.as_dict()
+    prices = facts["models"][0]["pricing"]
+    prices.append({**prices[0], "effective_from": "2026-12-20", "input": updated_input})
+    snapshot = registry.parse(facts)
+    request = {**spec, "registry_sha256": snapshot.content_hash, "candidates": spec["candidates"][:1]}
+    before = campaign.compile_plan(request, snapshot, catalog)
+    assert before["budget"]["registry_admission_ceiling_mills"] == 1700
+    assert before["budget"]["protected_reviewer_reserve_mills"] == 300
+    assert before["budget"]["api_equivalent_estimate_usd"] == "1.700"
+
+    for day in ("2026-12-20", "2026-12-21"):
+        after = campaign.compile_plan({**request, "as_of": day}, snapshot, catalog)
+        budget = after["budget"]
+        assert budget["registry_admission_ceiling_mills"] is None
+        assert budget["protected_reviewer_reserve_mills"] is None
+        assert budget["coverage"]["registry_admission_mills"] == {
+            "known_subtotal": 500, "estimated_starts": 20, "unknown_starts": 80,
+        }
+        assert budget["coverage"]["reviewer_reserve_mills"] == {
+            "known_subtotal": None, "estimated_starts": 0, "unknown_starts": 20,
+        }
+        assert budget["api_equivalent_estimate_usd"] == api_total
+        assert budget["unknowns"]["registry_admission_applicable_dated_rates"] == 80
+        assert campaign.validate_plan(after, snapshot, catalog) == after
+        assert {a["id"] for a in before["assignments"]} == {a["id"] for a in after["assignments"]}
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("ambiguous-undated", "registry_admission_schedule_unknown_or_ambiguous"),
+    ("conflicting-dated", "registry_admission_applicable_dated_rates"),
+    ("incomplete-dated", "registry_admission_applicable_dated_rates"),
+    ("incomplete-undated", "registry_admission_rates_incomplete"),
+])
+def test_unusable_admission_schedules_stay_unknown(inputs, scenario, reason):
+    snapshot, catalog, spec = inputs
+    facts = snapshot.as_dict()
+    prices = facts["models"][0]["pricing"]
+    if scenario == "ambiguous-undated":
+        prices.append({**prices[0], "scope": "Unresolved alternative", "input": "2"})
+    elif scenario == "conflicting-dated":
+        prices.extend({**prices[0], "effective_from": AS_OF, "input": rate} for rate in ("2", "3"))
+    elif scenario == "incomplete-dated":
+        prices.append({**prices[0], "effective_from": AS_OF, "output": None})
+    else:
+        prices[0]["output"] = None
+    snapshot = registry.parse(facts)
+    request = {**spec, "registry_sha256": snapshot.content_hash, "candidates": spec["candidates"][:1]}
+    budget = campaign.compile_plan(request, snapshot, catalog)["budget"]
+    assert budget["registry_admission_ceiling_mills"] is None
+    assert budget["protected_reviewer_reserve_mills"] is None
+    assert budget["api_equivalent_estimate_usd"] is None
+    assert budget["unknowns"][reason] == 80
+    assert budget["coverage"]["registry_admission_mills"]["known_subtotal"] == 500
+
+
+def test_undated_tiers_remain_usable_until_dated_tier_takes_effect(inputs):
+    snapshot, catalog, spec = inputs
+    facts = snapshot.as_dict()
+    original = facts["models"][0]["pricing"][0]
+    tiers = [{**original, "scope": f"Standard text tokens; {context} context; {duration} cache writes",
+              "cache_write": str(rate)}
+             for rate, (context, duration) in enumerate(
+                 ((context, duration) for context in ("short", "long") for duration in ("30m", "12h")), 1)]
+    facts["models"][0]["pricing"] = [*tiers, {**tiers[-1], "effective_from": "2026-12-20", "cache_write": "5"}]
+    snapshot = registry.parse(facts)
+    request = {**spec, "registry_sha256": snapshot.content_hash, "candidates": spec["candidates"][:1]}
+    plan = campaign.compile_plan(request, snapshot, catalog)
+    budget = plan["budget"]
+    assert budget["registry_admission_ceiling_mills"] == 4100
+    assert budget["protected_reviewer_reserve_mills"] == 900
+    assert budget["api_equivalent_estimate_usd"] is None
+    assert campaign.validate_plan(plan, snapshot, catalog) == plan
+
+    after = campaign.compile_plan({**request, "as_of": "2026-12-20"}, snapshot, catalog)["budget"]
+    assert after["registry_admission_ceiling_mills"] is None
+    assert after["protected_reviewer_reserve_mills"] is None
+    assert after["unknowns"]["registry_admission_applicable_dated_rates"] == 80
