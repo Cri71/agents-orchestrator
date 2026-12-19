@@ -488,6 +488,20 @@ def report(package, *, stop=None, live=False):
     except ERRORS:
         valid = False
     can_resume = not live and not unsafe and valid and (not stop or stop == "operator_interrupt")
+    unavailable_case = False
+    if can_resume:
+        try:
+            for entry in records:
+                if entry["state"] != "pending":
+                    continue
+                ident = entry["assignment"]
+                child, _, cases = package.items[ident]
+                guard = ChildGuard(package, ident)
+                for purpose, case in cases.items():
+                    batch_runner.read_case(guard, {"id": child["cell"]}, case, purpose)
+        except ERRORS:
+            can_resume = False
+            unavailable_case = True
     if not can_resume and not live:
         for entry in records:
             if entry["state"] == "pending":
@@ -497,7 +511,8 @@ def report(package, *, stop=None, live=False):
                    "progress": dict(Counter(x["state"] for x in records)), "telemetry": telemetry,
                    "review_required": unsafe and not live,
                    "block_reason": ("consumed_or_unverifiable" if unsafe and not live else
-                                    "approval_inactive" if not valid else stop),
+                                    "approval_inactive" if not valid else
+                                    "pending_case_unavailable" if unavailable_case else stop),
                    "remaining": ({k: v - reserved[k] for k, v in package.doc["limits"].items()}
                                  if accounting_known and not live else None),
                    "resume_eligible": can_resume and any(x["state"] == "pending" for x in records)})

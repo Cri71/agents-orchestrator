@@ -388,3 +388,15 @@ def test_runtime_rejects_rounded_or_unknown_quotes(fake, monkeypatch, input_rate
     with pytest.raises(ValueError, match=reason):
         runner.prepare(fake.root, {**fake.prep, "plan": str(request)})
     assert not (fake.root / revised["sha256"]).exists()
+
+
+def test_resume_status_checks_provider_verification_margin(fake, monkeypatch):
+    package, approval = packaged(fake)
+    policy_deadline = fake.now - 5 + routine.POLICY_SECONDS
+    monkeypatch.setattr(runner.time, "time", lambda: policy_deadline - routine.MIN_VERIFICATION + 1)
+    report = runner.report(package)
+    assert report["block_reason"] == "pending_case_unavailable"
+    assert not report["resume_eligible"] and report["progress"] == {"blocked": 2}
+    with pytest.raises(ValueError, match="provider scope or validity"):
+        runner.run(package, approval, resume=True)
+    assert not list(package.claims.iterdir())
