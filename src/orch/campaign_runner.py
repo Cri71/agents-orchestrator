@@ -21,7 +21,7 @@ from .requested_evidence import fields, is_hash, require
 
 KIND = "orch_campaign_approval_v1"
 RECOVERY = "same_approval_unstarted_only"
-ERRORS = (*closeout.READ_ERRORS, RuntimeError)
+ERRORS = (*closeout.READ_ERRORS, RuntimeError, AttributeError)
 COMPLETE = {"passed": "passed", "failed": "functional_failure"}
 
 
@@ -265,6 +265,7 @@ class Package:
         fields(d["runtime"], "adapter contract release record observer registry", "invalid adapter binding")
         require(d["runtime"]["adapter"] == "native_hardened_codex", "unsupported campaign adapter")
         self.items = {}
+        self.assignments = {row["id"]: row for row in self.plan["assignments"]}
         tasks = {task["family"]: task for task in self.plan["families"]}
         case_dirs = set()
         for child, row in zip(d["children"], self.plan["assignments"], strict=True):
@@ -357,6 +358,12 @@ class ChildGuard(batch_runner.Authority):
         child, folder, _ = package.items[ident]
         super().__init__(folder / "authority.json", child["authority_sha256"], unattended=True)
         self.campaign_assignment = ident
+        self.launches = expected_launches(package.assignments[ident], package.doc["profiles"])
+
+    def reserve(self, run, role, invocation, profile):
+        require(self.starts < len(self.launches) and (role, profile) == self.launches[self.starts],
+                "launch would exceed or change the approved role and verification sequence")
+        super().reserve(run, role, invocation, profile)
 
     def bind(self, plan, remaining, used):
         ledger = self.package.ledger(self.campaign_assignment)

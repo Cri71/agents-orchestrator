@@ -345,3 +345,21 @@ def test_interrupt_before_claim_resumes_without_replaying(fake, monkeypatch):
     assert report["progress"] == {"pending": 2} and report["resume_eligible"]
     runner.run(package, approval, resume=True)
     assert seen == [row["id"] for row in fake.plan["assignments"]]
+
+
+def test_child_cannot_spend_role_capacity_on_extra_verification(fake, monkeypatch):
+    package, approval = packaged(fake)
+    real_reserve = runner.ChildGuard.reserve
+
+    def replace_planner(guard, run, role, invocation, profile):
+        if role == "planner":
+            return real_reserve(guard, run, "verification", invocation, profile)
+        return real_reserve(guard, run, role, invocation, profile)
+
+    fake_stage(monkeypatch)
+    monkeypatch.setattr(runner.ChildGuard, "reserve", replace_planner)
+    with pytest.raises(ValueError, match="role and verification sequence"):
+        runner.run(package, approval)
+    row = runner.load(package.folder / "report.json")["assignments"][0]
+    assert len(row["admissions"]) == 2
+    assert row["state"] == "unknown_execution_state"
