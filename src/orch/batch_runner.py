@@ -10,9 +10,9 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
+from . import cache
 from . import benchmark_export, benchmark_manifest as manifest, benchmark_report, provider_policy, public_validation, registry, routine
 from .calibration import digest
 from .evidence_archive import Archive, sealed, verify
@@ -36,11 +36,17 @@ def private_bytes(path, *, limit=routine.LIMIT):
 @contextmanager
 def case_home(case):
     before = os.environ["HOME"]
+    previous_cache = os.environ.get("ORCH_CACHE_DIR")
+    os.environ["ORCH_CACHE_DIR"] = str(cache.root())
     os.environ["HOME"] = str(case / "home")
     try:
         yield
     finally:
         os.environ["HOME"] = before
+        if previous_cache is None:
+            del os.environ["ORCH_CACHE_DIR"]
+        else:
+            os.environ["ORCH_CACHE_DIR"] = previous_cache
 
 
 @contextmanager
@@ -401,9 +407,10 @@ def prepare_cases(archive_path, batch, assets_path, families, policy_path, outpu
             case = output / f"{cell['id']}-{purpose}"
             case.mkdir(mode=0o700)
             (case / "home").mkdir(mode=0o700)
-            project = Path(tempfile.mkdtemp(prefix="orch-batch-checkout-", dir="/tmp"))
+            project = cache.checkout()
             subprocess.run(["/usr/bin/git", "clone", "-q", "--no-local", "--", str(seed), str(project)], check=True,
-                           env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+                           env=cache.environment(project.parent, {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null",
+                                                                  "GIT_CONFIG_NOSYSTEM": "1"}))
             routine.require(routine.gitutil.head_commit(project) == cell["seed_commit"], "cloned seed revision mismatch")
             request = {**template, "workspace": str(project), "policy_sha256": policy_sha,
                        "revision": scope["implementation"], "record_sha256": scope["record"],

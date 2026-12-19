@@ -15,6 +15,7 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from . import cache
 from . import __version__, gitutil, predictions
 from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import CheckResult, run_check
@@ -1401,7 +1402,7 @@ class Supervisor:
                 from .codex_capability import inspect
                 from .codex_rules import Invocation, project_check
 
-                project_check(self.cfg.cwd)
+                project_check(self.cfg.cwd, hardened=self.cfg.codex_execution == "hardened")
                 if self._rules_codex is None:
                     capability = inspect(self.cfg)
                     if capability.reason != "supported":
@@ -1690,11 +1691,9 @@ class Supervisor:
                     backend = scope.executor(self.cfg)
             attempt_cwd = cwd or self.cfg.cwd
             if self._rules_codex:
-                from tempfile import TemporaryDirectory
-
                 from .live_routing import RoutingUnavailable
 
-                with TemporaryDirectory(prefix="orch-codex-run-", dir="/tmp") as directory:
+                with cache.temporary() as directory:
                     backend = self._codex_backend(
                         scope, Path(directory), attempt_cwd, role=role, attempt_id=attempt_id,
                         before_launch=before_live_launch if slot.live_claim_id is not None else None)

@@ -184,7 +184,8 @@ def profiles(samples, split, reference_time):
             "by_task": [{"category": key[0], "difficulty": key[1], "metrics": summarize(group, role, split)}
                         for key, group in sorted(strata.items(), key=lambda item: str(item[0]))],
             "evidence": sorted([{"assignment": row["assignment"], "observation": row["observation"],
-                                 "label": row["label"], "provenance": row["provenance"], "receipt": proof}
+                                 "label": row["label"], "provenance": row["provenance"], "receipt": proof,
+                                 **({"identity_evidence": row["identity_evidence"]} if "identity_evidence" in row else {})}
                                 for row, proof in pairs], key=lambda row: row["assignment"]),
         }))
     return result

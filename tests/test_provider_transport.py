@@ -56,7 +56,8 @@ def upstream(tmp_path, monkeypatch):
 def _connect(endpoint, command=b"CONNECT fixture.invalid:443 HTTP/1.1", *, expected=b"200"):
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(3)
-    client.connect(str(endpoint))
+    with transport.unix_address(endpoint) as address:
+        client.connect(address)
     client.sendall(command + b"\r\n\r\n")
     try:
         response = client.makefile("rb")
@@ -117,7 +118,8 @@ def test_broker_shutdown_interrupts_incomplete_request(tmp_path):
     started = time.monotonic()
     with socket.socket(socket.AF_UNIX) as client:
         with transport.broker(tmp_path, transport.Policy((("fixture.invalid", "1.1.1.1"),))) as endpoint:
-            client.connect(str(endpoint))
+            with transport.unix_address(endpoint) as address:
+                client.connect(address)
             client.sendall(b"CONNECT")
         client.settimeout(1)
         try:
@@ -202,7 +204,8 @@ def test_broker_rejects_excess_connections_without_dialling(tmp_path, monkeypatc
     with pending, peer, transport.broker(tmp_path, policy) as endpoint, _connect(endpoint) as active:
         with socket.socket(socket.AF_UNIX) as excess:
             excess.settimeout(2)
-            excess.connect(str(endpoint))
+            with transport.unix_address(endpoint) as address:
+                excess.connect(address)
             try:
                 assert excess.recv(1) == b""
             except ConnectionResetError:
@@ -234,3 +237,13 @@ def test_broker_rejects_new_tunnel_when_policy_expires_during_dial(tmp_path, mon
         _connect(endpoint, expected=b"403").close()
         _connect(endpoint, expected=b"403").close()
     assert calls == ["1.1.1.1"]
+
+
+def test_provider_broker_with_long_disk_backed_path(tmp_path):
+    root = tmp_path / ("long-cache-parent-" * 8)
+    root.mkdir(mode=0o700)
+    policy = transport.Policy((("fixture.invalid", "1.1.1.1"),))
+    with transport.broker(root, policy) as endpoint:
+        assert len(str(endpoint)) > 108
+        _connect(endpoint, b"CONNECT denied.invalid:443 HTTP/1.1", expected=b"403").close()
+    assert not endpoint.exists()

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from . import cache
 
 BWRAP = Path("/usr/bin/bwrap")
 SECCOMP = Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
@@ -287,7 +287,7 @@ class OfflineIsolation:
                 raise IsolationUnavailable("isolation_temp_directory_untrusted")
         except OSError as exc:
             raise IsolationUnavailable("isolation_prerequisite_unavailable") from exc
-        with TemporaryDirectory(prefix="orch-isolated-fixture-", dir="/tmp") as root:
+        with cache.temporary() as root:
             workspace = Path(root) / "workspace"
             workspace.mkdir(mode=0o700)
             program = Path(root) / "fixture.py"

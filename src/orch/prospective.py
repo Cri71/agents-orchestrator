@@ -16,6 +16,7 @@ from pathlib import Path
 from statistics import fmean
 from tempfile import TemporaryDirectory
 
+from . import cache
 from . import __version__
 from .adaptive import (
     MAX_ARTIFACT_BYTES,
@@ -70,12 +71,6 @@ GATE_STATES = ("rejected", "insufficient_evidence", "eligible_for_operator_revie
 @contextmanager
 def open_archive(path: Path):
     """Use a private copy of a standalone snapshot, leaving its directory untouched."""
-    temporary_root = Path("/tmp")
-    info = temporary_root.lstat()
-    system_owner = 0 if os.geteuid() == 0 else Path("/").stat().st_uid
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != system_owner
-            or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-        raise ValueError("temporary_archive_storage_untrusted")
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         def check_sidecars():
@@ -88,9 +83,8 @@ def open_archive(path: Path):
 
         check_sidecars()
         flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-        with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as source, TemporaryDirectory(
-            prefix="orch-prospective-archive-", dir=temporary_root
-        ) as private:
+        with (os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as source,
+              cache.temporary() as scratch, TemporaryDirectory(dir=scratch) as private):
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("standalone_calibration_archive_required")

@@ -113,3 +113,11 @@ deployment bundles. It performs no central ingestion.
 The campaign may stop when the verification window is too short to
 start an assignment. The command does not provision a new policy, renew
 an authority, skip an uncertain claim or run with an unqualified provider.
+
+
+New case workspaces use the private disk-backed Orch cache. Keep its configured
+path stable across preparation and resume. An alias plan also requires
+`"allow_scoped_alias": true` in the preparation request. The resulting review
+statement is time-bounded and binds the Registry, account, runtime and
+reviewed provider policies. See [operational readiness](operational-readiness.md)
+for cache preflight, alias cohorts and the first campaign handoff.

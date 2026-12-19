@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from . import cache
 from . import codex_capability, gitutil, isolation, provider_policy, provider_transport, public_validation
 from .live_routing import RoutingUnavailable, _directory, _executable_identity
 
@@ -277,7 +278,7 @@ class ClosedParent:
                         raise RoutingUnavailable("codex_hardened_ca_bundle_changed")
                     endpoint = resources.enter_context(provider_transport.broker(root, self.transport))
                     bootstrap = "/orch-provider-transport.py"
-                    bundle = resources.enter_context(TemporaryFile())
+                    bundle = resources.enter_context(TemporaryFile(dir=root))
                     bundle.write(ca)
                     bundle.seek(0)
                     pass_fds += (bundle.fileno(),)

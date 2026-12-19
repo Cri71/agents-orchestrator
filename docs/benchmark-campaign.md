@@ -117,3 +117,9 @@ unpriced. The known subtotals are 2,150 admission mills and USD 2.150
 API-equivalent. The total ceiling and total API estimate are null. The
 Reviewer reserve is fully estimated at 450 mills and is included in the
 known admission subtotal.
+
+
+Time-bounded alias planning is opt-in with `"identity_mode": "scoped_alias"`.
+The resulting plan carries provider advertisement provenance and an explicitly
+unknown immutable revision. It requires separate review in the consolidated
+campaign package. See [operational readiness](operational-readiness.md).

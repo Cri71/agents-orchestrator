@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import cache
 from . import batch_runner, benchmark_campaign as compiler, benchmark_catalog, benchmark_closeout as closeout
 from . import benchmark_manifest as manifest, codex_rules, evidence_collection, provider_policy, registry, routine
 from .calibration import canonical, digest
@@ -132,6 +133,23 @@ def runtime_check(plan, snapshot, catalog, runtime, validity):
     return caps
 
 
+def alias_scope(plan, runtime, validity, children):
+    if plan["request"].get("identity_mode") != "scoped_alias":
+        return None
+    require(validity["expires_at"] - validity["not_before"] <= routine.POLICY_SECONDS,
+            "alias approval exceeds the native provider review window")
+    require(all(profile.get("alias_identity") and profile["alias_identity"]["provider_evidence"]
+                for profile in plan["profiles"]), "alias identity lacks provider provenance")
+    return sealed({"kind": "orch_scoped_alias_qualification_v1", "campaign": plan["sha256"],
+                   "registry_sha256": runtime["registry"], "runtime": runtime,
+                   "not_before": validity["not_before"], "expires_at": validity["expires_at"],
+                   "account_binding": validity["account_binding"], "dataset": "training",
+                   "provider_policy_sha256": sorted({child["policy_sha256"] for child in children}),
+                   "identities": {profile["id"]: profile["alias_identity"] for profile in plan["profiles"]},
+                   "verification": "fresh_scoped_verification_before_each_assignment",
+                   "limitations": "Provider revision and server-confirmed identity may be unavailable."})
+
+
 def child_spec(row, task, descriptor, profiles, runtime, quote):
     require(row["window"] == "training" and digest(task) == row["family_revision"]
             and digest(descriptor) == task["descriptor"], "campaign task provenance mismatch")
@@ -170,7 +188,8 @@ def policy_scope(path, runtime, validity):
 def prepare(root, spec):
     """Publish an inert approval package with exact registered child cases."""
     fields(spec, "plan assets families policies catalog not_before expires_at account_binding"
-           + (" collection" if "collection" in spec else ""), "invalid preparation request")
+           + (" collection" if "collection" in spec else "")
+           + (" allow_scoped_alias" if "allow_scoped_alias" in spec else ""), "invalid preparation request")
     private_dir(root)
     validity = {key: spec[key] for key in ("not_before", "expires_at", "account_binding")}
     require(type(spec["not_before"]) is type(spec["expires_at"]) is int
@@ -184,10 +203,18 @@ def prepare(root, spec):
         private_dir(catalog_dir)
     catalog = benchmark_catalog.load(catalog_dir)
     plan = compiler.validate_plan(load(Path(spec["plan"])), snapshot, catalog)
+    alias = plan["request"].get("identity_mode") == "scoped_alias"
+    require((alias and spec.get("allow_scoped_alias") is True)
+            or (not alias and "allow_scoped_alias" not in spec),
+            "alias campaign requires explicit allow_scoped_alias")
+    if alias:
+        require(validity["expires_at"] - validity["not_before"] <= routine.POLICY_SECONDS,
+                "alias approval exceeds the native provider review window")
     runtime = {"adapter": "native_hardened_codex", "contract": batch_runner.RUNTIME_CONTRACT,
                "release": routine.gitutil.orch_commit(), "record": routine.installed_record(),
                "observer": closeout.fingerprint(assets / "observer"), "registry": snapshot.content_hash}
     caps = runtime_check(plan, snapshot, catalog, runtime, validity)
+    cache.location(create=True, check_capacity=True)
     quote = round(routine.QUOTE * 1000)
     families_path = Path(spec["families"])
     sources = load(families_path)
@@ -252,10 +279,12 @@ def prepare(root, spec):
                              "cell": cell["id"], "authority_sha256": checksum,
                              "policy_sha256": reviewed.sha256, "provider_authorities": sorted(hosts),
                              "limits": limits(row, quote)})
+        identity_scope = alias_scope(plan, runtime, validity, children)
         document = sealed({"kind": KIND, "root": str(root), "campaign": plan["sha256"],
                            "suite": plan["request"]["suite"], "profiles": profiles, "runtime": runtime,
                            "validity": validity, "quote_mills": quote, "limits": caps,
-                           "recovery": RECOVERY, "children": children, **collection_scope})
+                           "recovery": RECOVERY, "children": children, **collection_scope,
+                           **({"alias_qualification": identity_scope} if identity_scope else {})})
         publish(package / "approval.json", document)
     return package / "approval.json", document
 
@@ -270,7 +299,8 @@ class Package:
         self.doc = d = load(path)
         verify(d)
         fields(d, "kind root campaign suite profiles runtime validity quote_mills limits recovery children sha256"
-               + (" collection" if "collection" in d else ""),
+               + (" collection" if "collection" in d else "")
+               + (" alias_qualification" if "alias_qualification" in d else ""),
                "invalid campaign approval package")
         require(path.name == "approval.json" and d["kind"] == KIND and d["root"] == str(self.root)
                 and d["campaign"] == self.folder.name and d["recovery"] == RECOVERY,
@@ -290,6 +320,9 @@ class Package:
                 and is_hash(valid["account_binding"]), "invalid campaign validity")
         fields(d["runtime"], "adapter contract release record observer registry", "invalid adapter binding")
         require(d["runtime"]["adapter"] == "native_hardened_codex", "unsupported campaign adapter")
+        self.alias_qualification = alias_scope(self.plan, d["runtime"], valid, d["children"])
+        require(self.alias_qualification == d.get("alias_qualification"),
+                "alias qualification does not match the approved scope")
         self.items = {}
         self.assignments = {row["id"]: row for row in self.plan["assignments"]}
         tasks = {task["family"]: task for task in self.plan["families"]}
@@ -342,6 +375,7 @@ class Package:
     def active(self, approved):
         require(is_hash(approved) and approved == self.doc["sha256"], "explicit campaign approval digest mismatch")
         self.check()
+        cache.location(create=True, check_capacity=True)
         require(runtime_check(self.plan, self.snapshot, self.catalog, self.doc["runtime"], self.doc["validity"])
                 == self.doc["limits"] and self.doc["quote_mills"] == round(routine.QUOTE * 1000),
                 "approved campaign no longer matches runtime budget")
@@ -387,6 +421,7 @@ class ChildGuard(batch_runner.Authority):
         child, folder, _ = package.items[ident]
         super().__init__(folder / "authority.json", child["authority_sha256"], unattended=True)
         self.campaign_assignment = ident
+        self.alias_qualification = package.alias_qualification
         self.launches = expected_launches(package.assignments[ident], package.doc["profiles"])
 
     def reserve(self, run, role, invocation, profile):
@@ -529,7 +564,9 @@ def report(package, *, stop=None, live=False):
             if entry["state"] == "pending":
                 entry["state"] = "blocked"
     return sealed({"kind": "orch_campaign_report_v1", "campaign": package.doc["campaign"],
-                   "approval": package.doc["sha256"], "stop": stop, "live": live, "assignments": records,
+                   "approval": package.doc["sha256"],
+            **({"identity_mode": "scoped_alias", "alias_cohort": package.alias_qualification["sha256"]}
+               if package.alias_qualification else {}), "stop": stop, "live": live, "assignments": records,
                    "progress": dict(Counter(x["state"] for x in records)), "telemetry": telemetry,
                    "review_required": unsafe and not live,
                    "block_reason": ("consumed_or_unverifiable" if unsafe and not live else

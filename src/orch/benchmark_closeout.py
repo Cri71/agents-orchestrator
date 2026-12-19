@@ -15,6 +15,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import median
 
+from . import cache
 from . import benchmark_catalog, evidence_scope
 from . import benchmark_export as export, benchmark_manifest as manifest
 from . import evidence_collection as collection, evidence_db, evidence_ingestion, registry, routing_usage
@@ -50,7 +51,7 @@ def scoped(root, relative):
 @contextmanager
 def snapshot(source):
     """Inspect a stable, quiescent DB and WAL without letting SQLite touch source sidecars."""
-    with tempfile.TemporaryDirectory(prefix="orch-closeout-") as work:
+    with cache.temporary() as scratch, tempfile.TemporaryDirectory(dir=scratch) as work:
         copy = Path(work) / "snapshot.db"
         wal = source.with_name(source.name + "-wal")
         require(source.is_file() and not wal.is_symlink(), "invalid database snapshot")

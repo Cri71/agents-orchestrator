@@ -26,7 +26,7 @@ from test_codex_hardened import (  # noqa: F401
     write_policy,
 )
 
-from orch import (benchmark_manifest, codex_capability, codex_rules, live_routing, provider_transport,
+from orch import (benchmark_manifest, cache, codex_capability, codex_rules, live_routing, provider_transport,
                   public_validation, registry, routine)
 from orch.benchmark_report import report as paired_report
 from orch.calibration import digest as document_digest
@@ -123,8 +123,7 @@ else:
 @pytest.fixture
 def fake_operator(request, tmp_path, rules, candidate_policy, saved_login, monkeypatch):  # noqa: F811
     cfg, snapshot, binary = rules
-    project = cfg.cwd
-    project.chmod(0o700)
+    project = cache.checkout()
     cfg.registry_path.unlink()
     case = tmp_path / "operator"
     case.mkdir(mode=0o700)

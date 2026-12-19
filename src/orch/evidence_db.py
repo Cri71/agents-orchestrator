@@ -10,6 +10,7 @@ from itertools import chain, groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from . import cache
 from . import evidence_collection as collection
 from . import evidence_scope, registry
 from . import requested_evidence as requested
@@ -255,7 +256,8 @@ def import_records(path, source, supplied, *, dry_run=False, link_native=False, 
                 require_store_identity(path, destination_identity)
             reader = stack.enter_context(closing(Store(path, read_only=True))) if dry_run or link_native else None
             if dry_run:
-                directory = stack.enter_context(TemporaryDirectory(prefix="orch-evidence-preview-"))
+                scratch = stack.enter_context(cache.temporary())
+                directory = stack.enter_context(TemporaryDirectory(dir=scratch))
                 preview = Path(directory) / "preview.db"
                 connection = sqlite3.connect(preview)
             else:

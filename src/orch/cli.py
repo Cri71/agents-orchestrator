@@ -19,6 +19,7 @@ from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
 
+from . import cache
 from .agents import UsageLimitError
 from .config import (BACKENDS, PERMISSIONS, SCHEDULERS, TOPOLOGIES, WORKSPACES, Config,
                      default_db_path)
@@ -186,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="orch", description=__doc__)
     parser.add_argument("--db", type=Path, default=None, help=f"SQLite file (default {default_db_path()})")
     sub = parser.add_subparsers(dest="cmd")
+    cache.options(sub.add_parser("cache", help="inspect or manage private temporary artifacts"))
 
     run = sub.add_parser("run", help="plan and run a prompt ('-' reads it from stdin)")
     run.add_argument("prompt", nargs="?", help="the goal; omit to type it in the dashboard")
@@ -480,7 +482,7 @@ READ_ONLY_COMMANDS = ("runs", "show", "stats", "export", "bench-report")
 def main(argv: list[str] | None = None, *, supervisor_factory=None, verification_admit=None, account_check=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = ("run", "runs", "show", "stats", "rate", "rework", "exclude", "apply", "bench",
-                "export", "models", "routing",
+                "export", "models", "routing", "cache",
                 "-h", "--help", "--db")
     if not argv or argv[0] not in commands:
         argv = ["run", *argv]  # `orch "prompt"` and bare `orch` mean `orch run`
@@ -489,6 +491,12 @@ def main(argv: list[str] | None = None, *, supervisor_factory=None, verification
             argv[i:i + 2] = [f"bench-{argv[i + 1]}"]
             break
     args = build_parser().parse_args(argv)
+    if args.cmd == "cache":
+        try:
+            return cache.execute(args)
+        except (OSError, ValueError) as exc:
+            print(f"orch cache: {exc}", file=sys.stderr)
+            return 2
     if args.cmd == "models":  # registry commands never open a database
         return cmd_models(args)
     if args.cmd == "routing":
@@ -1234,7 +1242,7 @@ def _cmd_codex_capabilities(args: argparse.Namespace, *, account_check=None) -> 
                 from .codex_rules import Invocation, project_check
 
                 try:
-                    project_check(cfg.cwd)
+                    project_check(cfg.cwd, hardened=bool(args.codex_execution))
                     if args.codex_execution:
                         invocation = Invocation.resolve(cfg, capability, args.auth, hardened=True,
                                                         provider_policy=selection, validation=validation)

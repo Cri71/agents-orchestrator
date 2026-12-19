@@ -17,8 +17,8 @@ import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
+from . import cache
 from .agents import CodexBackend, run_agent
 from .execution_facts import count, mapping
 from .live_routing import SANDBOX_TEMP_ROOTS, InvocationContextChanged, RoutingUnavailable, _executable_identity
@@ -133,7 +133,7 @@ def _environment(root: Path, key: str | None = None) -> dict:
            "LC_ALL": "C.UTF-8"}
     if key:
         env[KEY_ENV] = key
-    return env
+    return cache.environment(root, env)
 
 
 def _binary(cfg) -> tuple[Path, tuple]:
@@ -143,7 +143,7 @@ def _binary(cfg) -> tuple[Path, tuple]:
     try:
         entry = Path(found).absolute()
         path = entry.resolve(strict=True)
-        roots = (cfg.cwd.resolve(strict=True), *SANDBOX_TEMP_ROOTS)
+        roots = (cfg.cwd.resolve(strict=True), cache.root(), *SANDBOX_TEMP_ROOTS)
         for candidate in (entry, path):
             _safe_state_path(candidate.parent, roots)
         info = path.stat()
@@ -263,7 +263,7 @@ def inspect(cfg) -> Capability:
     except RoutingUnavailable as exc:
         return Capability(str(exc) != "codex_executable_unavailable", reason=str(exc))
     try:
-        with TemporaryDirectory(prefix="orch-codex-inspect-", dir="/tmp") as directory:
+        with cache.temporary() as directory:
             root = Path(directory)
             version = re.fullmatch(r"codex-cli (\d+\.\d+\.\d+)", _probe(path, root, "--version").strip())
             help_text = _probe(path, root, "exec", "--help")
@@ -299,7 +299,7 @@ def inspect(cfg) -> Capability:
             if digest != contract.binary_sha256:
                 reason = "codex_runtime_binary_unreviewed"
             else:
-                with TemporaryDirectory(prefix="orch-codex-config-", dir="/tmp") as directory:
+                with cache.temporary() as directory:
                     if not _local_configuration(path, Path(directory), contract):
                         reason = "codex_runtime_configuration_contract_unverified"
             if _binary(cfg) != (path, identity) or _scope_problem(cfg):
@@ -533,7 +533,7 @@ async def witness(cfg, capability: Capability, profile, key: str) -> dict:
     """Return configuration and completed request facts, with served identity unknown."""
     if not current(cfg, capability) or configured_key() != key:
         raise RoutingUnavailable("codex_invocation_context_changed")
-    with TemporaryDirectory(prefix="orch-codex-verify-", dir="/tmp") as directory:
+    with cache.temporary() as directory:
         root = Path(directory)
         challenge = "ORCH_VERIFY_" + secrets.token_hex(16)
         backend = VerificationBackend(replace(cfg, codex_bin=str(capability.path)), root, key, challenge)

@@ -206,15 +206,34 @@ class _Connect(socketserver.BaseRequestHandler):
             _tunnel(client, upstream, self.server.stopping)
 
 
+@contextmanager
+def unix_address(endpoint):
+    """Address the same filesystem socket without the host path length limit."""
+    path = Path(endpoint)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield f"/proc/self/fd/{fd}/{path.name}"
+    finally:
+        os.close(fd)
+
+
 class _Broker(_Server, socketserver.UnixStreamServer):
-    pass
+    def server_bind(self):
+        endpoint = self.server_address
+        try:
+            with unix_address(endpoint) as address:
+                self.server_address = address
+                super().server_bind()
+        finally:
+            self.server_address = endpoint
 
 
 class _Relay(socketserver.BaseRequestHandler):
     def handle(self):
         with socket.socket(socket.AF_UNIX) as upstream:
             upstream.settimeout(CONNECT_TIMEOUT)
-            upstream.connect(self.server.endpoint)
+            with unix_address(self.server.endpoint) as address:
+                upstream.connect(address)
             _tunnel(self.request, upstream, self.server.stopping)
 
 

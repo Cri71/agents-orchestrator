@@ -15,13 +15,12 @@ import re
 import shutil
 import statistics
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import gitutil
+from . import cache, gitutil
 from .agents import AgentResult, UsageLimitError, make_backend, run_agent, usage_limit_error
 from .checks import run_check
 from .config import TOPOLOGIES, Config
@@ -266,34 +265,34 @@ async def verify_case(case: Case, timeout: float = 900.0) -> dict:
     out: dict = {"start": [], "reference": []}
     if not case.checks:  # graded by the rubric alone (e.g. a question)
         return {"ok": True, "problems": [], "skipped": "no checks: rubric only", **out}
-    tmp = Path(tempfile.mkdtemp(prefix=f"orch-verify-{case.id}-"))
-    try:
-        start = tmp / "start"
-        setup_clone(case, start)  # raises if the fix is reachable
-        out["start"] = await run_hidden_checks(case, start, timeout)
-        hidden = [c for c in out["start"] if is_hidden_check(case, c.command)]
-        if not hidden:
-            problems.append("no check runs a hidden file")
-        problems += [f"passes at the start commit: {c.command}" for c in hidden if c.passed]
+    with cache.temporary("tests", preflight=True) as tmp:
+        try:
+            start = tmp / "start"
+            setup_clone(case, start)  # raises if the fix is reachable
+            out["start"] = await run_hidden_checks(case, start, timeout)
+            hidden = [c for c in out["start"] if is_hidden_check(case, c.command)]
+            if not hidden:
+                problems.append("no check runs a hidden file")
+            problems += [f"passes at the start commit: {c.command}" for c in hidden if c.passed]
 
-        ref = tmp / "reference"
-        if case.reference_patch:
-            setup_clone(case, ref)
-            gitutil.git(ref, "apply", "--whitespace=nowarn", str(case.dir / case.reference_patch))
-        elif case.fix_commit:  # a full clone, for verification only; agents never see it
-            gitutil.git(tmp, "clone", "--quiet", "--no-checkout", case.repo_source(), str(ref))
-            gitutil.git(ref, "checkout", "--quiet", case.fix_commit)
-        else:
-            problems.append("no reference_patch or fix_commit to verify against")
-            ref = None
-        if ref is not None:
-            out["reference"] = await run_hidden_checks(case, ref, timeout)
-            problems += [f"fails with the reference: {c.command}"
-                         for c in out["reference"] if not c.passed]
-    except RuntimeError as exc:
-        problems.append(str(exc))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            ref = tmp / "reference"
+            if case.reference_patch:
+                setup_clone(case, ref)
+                gitutil.git(ref, "apply", "--whitespace=nowarn", str(case.dir / case.reference_patch))
+            elif case.fix_commit:  # a full clone, for verification only; agents never see it
+                gitutil.git(tmp, "clone", "--quiet", "--no-checkout", case.repo_source(), str(ref))
+                gitutil.git(ref, "checkout", "--quiet", case.fix_commit)
+            else:
+                problems.append("no reference_patch or fix_commit to verify against")
+                ref = None
+            if ref is not None:
+                out["reference"] = await run_hidden_checks(case, ref, timeout)
+                problems += [f"fails with the reference: {c.command}"
+                             for c in out["reference"] if not c.passed]
+        except RuntimeError as exc:
+            problems.append(str(exc))
+        if problems:
+            cache.retain(tmp)
     return {"ok": not problems, "problems": problems, **out}
 
 
@@ -379,9 +378,10 @@ class Bench:
 
     async def run_one(self, bench_id: int, suite: str, case: Case, conf: BenchConfig,
                       repeat_no: int) -> int:
-        tmp = Path(tempfile.mkdtemp(prefix=f"orch-bench-{case.id}-"))
-        clone = tmp / "repo"
-        try:
+        with cache.temporary("staging", preflight=True) as tmp:
+            if self.keep:
+                cache.retain(tmp, recoverable=True)
+            clone = tmp / "repo"
             setup_clone(case, clone)
             solo = conf.topology in ("solo", ROUTE)
             cfg = replace(self.base, profiles=list(conf.profiles),
@@ -415,9 +415,6 @@ class Bench:
                 wall_ms=int(((run["finished_at"] or time.time()) - run["created_at"]) * 1000),
                 cost_usd=self.store.run_cost(run_id, exclude_roles=("grader",)),
                 case_hash=case.case_hash, hidden_hash=case.hidden_hash)
-        finally:
-            if not self.keep:
-                shutil.rmtree(tmp, ignore_errors=True)
 
     async def grade(self, case: Case, clone: Path, run_id: int) -> dict:
         changed = gitutil.changed_paths(clone, case.commit)

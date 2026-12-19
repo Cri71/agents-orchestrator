@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import secrets
 import stat
@@ -13,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from . import cache
 from . import codex_capability as codex
 from . import codex_hardened, isolation, public_validation
 from .admission import CostEvidence, estimate_token_cost
@@ -79,11 +81,14 @@ class Invocation:
             self.parent.require_current_policy()
 
 
-def project_check(cwd: Path):
-    # exec ignores the user config but still discovers project config layers.
-    # Reject any project-local Codex config rather than applying it to this policy.
+def project_check(cwd: Path, *, hardened=False):
+    # The closed parent mounts the managed checkout, never its host home.
+    # Batch case HOME is private and differs from the account's host home.
+    excluded = {Path.home().resolve(), Path("/tmp"), Path("/")}
+    if hardened and (cache.is_checkout(cwd) or cache.is_temporary(cwd.parent)):
+        excluded.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
     for root in (cwd, *cwd.parents):
-        if root not in (Path.home().resolve(), Path("/tmp"), Path("/")) and os.path.lexists(root / ".codex"):
+        if root not in excluded and os.path.lexists(root / ".codex"):
             raise RoutingUnavailable("codex_project_configuration_unverified")
 
 
@@ -163,7 +168,7 @@ class Backend(CodexBackend):
         if read_only and self.invocation.parent is None:
             raise InvocationContextChanged(("permission_scope",))
         self.invocation.require_current(self.cfg)
-        project_check(self.cwd)
+        project_check(self.cwd, hardened=self.invocation.parent is not None)
         account = self.invocation.account
         (self.root / "codex").mkdir(mode=0o700, exist_ok=True)
         self.workspace_read_only = read_only
@@ -180,7 +185,7 @@ class Backend(CodexBackend):
         if self.before_launch is not None:
             self.before_launch()
             self.invocation.require_current(self.cfg)
-            project_check(self.cwd)
+            project_check(self.cwd, hardened=self.invocation.parent is not None)
         return command
 
     @contextmanager
@@ -365,7 +370,8 @@ async def witness(cfg, invocation, profile, *, diagnostics=None, before_spawn=No
     report["cli_version"] = invocation.version
     contract = invocation.capability.contract
     report["runtime_contract"] = contract.identifier if contract else None
-    with TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp") as directory, ExitStack() as stack:
+    scratch = cache.temporary() if invocation.parent else TemporaryDirectory(prefix="orch-codex-edit-proof-", dir="/tmp")
+    with scratch as directory, ExitStack() as stack:
         root = Path(directory)
         cwd = root / "project"
         cwd.mkdir(mode=0o700)

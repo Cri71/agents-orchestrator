@@ -71,9 +71,11 @@ def _price(model, on):
     return latest_rows[0] if len(latest_rows) == 1 else None
 
 
-def qualify(snapshot, spec, on):
+def qualify(snapshot, spec, on, *, identity_mode="immutable"):
     """Evaluate recorded metadata. A positive status never constitutes a runtime receipt."""
+    require(identity_mode in ("immutable", "scoped_alias"), "unknown model identity qualification mode")
     profile, model, identity = resolve(snapshot, spec)
+    alias = identity_mode == "scoped_alias"
     published = model.get("published", {})
     if profile.backend == "codex":
         listed = published.get("codex_cli_listed")
@@ -93,6 +95,11 @@ def qualify(snapshot, spec, on):
     moving = (published.get("identity") == "moving_alias"
               or profile.backend == "claude" and published.get("claude_code_alias_target") is not None)
     binding = model["backends"].get(profile.backend)
+    advertised_pointer = "/published/codex_cli_listed" if profile.backend == "codex" else "/availability/cli"
+    provider_sources = {source["id"]: source for source in snapshot.as_dict()["sources"] if source["kind"] == "provider"}
+    provenance = sorted({sid for path, ids in model["evidence"].items() if
+                         advertised_pointer == path or advertised_pointer.startswith(path + "/")
+                         for sid in ids if sid in provider_sources}) if alias else []
     roles = {}
     for role, required in ROLE_CAPABILITIES.items():
         unsupported = []
@@ -101,7 +108,12 @@ def qualify(snapshot, spec, on):
             unsupported.append("lifecycle_unavailable")
         elif lifecycle["status"] is None:
             unknown.append("lifecycle_unknown")
-        if moving:
+        if alias:
+            if model["version"] is not None or published.get("identity") == "exact":
+                unsupported.append("scoped_alias_requires_unversioned_identity")
+            if cli is not True or not provenance:
+                unknown.append("provider_alias_advertisement_unverified")
+        elif moving:
             unsupported.append("moving_alias")
         elif model["version"] is None and published.get("identity") != "exact":
             unknown.append("identity_stability_unknown")
@@ -131,6 +143,14 @@ def qualify(snapshot, spec, on):
         "runtime_verification": {"status": "unverified", "receipt": None,
                                  "requirement": ("fresh_scoped_shared_edit" if profile.backend == "codex"
                                                  else "adapter_verification_contract_required")},
+        **({"alias_identity": {"provider": identity["provider"], "requested_alias": identity["model_id"],
+                               "provider_advertised_model_id": model["model_id"] if provenance and cli is True else None,
+                               "requested_effort": identity["effort"], "observed_effort": None,
+                               "locally_confirmed_model_id": None, "runtime_reported_model_id": None,
+                               "provider_confirmed_model_id": None, "immutable_model_revision": None,
+                               "provider_evidence": [provider_sources[sid] for sid in provenance],
+                               "verification_status": "requires_campaign_approval_and_fresh_scoped_verification"}}
+           if alias else {}),
         "metadata": {"availability": model["availability"], "backend_binding": binding,
                      "capabilities": model["capabilities"], "limits": model["limits"],
                      "identity_stability": published.get("identity"),
@@ -241,7 +261,10 @@ def _budget(assignments, launch_estimates):
 
 def compile_plan(spec, snapshot, catalog):
     fields(spec, "schema registry_sha256 suite classification candidates controls planner reviewer "
-                 "repetitions seed as_of token_budgets", "invalid campaign specification")
+                 "repetitions seed as_of token_budgets" + (" identity_mode" if "identity_mode" in spec else ""),
+           "invalid campaign specification")
+    mode = spec.get("identity_mode", "immutable")
+    require(mode in ("immutable", "scoped_alias"), "unknown model identity qualification mode")
     require(type(spec["schema"]) is int and spec["schema"] == 1, "unsupported campaign specification")
     require(spec["registry_sha256"] == snapshot.content_hash, "Registry snapshot digest mismatch")
     fields(spec["suite"], "name version sha256", "invalid pinned suite identity")
@@ -264,7 +287,7 @@ def compile_plan(spec, snapshot, catalog):
     estimates = {}
 
     def profile_id(profile, role):
-        q = qualify(snapshot, profile, on)
+        q = qualify(snapshot, profile, on, identity_mode=mode)
         require(q["roles"][role]["status"] != "unsupported",
                 f"unsupported {role} profile {q['cli_profile']}: {', '.join(q['roles'][role]['unsupported'])}")
         qualifications[q["id"]] = q
@@ -376,6 +399,7 @@ def main(argv=None):
     query.add_argument("--effort", required=True)
     query.add_argument("--version")
     query.add_argument("--as-of")
+    query.add_argument("--identity-mode", choices=("immutable", "scoped_alias"), default="immutable")
     generate = commands.add_parser("generate", help="compile and optionally save a sealed plan")
     generate.add_argument("request", type=Path)
     generate.add_argument("--output", type=Path)
@@ -389,7 +413,7 @@ def main(argv=None):
             require(bool(sep), "expected PROVIDER/MODEL_ID")
             result = qualify(snapshot, {"provider": provider, "model_id": model, "version": args.version,
                                         "backend": args.backend, "effort": args.effort},
-                             effective_date(snapshot, args.as_of))
+                             effective_date(snapshot, args.as_of), identity_mode=args.identity_mode)
         else:
             catalog = benchmark_catalog.load(args.catalog)
             if args.command == "generate":
