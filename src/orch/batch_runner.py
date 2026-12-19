@@ -21,14 +21,15 @@ from .requested_evidence import fields, is_hash
 
 KIND = "orch_fixed_rules_batch_authority_v1"
 UNATTENDED_KIND = "orch_fixed_rules_batch_authority_v2"
+RUNTIME_CONTRACT = "codex-0.177.4-linux-musl-v1"
 LIMITS = "max_starts max_admission_mills reviewer_reserve_mills retries fallbacks exploration"
 
 
-def private_bytes(path):
+def private_bytes(path, *, limit=routine.LIMIT):
     with provider_policy._trusted_directory(path.parent) as fd, registry._state_file(path.name, fd) as stream:
         _private(os.fstat(stream.fileno()))
-        data = stream.read(routine.LIMIT + 1)
-    routine.require(len(data) <= routine.LIMIT, "oversized batch input")
+        data = stream.read(limit + 1)
+    routine.require(len(data) <= limit, "oversized batch input")
     return data
 
 
@@ -73,7 +74,7 @@ class Authority:
                         and data["release"] == routine.gitutil.orch_commit()
                         and data["record"] == routine.installed_record()
                         and data["registry"] == routine.REGISTRY
-                        and data["runtime_contract"] == "codex-0.177.4-linux-musl-v1", "batch installation, runtime or Registry mismatch")
+                        and data["runtime_contract"] == RUNTIME_CONTRACT, "batch installation, runtime or Registry mismatch")
         routine.require(all(manifest.count(data[k]) for k in LIMITS.split())
                         and data["retries"] == data["fallbacks"] == data["exploration"] == 0,
                         "invalid batch limits")
@@ -90,6 +91,7 @@ class Authority:
         self.quote = round(routine.QUOTE * 1000)
         self.starts = 0
         self.reviewers = 0
+        self.campaign_assignment = None
         self.check()
 
     def progress(self, message):
@@ -111,6 +113,8 @@ class Authority:
     def bind(self, plan, remaining, used):
         data = self.document
         scope = plan["scope"]
+        routine.require(scope.get("campaign_assignment") == self.campaign_assignment,
+                        "campaign child requires its bound campaign runner")
         routine.require((scope["protocol"] == manifest.UNATTENDED) == self.unattended
                         and scope["implementation"] == data["release"] and scope.get("record") == data["record"]
                         and scope["registry"] == data["registry"] and scope["runtime"] == digest(data["runtime_contract"]),
@@ -344,13 +348,19 @@ def prepare(argv):
     parser.add_argument("policy", type=Path, help="reviewable provider policy to bind to every prepared case")
     parser.add_argument("output", type=Path, help="new private operator directory")
     args = parser.parse_args(argv)
-    archive_path = args.archive.absolute()
-    output = args.output.absolute()
-    sources = routine.read_json(private_bytes(args.families.absolute()))
-    policy = provider_policy._parse(private_bytes(args.policy.absolute())).canonical
+    prepared = prepare_cases(args.archive.absolute(), args.batch, args.assets.absolute(),
+                             args.families.absolute(), args.policy.absolute(), args.output.absolute())
+    print(json.dumps(prepared, indent=2))
+    return 0
+
+
+def prepare_cases(archive_path, batch, assets_path, families, policy_path, output):
+    """Build inert, separate case directories for a registered child batch."""
+    sources = routine.read_json(private_bytes(families))
+    policy = provider_policy._parse(private_bytes(policy_path)).canonical
     policy_sha = routine.digest(policy)
     with Archive(archive_path) as archive:
-        plan = manifest._load(archive, args.batch)
+        plan = manifest._load(archive, batch)
         remaining, _ = pending(archive, plan, resume=True)
     scope = plan["scope"]
     routine.require(scope.get("protocol") in manifest.ROUTINE_PROTOCOLS and scope["implementation"] == routine.gitutil.orch_commit()
@@ -359,7 +369,7 @@ def prepare(argv):
     runtime = routine.read_json(policy)["runtime_contract"]
     routine.require(scope["runtime"] == digest(runtime), "policy runtime differs from frozen batch")
     assets = {}
-    with provider_policy._trusted_directory(args.assets.absolute()) as directory:
+    with provider_policy._trusted_directory(assets_path) as directory:
         for name in ("observer", "registry.json", "bundle.zip", "rollback.whl", "rollback-report.json"):
             with registry._state_file(name, directory) as stream:
                 assets[name] = stream.read(public_validation.LIMIT + 1)
@@ -398,15 +408,14 @@ def prepare(argv):
             request = {**template, "workspace": str(project), "policy_sha256": policy_sha,
                        "revision": scope["implementation"], "record_sha256": scope["record"],
                        "observer_sha256": scope["observer"], "runtime_contract": runtime,
-                       "assignment": {"archive": str(archive_path), "batch": args.batch, "cell": cell["id"]}}
+                       "assignment": {"archive": str(archive_path), "batch": batch, "cell": cell["id"]}}
             for name, data in {**assets, **resources, "policy.review.json": policy}.items():
                 with (case / name).open("xb") as stream:
                     stream.write(data)
             (case / "observer").chmod(0o700)
             request_sha = routine.save(case / "request.review.json", request)
             cases[cell["id"]][purpose] = {"directory": str(case), "request": request_sha, "policy": policy_sha}
-    print(json.dumps({"archive": str(archive_path), "batch": args.batch, "cases": cases}, indent=2))
-    return 0
+    return {"archive": str(archive_path), "batch": batch, "cases": cases}
 
 
 def main(argv=None):

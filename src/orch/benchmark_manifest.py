@@ -50,10 +50,13 @@ def rotate(items, offset):
 def freeze(spec):
     unattended = spec.get("protocol") == UNATTENDED
     routine = spec.get("protocol") in ROUTINE_PROTOCOLS
+    campaign = spec.get("campaign_assignment")
+    campaign_fields = (" campaign_assignment" if "campaign_assignment" in spec else "")
+    require(not campaign_fields or (unattended and is_hash(campaign)), "invalid campaign assignment binding")
     release_fields = ("record", "observer") if routine and {"record", "observer"} & spec.keys() else ()
     fields(spec, "seed implementation registry runtime families max_invocations" +
            (" protocol max_admission_mills" if routine else "") + "".join(f" {key}" for key in release_fields)
-           + (" unattended_contract" if unattended else ""),
+           + (" unattended_contract" if unattended else "") + campaign_fields,
            "invalid benchmark specification")
     require(all(is_hash(spec[key]) for key in release_fields), "invalid benchmark release binding")
     if routine:
@@ -74,6 +77,9 @@ def freeze(spec):
         if unattended:
             content["unattended_contract"] = UNATTENDED_CONTRACT
         content.update({key: spec[key] for key in release_fields})
+    if campaign_fields:
+        require(len(spec["families"]) == 1, "a campaign child must contain one family")
+        content["campaign_assignment"] = campaign
     family_counter = {"training": 0, "holdout": 0}
     for family in spec["families"]:
         fields(family, " ".join((*family_fields, "arms")), "invalid case definition")
@@ -99,7 +105,7 @@ def freeze(spec):
         require(case not in cases, "repeated seed, goal and evaluator across case families")
         cases.add(case)
         arms = family["arms"]
-        require(isinstance(arms, list) and 1 < len(arms) <= 12, "invalid arm count")
+        require(isinstance(arms, list) and (len(arms) == 1 if campaign_fields else 1 < len(arms) <= 12), "invalid arm count")
         assignments = {}
         for arm in arms:
             fields(arm, "name strategy planner worker reviewer slots tasks worker_attempts planner_attempts", "invalid arm")

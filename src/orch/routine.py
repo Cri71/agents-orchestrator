@@ -38,6 +38,8 @@ PROFILE = "codex:gpt-6-luna:high"
 REGISTRY = "5f50e6cc54e9177b78fea909197d99d24510842116702479dd842cea03f4bbf3"
 QUOTE = 0.065
 CAP = 0.195
+INPUT_TOKENS = 100_000
+OUTPUT_TOKENS = 20_000
 ROLES = ("planner", "worker", "reviewer")
 LIMIT = 1024 * 1024
 POLICY_SECONDS = 90 * 60
@@ -89,6 +91,17 @@ def reservation(store, row, role):
             admission["review_reservation_usd"] == (0 if role == "reviewer" else QUOTE),
             "missing reservation")
     return decision
+
+
+
+def validate_benchmark_profiles(profiles):
+    """Check the same native profile envelope at preparation and dispatch."""
+    require(profiles["planner"] == profiles["reviewer"] == PROFILE, "wrong fixed benchmark roles")
+    baseline, = parse_spec(PROFILE)
+    worker, = parse_spec(profiles["worker"])
+    require(worker.spec == profiles["worker"] and worker.backend == baseline.backend
+            and worker.model == baseline.model and worker.effort in ("high", "low"),
+            "unsupported benchmark Worker profile")
 
 
 def save(path, value):
@@ -575,12 +588,7 @@ class Routine:
         self.benchmark_binding = {"batch": plan["sha256"], "cell": cell["id"],
                                   "family": cell["family"], "window": cell["window"]}
         self.profiles = {role: cell["config"][role] for role in ROLES}
-        require(self.profiles["planner"] == self.profiles["reviewer"] == PROFILE, "wrong fixed benchmark roles")
-        baseline, = parse_spec(PROFILE)
-        worker, = parse_spec(self.profiles["worker"])
-        require(worker.spec == self.profiles["worker"] and worker.backend == baseline.backend
-                and worker.model == baseline.model and worker.effort in ("high", "low"),
-                "unsupported benchmark Worker profile")
+        validate_benchmark_profiles(self.profiles)
         amount = sum(len(ROLES) + benchmark_manifest.verification_count(c["config"]) for c in plan["cells"])
         require(amount * round(QUOTE * 1000) <= scope["max_admission_mills"], "benchmark exceeds admission cap")
 
@@ -746,7 +754,7 @@ class Routine:
                 *[item for profile in dict.fromkeys(self.profiles.values()) for item in ("--allow-codex-request", profile)],
                 "--agents", "1", "--max-tasks", "1", "--max-attempts", "1", "--timeout", "240",
                 "--stall-timeout", "150", "--max-cost", str(CAP), "--explore", "0", "--no-tui",
-                "--codex-input-tokens", "100000", "--codex-output-tokens", "20000",
+                "--codex-input-tokens", str(INPUT_TOKENS), "--codex-output-tokens", str(OUTPUT_TOKENS),
                 "--evidence-db", str(root / "evidence.db"), "--evidence-archive", str(root / "archive"),
                 "--", self.request["goal"]]
         return cli.main(args, supervisor_factory=partial(RoutineSupervisor, routine=self))
