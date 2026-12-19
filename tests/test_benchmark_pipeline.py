@@ -91,6 +91,13 @@ def test_exact_preview_atomic_rollback_and_replay(fake, monkeypatch):
     assert destination.read_bytes() == before
     with pytest.raises(ValueError, match="exact ingestion plan"):
         pipeline.transact(destination, data, target, approval=approved, reference_time=NOW)
+    ident, = list(data.records)[:1]
+    binding, original, label = data.records[ident]
+    data.records[ident] = binding, {**original, "available_at": original["available_at"] + 1}, label
+    with pytest.raises(ValueError, match="invalid evidence digest"):
+        apply(destination, data, target)
+    assert open_counts(destination) == (0, 0, 0, 0)
+    data.records[ident] = binding, original, label
     insert = db._insert_label
 
     def interrupt(*args, **kwargs):

@@ -53,6 +53,18 @@ def profile_id(spec):
             "backend": backend, "effort": effort}
 
 
+def verify_portable(binding, doc, label, split):
+    scope.validate_entry(binding, split)
+    collection.validate(doc)
+    require(doc["id"] == binding["observation"] and doc["sha256"] == binding["observation_sha256"]
+            and doc["uid"] == binding["execution_uid"] and doc["provenance"] == binding["provenance"]
+            and (label["sha256"] if label else None) == binding["label_sha256"]
+            and scope.purpose(doc, [label] if label else []) == split,
+            "observation or acceptance differs from the verified split receipt")
+    if label:
+        collection.validate_label(doc, label)
+
+
 def source(root, inventory, split, package=None):
     """Reconcile source evidence, then read only the verified split allowlist."""
     require(split in scope.SPLITS and (package is None or split == package.plan["request"]["classification"]),
@@ -122,11 +134,8 @@ def source(root, inventory, split, package=None):
                 doc = collection.observation(archive, ident)
                 label = collection.accepted_label(archive, doc)
                 require(archive.manifest["sha256"] == binding["origin_sha256"]
-                        and doc["sha256"] == binding["observation_sha256"] and doc["uid"] == binding["execution_uid"]
-                        and (label["sha256"] if label else None) == binding["label_sha256"]
-                        and doc["provenance"] == binding["provenance"] == modes[row["batch"]]
-                        and scope.purpose(doc, [label] if label else []) == split,
-                        "observation, acceptance or archive changed since reconciliation")
+                        and doc["provenance"] == modes[row["batch"]], "archive changed since reconciliation")
+                verify_portable(binding, doc, label, split)
                 objects[ident] = (binding, doc, label)
         elif row["findings"]:
             require(not set(row["findings"]) - {
@@ -213,7 +222,7 @@ def examine(conn, data, plan, *, apply=False, received_at=None):
     bound = scope.store_scope(conn)
     checked = {}
     for ident, (binding, doc, label) in sorted(data.records.items()):
-        scope.validate_entry(binding, bound.purpose)
+        verify_portable(binding, doc, label, bound.purpose)
         origin = binding["origin_sha256"]
         old = bound.entry_record(ident)
         if old:
