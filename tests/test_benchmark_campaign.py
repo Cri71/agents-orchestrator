@@ -141,6 +141,42 @@ def test_determinism_repetitions_and_assignment_identity(inputs):
     assert plan == campaign.compile_plan(plan["request"], snapshot, catalog)
 
 
+def test_explicit_repetition_ranges_preserve_legacy_identity(inputs):
+    snapshot, catalog, spec = inputs
+    spec = {**spec, "candidates": spec["candidates"][:1], "repetitions": 1}
+    legacy = campaign.compile_plan(spec, snapshot, catalog)
+    first = campaign.compile_plan({**spec, "repetition_start": 1}, snapshot, catalog)
+    request = {**spec, "repetition_start": 2}
+    second = campaign.compile_plan(request, snapshot, catalog)
+    reseeded = campaign.compile_plan({**request, "seed": 42}, snapshot, catalog)
+    expanded = campaign.compile_plan({**spec, "repetitions": 2}, snapshot, catalog)
+    selected = campaign.compile_plan({**spec, "repetition_start": 4, "repetitions": 2}, snapshot, catalog)
+
+    assert "repetition_start" not in legacy["request"]
+    assert campaign.validate_plan(legacy, snapshot, catalog) == legacy
+    assert first["assignments"] == legacy["assignments"]
+    assert second == campaign.compile_plan(request, snapshot, catalog)
+    assert len(second["families"]) == 5 and len(second["assignments"]) == 10
+    ids = {row["id"] for row in second["assignments"]}
+    assert ids == {row["id"] for row in reseeded["assignments"]}
+    assert ids == {row["id"] for row in expanded["assignments"] if row["repetition"] == 2}
+    assert ids.isdisjoint(row["id"] for row in legacy["assignments"])
+    assert {row["repetition"] for row in selected["assignments"]} == {4, 5}
+    assert len(selected["assignments"]) == 20
+    for rep in second["replicates"]:
+        rows = [row for row in second["assignments"] if row["replicate_id"] == rep["id"]]
+        assert rep["repetition"] == 2 and {row["arm"] for row in rows} == {"candidate", "control"}
+        assert {row["family"] for row in rows} == {rep["family"]}
+        assert rep["matched_controls"] == [row["id"] for row in rows if row["arm"] == "control"]
+
+
+@pytest.mark.parametrize("start", [None, True, -1, 0, 1.5, 2**63 - 1])
+def test_reject_invalid_repetition_ranges(inputs, start):
+    snapshot, catalog, spec = inputs
+    with pytest.raises(ValueError, match="invalid repetition ordinal range"):
+        campaign.compile_plan({**spec, "repetition_start": start}, snapshot, catalog)
+
+
 @pytest.mark.parametrize("case", ["duplicates", "overlap", "suite", "holdout", "registry", "effort", "limit", "ambiguous"])
 def test_reject_invalid_campaigns(inputs, case):
     snapshot, catalog, spec = inputs
