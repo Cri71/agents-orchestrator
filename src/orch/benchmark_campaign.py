@@ -17,7 +17,7 @@ from .calibration import digest
 from .evidence_archive import sealed, verify
 from .execution_facts import identifier
 from .profiles import AgentProfile
-from .requested_evidence import fields, read, require, save
+from .requested_evidence import fields, is_hash, read, require, save
 
 KIND = "orch_benchmark_campaign_plan_v1"
 ROLES = ("planner", "worker", "reviewer")
@@ -265,8 +265,9 @@ def _budget(assignments, launch_estimates):
 
 
 def compile_plan(spec, snapshot, catalog):
+    optional = "".join(f" {key}" for key in ("identity_mode", "repetition_start", "replicate_of") if key in spec)
     fields(spec, "schema registry_sha256 suite classification candidates controls planner reviewer "
-                 "repetitions seed as_of token_budgets" + (" identity_mode" if "identity_mode" in spec else ""),
+                 "repetitions seed as_of token_budgets" + optional,
            "invalid campaign specification")
     mode = spec.get("identity_mode", "immutable")
     require(mode in ("immutable", "scoped_alias"), "unknown model identity qualification mode")
@@ -281,6 +282,12 @@ def compile_plan(spec, snapshot, catalog):
     require(suite["protocol"] == benchmark_manifest.UNATTENDED, "unsupported benchmark planning protocol")
     repeats, seed = spec["repetitions"], spec["seed"]
     require(type(repeats) is int and repeats >= 1, "repetitions must be a positive integer")
+    start = spec.get("repetition_start", 1)
+    require(type(start) is int and 1 <= start and start + repeats <= 2**63, "invalid repetition ordinal range")
+    if "replicate_of" in spec:
+        parent = spec["replicate_of"]
+        fields(parent, "campaign approval", "invalid replicate lineage")
+        require(all(is_hash(value) for value in parent.values()), "invalid replicate lineage")
     require(seed is None or type(seed) is int and 0 <= seed < 2**63, "invalid order seed")
     require(isinstance(spec["candidates"], list) and bool(spec["candidates"]) and isinstance(spec["controls"], list),
             "at least one candidate and an explicit controls list are required")
@@ -307,7 +314,7 @@ def compile_plan(spec, snapshot, catalog):
             "ambiguous Registry revisions use the same CLI profile")
 
     # Ordering, arm membership, and price dates do not give an existing
-    # assignment a fresh identity. Increasing repetitions adds new ordinals.
+    # assignment a fresh identity. Select a new ordinal explicitly.
     config = {"protocol": suite["protocol"], "unattended_contract": benchmark_manifest.UNATTENDED_CONTRACT,
               "classification": spec["classification"], "registry_sha256": snapshot.content_hash,
               "suite_sha256": suite["sha256"], "planner": planner, "reviewer": reviewer, "token_budgets": tokens,
@@ -316,7 +323,7 @@ def compile_plan(spec, snapshot, catalog):
               "fallbacks": 0, "substitutions": 0}
     comparison = digest(config)
     groups = [(task, n, digest([comparison, task["family"], n]))
-              for task in suite["families"] for n in range(1, repeats + 1)]
+              for task in suite["families"] for n in range(start, start + repeats)]
     if seed is not None:
         groups.sort(key=lambda group: digest([seed, group[2]]))
     assignments = []
@@ -375,6 +382,9 @@ def human(plan, *, preview=False):
         f"{b['scoped_verifications']} fresh scoped verifications, {b['max_model_starts']} maximum model starts",
         f"{b['protected_reviewer_starts']} protected Reviewer starts",
     ]
+    if "repetition_start" in plan["request"]:
+        start = plan["request"]["repetition_start"]
+        lines.append(f"Repetition ordinals {start} through {start + plan['request']['repetitions'] - 1}")
     for label, field, coverage in (
         ("Registry admission ceiling (mills)", "registry_admission_ceiling_mills", "registry_admission_mills"),
         ("Reviewer reserve (mills)", "protected_reviewer_reserve_mills", "reviewer_reserve_mills"),

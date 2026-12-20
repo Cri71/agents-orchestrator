@@ -186,6 +186,23 @@ def policy_scope(path, runtime, validity):
     return reviewed
 
 
+def check_replicate_lineage(root, plan):
+    lineage = plan["request"].get("replicate_of")
+    if lineage is None:
+        return
+    require(lineage["campaign"] != plan["sha256"], "replicate cannot reference itself")
+    parent = Package(root / lineage["campaign"] / "approval.json")
+    require(parent.doc["sha256"] == lineage["approval"], "replicate parent approval mismatch")
+    require(plan["configuration"] == parent.plan["configuration"]
+            and all(plan["request"][key] == parent.plan["request"][key] for key in ("candidates", "controls"))
+            and plan["request"].get("identity_mode", "immutable")
+            == parent.plan["request"].get("identity_mode", "immutable"),
+            "replicate comparison differs from its parent")
+    parent_ordinals = {row["repetition"] for row in parent.plan["replicates"]}
+    require(parent_ordinals.isdisjoint(row["repetition"] for row in plan["replicates"]),
+            "replicate ordinals overlap with the parent campaign")
+
+
 def prepare(root, spec):
     """Publish an inert approval package with exact registered child cases."""
     fields(spec, "plan assets families policies catalog not_before expires_at account_binding"
@@ -250,6 +267,7 @@ def prepare(root, spec):
             os.fsync(directory)
         require(not any(os.path.lexists(claims / f"{row['id']}.claim.json") for row in plan["assignments"]),
                 "at least one campaign assignment was previously claimed")
+        check_replicate_lineage(root, plan)
         package.mkdir(mode=0o700)
         publish(package / "plan.json", plan)
         publish(package / "registry.json", snapshot.as_dict())
@@ -285,7 +303,8 @@ def prepare(root, spec):
                            "suite": plan["request"]["suite"], "profiles": profiles, "runtime": runtime,
                            "validity": validity, "quote_mills": quote, "limits": caps,
                            "recovery": RECOVERY, "children": children, **collection_scope,
-                           **({"alias_qualification": identity_scope} if identity_scope else {})})
+                           **({"alias_qualification": identity_scope} if identity_scope else {}),
+                           **({"replicate_of": plan["request"]["replicate_of"]} if "replicate_of" in plan["request"] else {})})
         publish(package / "approval.json", document)
     return package / "approval.json", document
 
@@ -301,7 +320,8 @@ class Package:
         verify(d)
         fields(d, "kind root campaign suite profiles runtime validity quote_mills limits recovery children sha256"
                + (" collection" if "collection" in d else "")
-               + (" alias_qualification" if "alias_qualification" in d else ""),
+               + (" alias_qualification" if "alias_qualification" in d else "")
+               + (" replicate_of" if "replicate_of" in d else ""),
                "invalid campaign approval package")
         require(path.name == "approval.json" and d["kind"] == KIND and d["root"] == str(self.root)
                 and d["campaign"] == self.folder.name and d["recovery"] == RECOVERY,
@@ -314,6 +334,9 @@ class Package:
         require(self.plan["sha256"] == d["campaign"] and self.plan["request"]["suite"] == d["suite"]
                 and cli_profiles(self.plan) == d["profiles"] and type(d["quote_mills"]) is int and d["quote_mills"] > 0
                 and check_budget(self.plan, d["quote_mills"]) == d["limits"], "campaign approval and plan differ")
+        require(("replicate_of" in d) == ("replicate_of" in self.plan["request"])
+                and d.get("replicate_of") == self.plan["request"].get("replicate_of"),
+                "replicate lineage differs from plan")
         fields(d["validity"], "not_before expires_at account_binding", "invalid campaign validity")
         valid = d["validity"]
         require(type(valid["not_before"]) is type(valid["expires_at"]) is int
@@ -376,6 +399,7 @@ class Package:
     def active(self, approved):
         require(is_hash(approved) and approved == self.doc["sha256"], "explicit campaign approval digest mismatch")
         self.check()
+        check_replicate_lineage(self.root, self.plan)
         cache.location(create=True, check_capacity=True)
         require(runtime_check(self.plan, self.snapshot, self.catalog, self.doc["runtime"], self.doc["validity"])
                 == self.doc["limits"] and self.doc["quote_mills"] == round(routine.QUOTE * 1000),
@@ -568,6 +592,7 @@ def report(package, *, stop=None, live=False):
                 entry["state"] = "blocked"
     return sealed({"kind": "orch_campaign_report_v1", "campaign": package.doc["campaign"],
                    "approval": package.doc["sha256"],
+                   **({"replicate_of": package.doc["replicate_of"]} if "replicate_of" in package.doc else {}),
             **({"identity_mode": "scoped_alias", "alias_cohort": package.alias_qualification["sha256"]}
                if package.alias_qualification else {}), "stop": stop, "live": live, "assignments": records,
                    "progress": dict(Counter(x["state"] for x in records)), "telemetry": telemetry,

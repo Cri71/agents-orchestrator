@@ -99,6 +99,17 @@ terminal ledger record. If an assignment was durably claimed and lacks a
 verified completion, the runner blocks further work for explicit review.
 It does not provide an override to retry a consumed assignment.
 
+Use `inspect`, `status` or `export` to read an existing campaign and its
+evidence. Use `resume` with the existing digest when its pending work is
+still eligible. For an independent run, select a new `repetition_start`
+and prepare a fresh package under the same shared campaign root.
+Changing the seed alone preserves the consumed assignment IDs.
+Set `replicate_of` on the new planning request to link a replacement to
+the exact parent campaign and approval. The runner binds this lineage in
+the new approval and includes it in reports and compact exports.
+The shared lock and claim ledger continue to reject previously claimed
+assignments. Leave the earlier campaign, claims and diagnostics intact.
+
 The runner reports progress and a heartbeat during dispatch. On exit it
 invokes closeout and writes `report.json` beside the approval when the
 package can be reconciled. The report includes confirmed versus unknown

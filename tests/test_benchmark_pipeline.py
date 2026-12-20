@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from orch import benchmark_pipeline as pipeline, campaign_notifications as notifications, campaign_runner as runner
+from orch import batch_runner, benchmark_campaign, benchmark_pipeline as pipeline, campaign_notifications as notifications, campaign_runner as runner
 from orch import evidence_collection as collection, evidence_db as db, evidence_scope as scope, performance_profiles as profiles
 from orch.calibration import digest
 from orch.evidence_archive import Archive, sealed
@@ -76,6 +76,81 @@ def test_campaign_cli_ingests_once_and_publishes_profiles(fake, monkeypatch):
     later = profiles.rebuild(destination, "training", profile_dir, now + 1)
     assert set(summary["profiles"]).isdisjoint(p["sha256"] for p in later)
     assert len(profiles.read(profile_dir, "training")) == 2 * len(later)
+
+
+def test_cli_new_replicate_preserves_consumed_campaign(fake, monkeypatch, capsys):
+    monkeypatch.setattr(runner.routine, "PROVENANCE", "synthetic")
+    monkeypatch.setenv("CODEX_HOME", str(fake.root))
+    destination, _ = store(fake)
+    fake.prep["collection"] = {"database": str(destination), "ntfy_url_sha256": None}
+    parent, approval = packaged(fake)
+    lineage = {"campaign": parent.doc["campaign"], "approval": approval}
+    overlapping = benchmark_campaign.compile_plan(
+        {**fake.spec, "repetition_start": 1, "replicate_of": lineage}, fake.snapshot, fake.catalog)
+    overlapping_path = fake.root.parent / "overlapping-plan.json"
+    runner.publish(overlapping_path, overlapping)
+    with pytest.raises(ValueError, match="ordinals overlap"):
+        runner.prepare(fake.root, {**fake.prep, "plan": str(overlapping_path)})
+    assert not (fake.root / overlapping["sha256"]).exists()
+    with monkeypatch.context() as patch:
+        seen = fake_stage(patch, interruption="before_admission")
+        assert runner.main(["run", str(parent.path), "--approve-campaign", approval]) == 130
+        assert len(seen) == 1
+    capsys.readouterr()
+    assert open_counts(destination) == (0, 0, 0, 1)
+    first = parent.plan["assignments"][0]["id"]
+    export = fake.root.parent / "original-export.json"
+    assert runner.main(["export", str(parent.path), str(export)]) == 0
+    original = {p: p.read_bytes() for p in (parent.path, parent.folder / "report.json",
+                parent.folder / "collection.json", parent.claims / f"{first}.claim.json", export)}
+    stopped = runner.load(parent.folder / "report.json")
+    assert not stopped["resume_eligible"] and stopped["telemetry"]["confirmed_starts"] == 0
+    assert not runner.load(export)["records"]
+
+    def prepare(name, **changes):
+        plan = benchmark_campaign.compile_plan({**fake.spec, **changes}, fake.snapshot, fake.catalog)
+        path = fake.root.parent / f"{name}-plan.json"
+        runner.publish(path, plan)
+        request = fake.root.parent / f"{name}-prepare.json"
+        runner.publish(request, {**fake.prep, "plan": str(path)})
+        return plan, ["prepare", str(fake.root), str(request)]
+
+    _, duplicate = prepare("reseeded", seed=7)
+    assert runner.main(duplicate) == 1
+    assert "previously claimed" in capsys.readouterr().err
+    _, forged = prepare("forged-parent", repetition_start=2, replicate_of={**lineage, "approval": "0" * 64})
+    assert runner.main(forged) == 1
+    assert "parent approval mismatch" in capsys.readouterr().err
+
+    plan, replacement = prepare("replicate", repetition_start=2, replicate_of=lineage)
+    ids = {row["id"] for row in plan["assignments"]}
+    assert ids.isdisjoint(parent.assignments)
+    with batch_runner.batch_lock(fake.root, "campaign"):
+        assert runner.main(replacement) == 1
+        assert not (fake.root / plan["sha256"]).exists()
+    capsys.readouterr()
+    assert runner.main(replacement) == 0
+    ready = json.loads(capsys.readouterr().out)
+    package = runner.Package(Path(ready["approval"]))
+    assert package.doc["replicate_of"] == lineage
+    seen = fake_stage(monkeypatch)
+    assert runner.main(["run", str(package.path), "--approve-campaign", approval]) == 1
+    assert not seen and "approval digest mismatch" in capsys.readouterr().err
+
+    args = [str(package.path), "--approve-campaign", ready["sha256"]]
+    assert runner.main(["run", *args]) == 0
+    assert set(seen) == ids and len(seen) == 2
+    assert open_counts(destination) == (2, 2, 2, 2)
+    new_export = fake.root.parent / "replicate-export.json"
+    assert runner.main(["export", str(package.path), str(new_export)]) == 0
+    portable = runner.load(new_export)
+    assert portable["report"]["replicate_of"] == lineage and len(portable["records"]) == 2
+    assert runner.main(["resume", *args]) == 0
+    assert len(seen) == 2 and open_counts(destination) == (2, 2, 2, 2)
+    _, overlap = prepare("repeat-claimed-ordinal", repetition_start=2, seed=8)
+    assert runner.main(overlap) == 1
+    assert "previously claimed" in capsys.readouterr().err
+    assert all(path.read_bytes() == data for path, data in original.items())
 
 
 def test_exact_preview_atomic_rollback_and_replay(fake, monkeypatch):

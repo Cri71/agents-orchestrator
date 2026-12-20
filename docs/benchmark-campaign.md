@@ -67,14 +67,29 @@ for future qualification. A campaign may choose distinct Planner and
 Reviewer profiles, which remain fixed across all Worker arms. A different
 role configuration requires a separate campaign.
 
-Each calibration family and repetition has one matched group. Candidate
-assignments reference the group through `replicate_id`. Matched controls run
-once per group. Reordering candidates or changing the seed does not give
-an assignment a new identity. Increasing repetitions adds new ordinals.
-Changing the suite, Registry, fixed roles, or token envelope changes the
-configuration identity. The compiler rejects duplicate and overlapping
-Worker arms. A future supervisor must use assignment IDs as claim keys.
-The compiler does not implement a global execution ledger.
+Each calibration family and repetition ordinal has one matched group.
+The compiler hashes the frozen comparison configuration, family ID and
+ordinal to produce the replicate ID. It hashes the replicate ID and Worker
+profile ID to produce the assignment ID. Candidate and matched-control
+assignments share the replicate ID. The canonical campaign digest also
+covers the order, qualification inputs and any lineage statement.
+
+`repetition_start` is optional and defaults to `1`. Use `"repetition_start": 2`
+with `"repetitions": 1` to select only ordinal 2 for every family. The count
+selects a contiguous range starting at the specified ordinal, subject to
+the assignment cap. Each ordinal must be a positive integer below 2⁶³.
+Omitting the start preserves existing plans and their IDs. Changing the
+seed, reordering arms or changing the price date preserves assignment
+identities. Changing the suite, Registry, fixed roles or token envelope
+changes the comparison identity.
+
+For a replacement or follow-up to a specific campaign, include
+`"replicate_of": {"campaign": "<campaign SHA-256>", "approval": "<approval SHA-256>"}`.
+The runner verifies this against the sealed parent in the same campaign
+root, checks that the comparison and Worker arms match, and requires
+disjoint repetition ranges. The parent lineage does not change assignment
+IDs. Select a fresh ordinal explicitly and obtain approval of the new
+package before launch. See [campaign execution and recovery](benchmark-campaign-runner.md).
 
 Only training suites using the published unattended benchmark definition
 are accepted for onboarding. Evaluation suites cannot enter this command.
