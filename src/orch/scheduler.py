@@ -473,6 +473,13 @@ class Scheduler:
                 reason = (f"budget: predicted total ${projected:.2f} > ${max_cost:.2f}, "
                           "cheapest slot")
 
+        # tail: nothing else is waiting to start, so cost can no longer buy slack for
+        # another task; take the fastest predicted slot and ignore lambda
+        tail = not any(t.status == "pending" for k, t in tasks.items() if k != task.key)
+        if tail and good and not reason.startswith("budget"):
+            ranked = sorted(good, key=lambda c: (c["exp_ms"], c["budget_cost"]))
+            reason = "tail: fastest predicted slot"
+
         # measure every CLI early: until each backend in the lineup has started a task in
         # this run, an idle slot of an unstarted one takes the task, so its speed is
         # corrected from this run's tasks before most of the work is assigned
@@ -497,7 +504,8 @@ class Scheduler:
                                   ranked[0]["score"], f"hold back for {s.name}", cands)
 
         explored = False
-        if not critical and not measuring and not reason.startswith("budget"):
+        if (not critical and not measuring and not tail
+                and not reason.startswith("budget")):
             pick = self._explore(ranked, task, tasks, spent, max_cost)
             if pick is not None:
                 ranked = [pick] + [c for c in ranked if c is not pick]

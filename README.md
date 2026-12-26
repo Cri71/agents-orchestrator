@@ -479,6 +479,9 @@ Every time a slot frees up or a task becomes ready it:
    Until every CLI in a mixed lineup has started a task in this run, an idle slot of a
    CLI that hasn't takes the task (`first codex task in this run`), so both are measured
    in the first wave;
+   When no other task is waiting to start (the tail of the run), the task goes to the
+   fastest predicted slot that meets the target instead, ignoring λ, since cost can no
+   longer buy slack for another task (`tail: fastest predicted slot`);
 4. may hold a critical-path task back for a busy, better slot that frees up sooner than
    the time the task would lose on an idle one (not in `low` mode);
 5. with `--max-cost`, gives a task the cheapest slot when this attempt plus the cheapest
